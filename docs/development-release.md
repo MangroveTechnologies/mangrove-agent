@@ -96,6 +96,42 @@ an up-to-date base. Retain merge history for promotions; do not squash dev into 
 the post-merge CI on main before announcing a release. Normal clone installs still use main;
 this workflow does not remotely upgrade existing user installations.
 
+## Prepare Release button
+
+After this workflow reaches `main`, maintainers can use **Actions -> Prepare Release
+-> Run workflow**, selecting **main**. The action opens a `dev` -> `main` release PR
+with an acceptance checklist, or links to the existing open PR without overwriting
+its description or review evidence. It reports a no-op when there is no file change.
+If dev is behind main, first synchronize main into dev through a reviewed PR.
+The PR follows the live dev branch: later dev changes join the release and require
+fresh checks and review. The comparison at preparation time does not freeze a candidate.
+
+The action uses the temporary built-in `GITHUB_TOKEN` with contents read and
+pull-requests write permissions. It checks out no code, runs only from upstream
+main, and never merges, pushes branches, deploys, tags, or approves a PR. Concurrent
+button runs are serialized. An API failure stops the run; inspect existing PRs
+before retrying, since a creation request may have succeeded before a response failed.
+
+During authorized remote activation, verify **Settings -> Actions -> General ->
+Workflow permissions -> Allow GitHub Actions to create and approve pull requests**
+is enabled (organization policy must permit it). This setting permits creation;
+this workflow contains no approval operation. No personal access token is required.
+These repository settings are not applied by the local changes.
+
+GitHub-created PRs using `GITHUB_TOKEN` require a maintainer with write access to
+select **Approve workflows to run** on the PR before CI starts. See
+[GitHub's token event documentation](https://docs.github.com/en/actions/concepts/security/github_token).
+Do not merge until all required checks and code-owner review pass. If organization
+policy prevents automated PR creation, open the same dev -> main PR manually.
+No check bypass or alternative token is installed by this change.
+
+For the initial setup release, open the PR manually: a manually dispatched workflow
+must already exist on the default branch before its button is available. Verify the
+button end to end after activation by creating a release PR, approving its CI runs,
+and running the button again to confirm it links to the same PR. Keep dev after
+merging with a merge commit. Local mocked tests cannot verify live permissions or
+GitHub's approval UI.
+
 ## Recovery
 
 A failed check blocks promotion. Fix it on a feature branch into dev; do not weaken custody
@@ -111,6 +147,7 @@ operations did not occur. Keep main and dev synchronized through reviewed PRs.
 
 ```sh
 python -m unittest discover -s scripts/tests -p 'test_release_policy.py' -v
+python -m unittest discover -s scripts/tests -p 'test_prepare_release.py' -v
 python scripts/agent_context.py --check
 ```
 
