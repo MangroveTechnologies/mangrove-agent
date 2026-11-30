@@ -2,16 +2,77 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
+    # Recheck promotion policy when a PR is retargeted between branches.
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  source-branch:
+    name: Enforce Source Branch
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # No checkout, secrets, or shell interpolation of PR-controlled names.
+      - name: Validate promotion source
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          from __future__ import annotations
+
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+
+          def validate(event: dict, repository: str) -> None:
+              """Allow contributions to dev; only this repository's dev may release to main."""
+              try:
+                  pr = event['pull_request']
+                  base, head = pr['base'], pr['head']
+                  if not repository or base['repo']['full_name'] != repository:
+                      raise ValueError('PR target repository does not match the workflow repository.')
+                  if base['ref'] == 'dev':
+                      return  # Includes external contributors and main-to-dev synchronization.
+                  if (base['ref'] == 'main' and head['ref'] == 'dev'
+                          and head['repo']['full_name'] == repository
+                          and head['repo']['id'] == base['repo']['id']):
+                      return
+              except (KeyError, TypeError):
+                  raise ValueError('Missing or malformed pull request metadata; refusing promotion.') from None
+              raise ValueError('Contribute through dev. Only this repository\'s dev branch may target main.')
+
+
+          def main() -> int:
+              try:
+                  if os.environ.get('GITHUB_EVENT_NAME') != 'pull_request':
+                      raise ValueError('This check requires a pull_request event.')
+                  event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+                  validate(event, os.environ.get('GITHUB_REPOSITORY', ''))
+              except (KeyError, OSError, ValueError, TypeError) as exc:
+                  print(f'Promotion refused: {exc}', file=sys.stderr)
+                  return 1
+              print('PR source follows feature -> dev -> main.')
+              return 0
+
+
+          if __name__ == '__main__':
+              raise SystemExit(main())
+          PYTHON
+
   custody-security:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - name: Build isolated custody acceptance image
@@ -21,6 +82,7 @@ jobs:
 
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
 
@@ -37,6 +99,12 @@ jobs:
 
       - name: Lint with ruff
         run: ruff check --config server/pyproject.toml server/src/
+
+      - name: Verify development and release policy
+        run: |
+          ruff check --config server/pyproject.toml scripts/tests/test_release_policy.py scripts/tests/test_prepare_release.py
+          python -m unittest discover -s scripts/tests -p 'test_release_policy.py' -v
+          python -m unittest discover -s scripts/tests -p 'test_prepare_release.py' -v
 
       - name: Verify the custody hashed lock against requirements.lock and PyPI wheel hashes
         run: python scripts/hash_custody_lock.py --verify
