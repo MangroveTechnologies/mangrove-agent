@@ -123,7 +123,7 @@ Full extension workflow: [the contributing guide](https://github.com/MangroveTec
 - Trading bot behavior: `.claude/rules/trading-bot-workflow.md`
 - Wallet handling: `.claude/rules/wallet-presentation.md`
 - Risk management (engine gates + portfolio kill switch -- what happens behind the scenes): `.claude/rules/risk-management.md`
-- Git workflow: use a feature branch and a pull request; never commit or push directly to the default branch.
+- Git workflow: branch from `dev` and open feature PRs into `dev`; release through a reviewed `dev` -> `main` PR. Never commit or push directly to either branch. Keep `main` as the public default. See `CONTRIBUTING.md` for the release workflow.
 
 ## User-facing tool failures
 
