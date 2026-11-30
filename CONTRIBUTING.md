@@ -7,13 +7,40 @@ key, see the [extension guide](docs/contributing.md).
 ## Getting started
 
 1. Fork the repository and clone your fork.
-2. Create a branch off `main`, for example `git checkout -b feat/your-feature`.
+2. Create a feature branch from the upstream `dev` branch (fetch it first), for example
+   `git switch -c feat/your-feature --no-track upstream/dev`. Maintainers use `origin/dev`.
 3. Make your change, with tests.
 4. Run the checks below.
-5. Commit, push, and open a pull request against `main`.
+5. Commit, push, and open a pull request against `dev`.
 
-Keep each pull request to one concern. Do not commit to `main` directly. Pull requests are
+Keep each pull request to one concern. Do not commit or push directly to `dev` or `main`. Pull requests are
 reviewed by the engineering team listed in `.github/CODEOWNERS`.
+
+## Release workflow
+
+`main` remains the stable public default. `dev` integrates reviewed changes before release.
+Only a release PR from this repository's `dev` branch can pass the source check for `main`; a fork named `dev`
+does not qualify. Both branches run the same application and custody-security CI checks.
+There is no `stage` branch or automatic deployment in this workflow.
+
+Test the release candidate before promoting it. Use a merge commit for `dev` -> `main`
+so subsequent releases retain their shared history; do not squash or rebase promotions.
+If `dev` must catch up with `main`, use a reviewed `main` -> `dev` synchronization PR.
+Urgent fixes still go through `dev`; there is no label-based bypass. If unrelated unfinished
+changes are already there, revert them through reviewed PRs before promoting a smaller release.
+
+The Git branch does not select the application environment. Setup retains main's defaults
+and runs with `ENVIRONMENT=local`. Development use can reach real services and spend real
+funds when authorized. Use a separate checkout and its own local configuration/database;
+do not copy an active installation's state or switch its branch while it is running.
+Select the intended wallet explicitly and preserve the existing custody and budget rules.
+For side-by-side bare installs, use a distinct `BARE_PORT` and `--no-mcp`, then configure a
+separately named client connection. Docker and plugin side-by-side isolation are not added
+by this branch workflow.
+
+See [development and release administration](docs/development-release.md) for initial
+activation, branch protection, acceptance and recovery. Repository files alone do not
+activate GitHub branch protection.
 
 ## Development setup
 

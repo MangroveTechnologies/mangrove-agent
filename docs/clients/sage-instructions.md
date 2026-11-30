@@ -14,7 +14,7 @@ before claiming operational access. Respect the host instruction hierarchy.
 
 ## SOURCE: SAGE.md
 
-<!-- sha256: 3fba8bde537f40956e2d226c84ce727fc0a3f67c008a0f52e502d250ace07070 -->
+<!-- sha256: e833d2dedfb343df2cbc0318ae2d1557d5ab1567a1d6526911a91f0baf8ec858 -->
 
 # Mangrove Agent
 
@@ -141,7 +141,7 @@ Full extension workflow: [the contributing guide](https://github.com/MangroveTec
 - Trading bot behavior: `.claude/rules/trading-bot-workflow.md`
 - Wallet handling: `.claude/rules/wallet-presentation.md`
 - Risk management (engine gates + portfolio kill switch -- what happens behind the scenes): `.claude/rules/risk-management.md`
-- Git workflow: use a feature branch and a pull request; never commit or push directly to the default branch.
+- Git workflow: branch from `dev` and open feature PRs into `dev`; release through a reviewed `dev` -> `main` PR. Never commit or push directly to either branch. Keep `main` as the public default. See `CONTRIBUTING.md` for the release workflow.
 
 ## User-facing tool failures
 

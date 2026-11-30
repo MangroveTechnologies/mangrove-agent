@@ -140,6 +140,13 @@ See [the complete setup and wallet flow](docs/setup-x402.md).
 
 [`SETUP.md`](SETUP.md) walks through installing these step by step on macOS and Windows.
 
+### Stable and development versions
+
+`main` is the stable default for normal installations. Contributors target `dev`; it contains
+unreleased changes and uses the same setup defaults and safety controls. Choosing `dev` does
+not select test networks or sandbox services. See [contributing](CONTRIBUTING.md#release-workflow)
+for the development and release process.
+
 ### Quick start: clone and run `setup.sh`
 
 ```bash
