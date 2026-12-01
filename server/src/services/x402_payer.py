@@ -119,6 +119,8 @@ class PaymentResult:
     network: str | None = None
     payer: str | None = None
     mcp_result: dict[str, Any] | None = None
+    payment_scheme: str = "exact"
+    payment_state: str | None = None
 
 
 class CustodialSigner:
@@ -332,6 +334,16 @@ def _configure_payment_client(
     client.register(network, ExactEvmClientScheme(signer))
     controls = {"max_amount_per_payment": _MAX_AMOUNT_PER_PAYMENT}
     expected = getattr(signer, "_expected_payment", None)
+    if expected is None:
+        from src.services.batch_payment_service import enabled
+        if enabled():
+            from src.services.batch_payer import GuardedBatchScheme, is_mangrove_resource
+            if is_mangrove_resource(signer._resource):
+                client.register(network, GuardedBatchScheme(signer))
+                # Explicit batch mode cannot silently revert to per-call exact
+                # charges because of server ordering, unavailable funds or errors.
+                client.register_policy(lambda _version, requirements:
+                                       [r for r in requirements if r.scheme == 'batch-settlement'])
     if expected is not None:
         controls["allowed_assets"] = [{"network": expected["network"], "asset": expected["asset"],
                                        "max_amount_per_payment": expected["amount"]}]
@@ -354,12 +366,23 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     settlement = None
     if reservations and valid_settlement(receipt, payer=payer, network=get_network()):
         settlement = {key: receipt[key] for key in ("success", "transaction", "payer", "network")}
+    elif reservations:
+        from src.services.batch_payer import accept_receipt
+        settlement = accept_receipt(receipt, reservation_ids=reservations, payer=payer, network=get_network())
     result = PaymentResult(
         status_code=status, body=raw.content,
         paid=settlement is not None, transaction=_str_or_none(settlement, "transaction"),
         network=_str_or_none(settlement, "network"), payer=_str_or_none(settlement, "payer"),
         mcp_result=raw.model_dump(by_alias=True, exclude_none=True),
+        payment_scheme=settlement.get('scheme', 'exact') if settlement else 'exact',
+        payment_state=settlement_payment_state(settlement),
     )
+    recovery = metadata.get("mangrove/payment")
+    if isinstance(recovery, dict) and recovery.get('state') == 'pending' and settlement is None:
+        from src.services.batch_payer import pending_authorization
+        if pending_authorization(reservation_ids=reservations):
+            result.payment_scheme, result.payment_state = 'batch-settlement', 'pending'
+            return result  # Accepted job result; retain authorization and recovery identity.
     from types import SimpleNamespace
     try:
         _reconcile_budget(SimpleNamespace(reservations=reservations), result, settlement=settlement, url=resource)
@@ -436,6 +459,7 @@ async def pay_mcp(
     wallet_manager.require_backup_confirmed(payer)
     check_payment_budget(resource)
     signer = CustodialSigner(payer, resource=resource, **({"expected_payment": expected_payment} if expected_payment else {}))
+    signer._transport_kind = 'mcp'
     client = build_payment_client(payer, signer=signer)
     try:
         paid_session = x402MCPSession(_PaymentSession(session), client, auto_payment=True)
@@ -685,7 +709,8 @@ async def pay(
             suggestion="Check connectivity and the payment ledger before retrying; an existing authorization may have settled and remains counted.",
         ) from None
 
-    settlement = decode_settlement(response, payer=payer, network=network) if signer.reservations else None
+    settlement = decode_settlement(response, payer=payer, network=network,
+                                   operation_id=payment_operations.current_operation.get()) if signer.reservations else None
     result = PaymentResult(
         status_code=response.status_code,
         body=_decode_body(response),
@@ -693,7 +718,14 @@ async def pay(
         transaction=_str_or_none(settlement, "transaction"),
         network=_str_or_none(settlement, "network"),
         payer=_str_or_none(settlement, "payer"),
+        payment_scheme=settlement.get('scheme', 'exact') if settlement else 'exact',
+        payment_state=settlement_payment_state(settlement),
     )
+    if response.headers.get('X-Payment-Operation-State') == 'pending' and settlement is None:
+        from src.services.batch_payer import pending_authorization
+        if pending_authorization(operation_id=payment_operations.current_operation.get()):
+            result.payment_scheme, result.payment_state = 'batch-settlement', 'pending'
+            return result
 
     _reconcile_budget(signer, result, settlement=settlement, url=safe_url)
     if response.headers.get("X-Payment-Operation-State") == "pending":
@@ -965,7 +997,7 @@ def _translate_payment_error(
 
 
 def decode_settlement(response: httpx.Response, *, payer: str | None = None,
-                      network: str | None = None) -> dict | None:
+                      network: str | None = None, operation_id: str | None = None) -> dict | None:
     """Return a validated server receipt, or None for an uncertain outcome."""
     raw = next((response.headers.get(name) for name in _SETTLEMENT_HEADERS
                 if response.headers.get(name)), None)
@@ -977,6 +1009,10 @@ def decode_settlement(response: httpx.Response, *, payer: str | None = None,
         _log.warning("x402.settlement.undecodable")
         return None
     if not valid_settlement(decoded, payer=payer, network=network):
+        from src.services.batch_payer import accept_receipt
+        batch = accept_receipt(decoded, operation_id=operation_id, payer=payer, network=network)
+        if batch is not None:
+            return batch
         _log.warning("x402.settlement.invalid")
         return None
     return {key: decoded[key] for key in ("success", "transaction", "payer", "network")}
@@ -1037,3 +1073,9 @@ def _str_or_none(settlement: dict | None, key: str) -> str | None:
         return None
     value = settlement.get(key)
     return value if isinstance(value, str) and value else None
+
+
+def settlement_payment_state(settlement):
+    if not settlement or settlement.get('scheme') != 'batch-settlement':
+        return None
+    return 'not_charged' if settlement['extra']['chargedAmount'] == '0' else 'charged'

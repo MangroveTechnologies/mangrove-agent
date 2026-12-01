@@ -39,14 +39,14 @@ class Broker:
             self.policy._record(operation, digest(request), "created")
             self.policy.db.commit()
             return item
-        allowed = {"sign", "sign_x402_authorization", "sign_siwx_message", "sign_marketplace_proof"}
+        allowed = {"sign", "sign_x402_authorization", "sign_siwx_message", "sign_marketplace_proof", "sign_batch_payment"}
         if operation not in allowed:
             raise ValueError("Operation is not available to the agent")
         inspect.signature(getattr(wallet_manager, operation)).bind(**arguments)
         # Deterministic metadata preconditions do not create a signature and
         # must not consume a nonce or budget. A later human backup can then
         # retry the same operation normally.
-        if operation in {"sign", "sign_x402_authorization", "sign_marketplace_proof"}:
+        if operation in {"sign", "sign_x402_authorization", "sign_marketplace_proof", "sign_batch_payment"}:
             wallet_manager.require_backup_confirmed(arguments["wallet_address"])
         row = wallet_manager._get_wallet_row(arguments["wallet_address"])
         if not row or (operation != "sign_marketplace_proof" and row["chain"] != "evm"):

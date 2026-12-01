@@ -59,6 +59,10 @@ AUTH_MODE=""
 OAUTH_ACTION=""
 OAUTH_ARGS=()
 WALLET_ACTION=""
+ESCROW_ACTION=""
+ESCROW_DEPOSIT_ID=""
+ESCROW_CHANNEL_ID=""
+ESCROW_WITHDRAW_ACTION="initiate"
 ROBINHOOD_ACTION=""
 CONFIG_ARGS=(--url "$BASE_URL")
 MARKETS_URL_DEFAULT="https://mangrovemarkets-pcqgpciucq-uc.a.run.app"
@@ -107,6 +111,10 @@ Options:
                         Interactive users should use --auth api-key instead.
   --wallet ACTION       Run an explicit user-requested create/import/list/select
                         action, then exit. Interactive setup includes a guided wallet flow.
+  --escrow ACTION       status, prepare, top-up, submit, expire, withdraw, or escape-prepare (human-only withdrawal).
+  --channel-id ID       Saved channel for --escrow withdraw or escape-prepare.
+  --withdraw-action A   initiate (default) or finalize after the channel delay.
+  --deposit-id ID       Existing escrow deposit ID; required with --escrow submit or expire.
   --robinhood ACTION    connect or skip. Interactive setup offers an optional connection.
                         Connection uses a private terminal and browser (bare-metal only).
   --markets-url URL     Non-interactive: set MANGROVEMARKETS_BASE_URL.
@@ -134,6 +142,10 @@ while [ $# -gt 0 ]; do
       case "$2" in strategies:read|strategies:write|strategies:archive|strategies:evaluate|backtests:read|backtests:run|sweeps:read|sweeps:run|signals:read|signals:evaluate|positions:read|data:read|offline_access) ;; *) fail "Unsupported OAuth scope" ;; esac
       OAUTH_ARGS+=(--scope "$2"); shift 2 ;;
     --wallet) [ $# -ge 2 ] || fail "--wallet needs create/import/list/select"; WALLET_ACTION="$2"; shift 2 ;;
+    --escrow) [ $# -ge 2 ] || fail "--escrow needs status/prepare/top-up/submit/expire/withdraw/escape-prepare"; ESCROW_ACTION="$2"; shift 2 ;;
+    --channel-id) [ $# -ge 2 ] || fail "--channel-id needs an existing channel ID"; ESCROW_CHANNEL_ID="$2"; shift 2 ;;
+    --withdraw-action) [ $# -ge 2 ] || fail "--withdraw-action needs initiate/finalize"; ESCROW_WITHDRAW_ACTION="$2"; shift 2 ;;
+    --deposit-id) [ $# -ge 2 ] || fail "--deposit-id needs an existing deposit ID"; ESCROW_DEPOSIT_ID="$2"; shift 2 ;;
     --robinhood) [ $# -ge 2 ] || fail "--robinhood needs connect or skip"; ROBINHOOD_ACTION="$2"; shift 2 ;;
     --markets-url) [ $# -ge 2 ] && [ -n "$2" ] || fail "--markets-url needs a value"; MARKETS_URL_ARG="$2"; shift 2 ;;
     --yes) ASSUME_YES="yes"; shift ;;
@@ -143,6 +155,21 @@ while [ $# -gt 0 ]; do
 done
 
 # -- 0. validate before changing configuration or state -----------------------
+case "$ESCROW_ACTION" in ""|status|prepare|top-up|submit|escape-prepare|withdraw|expire) ;; *) fail "--escrow must be status/prepare/top-up/submit/expire/withdraw/escape-prepare" ;; esac
+if [ -n "$ESCROW_ACTION" ]; then
+  [ -z "$AUTH_MODE$API_KEY_STDIN$MARKETS_URL_ARG$WALLET_ACTION$OAUTH_ACTION$ROBINHOOD_ACTION" ] \
+    && [ "${#OAUTH_ARGS[@]}" -eq 0 ] && [ "$ASSUME_YES" = no ] && [ "$FOREGROUND" = no ] \
+    || fail "Run --escrow separately from setup/configuration options."
+fi
+case "$ESCROW_WITHDRAW_ACTION" in initiate|finalize) ;; *) fail "--withdraw-action must be initiate/finalize" ;; esac
+[ -z "$ESCROW_CHANNEL_ID" ] || { [ "$ESCROW_ACTION" = withdraw ] || [ "$ESCROW_ACTION" = escape-prepare ]; } || fail "--channel-id requires withdraw or escape-prepare"
+if [ "$ESCROW_ACTION" = withdraw ] || [ "$ESCROW_ACTION" = escape-prepare ]; then
+  [ -n "$ESCROW_CHANNEL_ID" ] || fail "Withdrawal requires --channel-id"
+fi
+[ -z "$ESCROW_DEPOSIT_ID" ] || { [ "$ESCROW_ACTION" = submit ] || [ "$ESCROW_ACTION" = expire ]; } || fail "--deposit-id requires --escrow submit or expire"
+if [ "$ESCROW_ACTION" = submit ] || [ "$ESCROW_ACTION" = expire ]; then
+  [ -n "$ESCROW_DEPOSIT_ID" ] || fail "--escrow submit/expire requires --deposit-id"
+fi
 case "$ROBINHOOD_ACTION" in ""|connect|skip) ;; *) fail "--robinhood must be connect or skip" ;; esac
 if [ "$ROBINHOOD_ACTION" = connect ]; then
   [ "$MODE" = bare ] || fail "Robinhood browser connection is currently supported by bare-metal setup only; Docker needs container callback routing."
@@ -151,6 +178,13 @@ fi
 [ -z "$ROBINHOOD_ACTION" ] || [ -z "$WALLET_ACTION" ] || fail "Run --wallet without Robinhood setup options."
 if [ "$OAUTH_ACTION" = status ] || [ "$OAUTH_ACTION" = disconnect ]; then
   [ -z "$ROBINHOOD_ACTION" ] || fail "Run --oauth status or disconnect without Robinhood setup options."
+fi
+if [ -n "$ESCROW_ACTION" ]; then
+  ESCROW_ARGS=(--escrow-action "$ESCROW_ACTION")
+  [ -z "$ESCROW_CHANNEL_ID" ] || ESCROW_ARGS+=(--channel-id "$ESCROW_CHANNEL_ID" --withdraw-action "$ESCROW_WITHDRAW_ACTION")
+  [ -z "$ESCROW_DEPOSIT_ID" ] || ESCROW_ARGS+=(--deposit-id "$ESCROW_DEPOSIT_ID")
+  "$PY" "$SUPPORT" escrow "${ESCROW_ARGS[@]}"
+  exit 0
 fi
 case "$AUTH_MODE" in ""|api-key|oauth|x402) ;; *) fail "--auth must be api-key, oauth or x402" ;; esac
 case "$OAUTH_ACTION" in ""|login|status|disconnect) ;; *) fail "--oauth must be login, status or disconnect" ;; esac
@@ -439,6 +473,9 @@ if [ "$BEFORE_WALLET_CONFIG" != "$("$PY" "$SUPPORT" fingerprint)" ]; then
   apply_runtime
 fi
 "$PY" "$SUPPORT" onboard-finish
+ESCROW_SETUP_ARGS=(escrow-setup)
+[ "$ASSUME_YES" = "no" ] || ESCROW_SETUP_ARGS+=(--yes)
+"$PY" "$SUPPORT" "${ESCROW_SETUP_ARGS[@]}"
 
 if [ "$OAUTH_ACTION" = login ]; then
   "$PY" "$SUPPORT" oauth-login ${OAUTH_ARGS[@]+"${OAUTH_ARGS[@]}"}
