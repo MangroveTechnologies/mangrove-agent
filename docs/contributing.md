@@ -113,7 +113,8 @@ The other skills in `.claude/skills/` (`trading-bot`, `setup-kraken`, `connect-k
 
 ## Git workflow
 
-Branch off `main`, make one change per pull request, and merge only after CI passes. Do not
-commit or push to `main` directly; in a Claude Code session in this repository, a hook blocks
-commits and pushes to `main`. When working in a git worktree, run git as `git -C <path>` so
-the hook can see the target branch.
+Branch from `dev`, make one change per pull request, and target `dev`. Release through a
+reviewed `dev` -> `main` PR after acceptance checks. Never commit or push directly to either
+branch. See [CONTRIBUTING.md](../CONTRIBUTING.md#release-workflow) and the
+[activation runbook](development-release.md). The existing Claude hook supplements main
+protection; GitHub protections, once activated, enforce both branches across clients.
