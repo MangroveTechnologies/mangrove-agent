@@ -213,7 +213,11 @@ class X402SyncTransport(httpx.BaseTransport):
                                        operation_id=operation["id"] if operation else None) from None
         try:
             payment_operations.record_replacement_permission(operation['id'], paid_response.headers.get('X-Payment-Replacement-Allowed') == 'true')
-            settlement = x402_payer.decode_settlement(paid_response, payer=payer, network=x402_payer.get_network())
+            settlement = x402_payer.decode_settlement(paid_response, payer=payer, network=x402_payer.get_network(), operation_id=operation["id"])
+            if settlement is None and paid_response.headers.get('X-Payment-Operation-State') == 'pending':
+                from src.services.batch_payer import pending_authorization
+                if pending_authorization(operation_id=operation['id']):
+                    return paid_response  # Accepted background job; preserve pending payment recovery.
             spend_service.reconcile(
                 signer.reservations,
                 status_code=paid_response.status_code,

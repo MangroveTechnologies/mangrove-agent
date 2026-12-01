@@ -316,6 +316,13 @@ def get_status() -> dict:
         "SELECT COALESCE(SUM(amount_micro_usd), 0) FROM x402_payments WHERE period_id = ? AND state = 'authorized'",
         (state["period_id"],),
     ).fetchone()[0])
+    batch = get_connection().execute(
+        "SELECT COALESCE(SUM(p.amount_micro_usd),0) AS signed_exposure, "
+        "COALESCE(SUM(CASE WHEN a.state='complete' THEN CAST(a.charged_amount AS INTEGER) ELSE 0 END),0) AS charged, "
+        "COALESCE(SUM(CASE WHEN a.state IN ('pending','review') THEN 1 ELSE 0 END),0) AS pending "
+        "FROM x402_batch_authorizations a JOIN x402_payments p ON p.id=a.reservation_id WHERE p.period_id=?",
+        (state['period_id'],),
+    ).fetchone()
     return {
         "exhausted": state["exhausted"],
         "exhausted_at": state["exhausted_at"],
@@ -329,6 +336,9 @@ def get_status() -> dict:
         "spent_usd": _to_usd(spent),
         "settled_usd": _to_usd(max(0, spent - reserved)),
         "reserved_usd": _to_usd(reserved),
+        "batch": {"signed_exposure_usd": _to_usd(batch['signed_exposure']),
+                  "charged_usd": _to_usd(batch['charged']), "pending_operations": batch['pending'],
+                  "collection_status": "reported_separately_by_channel"},
         "refunds": [dict(row) for row in get_connection().execute(
             "SELECT reservation_id, state, network, refund_tx, amount_micro_usd FROM x402_refunds "
             "ORDER BY updated_at DESC LIMIT 20")],
@@ -355,7 +365,8 @@ def unresolved_payments() -> list[dict]:
     rows = get_connection().execute(
         "SELECT lower(wallet_address) AS wallet_address, network, COUNT(*) AS count, "
         "SUM(amount_micro_usd) AS reserved "
-        "FROM x402_payments WHERE state = 'authorized' "
+        "FROM x402_payments WHERE state = 'authorized' AND NOT EXISTS "
+        "(SELECT 1 FROM x402_batch_authorizations b WHERE b.reservation_id=x402_payments.id AND b.state='complete') "
         "GROUP BY lower(wallet_address), network ORDER BY wallet_address, network"
     ).fetchall()
     return [{"wallet_address": r["wallet_address"], "network": r["network"],
@@ -375,6 +386,7 @@ def unreconciled_count(period_id: int | None = None) -> int:
     row = get_connection().execute(
         """SELECT COUNT(*) AS c FROM x402_payments
             WHERE period_id = ? AND state = 'authorized'
+              AND NOT EXISTS (SELECT 1 FROM x402_batch_authorizations b WHERE b.reservation_id=x402_payments.id AND b.state='complete')
               AND ((valid_before IS NOT NULL AND valid_before < ?)
                 OR (valid_before IS NULL AND created_at < ?))""",
         (state_period, int(now.timestamp()), cutoff_iso),
@@ -489,6 +501,7 @@ def reserve(
     asset: object = None,
     operation_id: str | None = None,
     valid_after: object = None,
+    on_reserved=None,
 ) -> str:
     """Claim budget for one payment. Raises rather than overspending.
 
@@ -566,6 +579,9 @@ def reserve(
              network, resource, valid_before, now, now, authorization_nonce, asset, valid_after, operation_id),
         )
 
+        if on_reserved is not None:
+            on_reserved(conn, reservation_id)
+
         spent_after = spent + amount
         count = conn.execute("SELECT COUNT(*) FROM x402_payments WHERE period_id = ? AND state != 'released'", (state["period_id"],)).fetchone()[0]
         _log.info("x402.spend.reserved", reservation_id=reservation_id,
@@ -614,6 +630,11 @@ def reconcile(
     ids = _as_id_list(reservation_ids)
     if not ids:
         return
+    if isinstance(settlement, dict) and settlement.get('scheme') == 'batch-settlement':
+        from src.services.batch_payer import accept_receipt
+        if accept_receipt(settlement, reservation_ids=ids) is None:
+            raise ValidationError('Batch receipt does not match the saved payment operation.')
+        return  # Charged off-chain, not yet collected on-chain; retain signed exposure.
     row = get_connection().execute(
         "SELECT wallet_address, network FROM x402_payments WHERE id = ?", (ids[-1],)
     ).fetchone()
@@ -643,7 +664,7 @@ def settle(reservation_ids: list[str] | tuple[str, ...] | str | None, *,
               reservation_id=ids[-1], transaction=transaction)
 
 
-def release_unsigned(reservation_id: str) -> None:
+def release_unsigned(reservation_id: str, *, on_released=None) -> None:
     """Undo only a proven pre-disclosure signing failure, under the budget lock.
 
     Never use for a transmitted signature, timeout, HTTP error or chain expiry.
@@ -666,6 +687,8 @@ def release_unsigned(reservation_id: str) -> None:
         if (current and state["exhausted"] and row["amount_micro_usd"] > 0
                 and before >= cap and _spent_micro_usd(state["period_id"], conn) < cap):
             _update_state(conn=conn, exhausted=0, exhausted_at=None, exhausted_reason=None)
+        if on_released is not None:
+            on_released(conn)
     _log.info("x402.spend.unsigned_released", reservation_id=reservation_id)
 
 

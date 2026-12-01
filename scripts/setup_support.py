@@ -1082,6 +1082,134 @@ def finish_onboarding(cfg):
         print()
 
 
+def escrow_status(cfg):
+    """Read existing funds on every setup rerun; never initiate a deposit."""
+    result = request(cfg, '/api/v1/agent/x402/channel')
+    if result.get('enabled') is not True:
+        raise SetupError('Escrow payments are not enabled on the running agent.')
+    channels = result.get('channels')
+    if not isinstance(channels, list):
+        raise SetupError('Cannot verify existing escrow funds. No deposit was requested.')
+    for item in channels:
+        identifier = item.get('channelId', '')
+        if re.fullmatch(r'0x[0-9a-fA-F]{64}', identifier):
+            print('Channel ID: ' + identifier)
+    ready = [item for item in channels if item.get('state') == 'ready' and item.get('canAuthorize') is True]
+    if ready:
+        available = sum(Decimal(item['availableAmount']) for item in ready) / Decimal(1_000_000)
+        print(f'Existing Mangrove escrow: ${available:f} USDC available. No new deposit requested.')
+    elif channels:
+        print('Existing escrow needs reconciliation or withdrawal completion. No new deposit requested.')
+    else:
+        print('No server channel found. Prepare escrow funding to verify chain state before requesting a deposit.')
+    return result
+
+
+def setup_escrow(cfg, *, yes=False):
+    """Offer funding during setup without signing or submitting a deposit."""
+    if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or cfg.get('X402_BATCH_ENABLED') is not True:
+        return
+    if not cfg.get('X402_PAYER_WALLET'):
+        print('Escrow setup deferred: select a payment wallet first.')
+        return
+    inventory = escrow_status(cfg)
+    channels = inventory['channels']
+    if any(c.get('state') == 'ready' and c.get('canAuthorize') is True for c in channels):
+        return
+    if yes or not sys.stdin.isatty():
+        print('Escrow funding needs interactive approval. Run ./scripts/setup.sh when ready.')
+        return
+    if any(c.get('state') != 'ready' for c in channels):
+        print('Resolve the existing channel before preparing more funding. No new deposit requested.')
+        return
+    print('\nESCROW FUNDING - ' + payment_network(cfg))
+    print('This moves USDC into escrow for tool payments; it is separate from your spending cap.')
+    pending = bool(inventory.get('pendingDeposits'))
+    choice = choose('Continue escrow setup?', {
+        '1': 'Resume the existing deposit request' if pending else 'Choose an escrow deposit amount',
+        '2': 'Finish funding later'}, '2')
+    if choice == '1':
+        escrow_command(cfg, 'prepare', inventory=inventory)
+
+
+def escrow_command(cfg, action, deposit_id=None, channel_id=None, withdraw_action="initiate", *, inventory=None):
+    if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or (action not in {'escape-prepare', 'expire'} and cfg.get('X402_BATCH_ENABLED') is not True):
+        raise SetupError('Escrow setup requires explicitly enabled batch payments in x402 mode.')
+    if action == 'status':
+        escrow_status(cfg)
+        return
+    if not sys.stdin.isatty():
+        raise SetupError('Run escrow setup yourself in an interactive terminal.')
+    if action == 'withdraw':
+        if not channel_id or not re.fullmatch(r'0x[0-9a-fA-F]{64}', channel_id):
+            raise SetupError('Provide the original --channel-id from escrow status.')
+        print('Return all unused escrow funds to the original payer. Existing tool charges remain owed.')
+        if input('Type RETURN UNUSED FUNDS to proceed: ').strip() != 'RETURN UNUSED FUNDS':
+            raise SetupError('Refund was not requested.')
+        prepared = request(cfg, '/api/v1/agent/x402/channel/refund/prepare', {'channel_id': channel_id})
+        import uuid
+        identifier = str(uuid.UUID(prepared['refundId']))
+        result = request(cfg, '/api/v1/agent/x402/channel/refund/' + identifier + '/submit', {})
+        print('Escrow refund state: ' + str(result.get('state')) + '; refund ID: ' + identifier)
+        print('If pending or review, repeat this same channel withdrawal to recover its original operation.')
+        return
+    if action == 'escape-prepare':
+        if not channel_id or not re.fullmatch(r'0x[0-9a-fA-F]{64}', channel_id):
+            raise SetupError('Provide the original --channel-id from escrow status.')
+        result = request(cfg, '/api/v1/agent/x402/channel/withdrawal/prepare',
+                         {'channel_id': channel_id, 'action': withdraw_action})
+        approval = result.get('approvalRequest')
+        if not isinstance(approval, dict):
+            raise SetupError('Cannot prepare an independently signed withdrawal.')
+        path = CONFIG.parent / 'escrow-requests' / ('withdraw-' + channel_id + '-' + withdraw_action + '.json')
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_config(approval, path)
+        print('No withdrawal was signed or sent. Review: ' + str(path))
+        print('The independent custody administrator can run sign-escrow-withdrawal with this file.')
+        print('Broadcast the resulting exact signed transaction from the human terminal; the agent cannot broadcast it.')
+        print('After initiating, wait the channel delay, then prepare and sign finalize the same way.')
+        return
+    if action in {'prepare', 'top-up'}:
+        inventory = escrow_status(cfg) if inventory is None else inventory
+        if action == 'prepare' and not inventory.get('pendingDeposits') and any(c.get('state') == 'ready' and Decimal(c['availableAmount']) > 0
+                                       for c in inventory.get('channels', [])):
+            return
+        body = {'top_up': action == 'top-up'}
+        if not inventory.get('pendingDeposits'):
+            while True:
+                chosen = input('Deposit amount in USDC (minimum 5; default 5): ').strip() or '5'
+                if re.fullmatch(r'(0|[1-9][0-9]{0,32})(\.[0-9]{1,6})?', chosen) and Decimal(chosen) >= 5:
+                    body['amount_usdc'] = chosen
+                    break
+                print('Enter at least 5 USDC, with no more than six decimal places.')
+        result = request(cfg, '/api/v1/agent/x402/channel/deposit/prepare', body)
+        if result.get('state') == 'ready':
+            print('Existing escrow funds are available. No new deposit is needed.')
+            return
+        approval = result.get('approvalRequest')
+        if not isinstance(approval, dict):
+            raise SetupError('Cannot prepare escrow authorization. No deposit was requested.')
+        import uuid
+        identifier = str(uuid.UUID(result['depositId']))
+        path = CONFIG.parent / 'escrow-requests' / ('escrow-deposit-' + identifier + '.json')
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_config(approval, path)
+        value = approval['arguments']['message']['value']
+        whole, fraction = divmod(value, 1_000_000)
+        displayed = f'{whole}.{fraction:06d}'.rstrip('0').rstrip('.')
+        print(f'Prepared {displayed} USDC escrow funding; no payment has been signed or sent.')
+        print('Review the exact wallet, network, receiver and withdrawal terms in: ' + str(path))
+        print('The independent custody administrator must run approve-escrow-deposit with this file.')
+        print('After approval, submit this same deposit ID: ' + identifier)
+    elif action in {'submit', 'expire'}:
+        import uuid
+        if not deposit_id:
+            raise SetupError('Provide the existing --deposit-id; do not prepare another deposit to recover this one.')
+        identifier = str(uuid.UUID(deposit_id))
+        result = request(cfg, '/api/v1/agent/x402/channel/deposit/' + identifier + '/' + action, {})
+        print('Escrow deposit state: ' + str(result.get('state')))
+
+
 def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mutation=None):
     if not sys.stdin.isatty():
         raise SetupError('Run wallet commands yourself in an interactive terminal.')
@@ -1411,7 +1539,7 @@ def robinhood_setup(cfg, *, action=None, yes=False, docker=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['banner', 'configure', 'check', 'markets-check', 'verify', 'guide', 'onboard', 'onboard-finish', 'wallet', 'fingerprint', 'headers', 'register', 'chat', 'oauth-login', 'oauth-status', 'oauth-disconnect', 'oauth-setup', 'robinhood-setup'])
+    parser.add_argument('command', choices=['banner', 'configure', 'check', 'markets-check', 'verify', 'guide', 'onboard', 'onboard-finish', 'escrow-setup', 'wallet', 'fingerprint', 'headers', 'register', 'chat', 'oauth-login', 'oauth-status', 'oauth-disconnect', 'oauth-setup', 'robinhood-setup', 'escrow'])
     parser.add_argument('--auth', choices=['api-key', 'x402', 'oauth'])
     parser.add_argument('--scope', action='append', choices=['strategies:read', 'strategies:write', 'strategies:archive',
                                                           'strategies:evaluate', 'backtests:read', 'backtests:run',
@@ -1425,6 +1553,10 @@ def main():
     parser.add_argument('--url', default='http://127.0.0.1:9080')
     parser.add_argument('--markets-url')
     parser.add_argument('--action', choices=['create', 'import', 'list', 'select'])
+    parser.add_argument('--escrow-action', choices=['status', 'prepare', 'top-up', 'submit', 'escape-prepare', 'withdraw', 'expire'], default='status')
+    parser.add_argument('--deposit-id')
+    parser.add_argument('--channel-id')
+    parser.add_argument('--withdraw-action', choices=['initiate', 'finalize'], default='initiate')
     args = parser.parse_args()
     try:
         if args.command == 'banner':
@@ -1441,7 +1573,11 @@ def main():
             print(digest.hexdigest())
         else:
             cfg = read_config()
-            if args.command == 'robinhood-setup':
+            if args.command == 'escrow':
+                escrow_command(cfg, args.escrow_action, args.deposit_id, args.channel_id, args.withdraw_action)
+            elif args.command == 'escrow-setup':
+                setup_escrow(cfg, yes=args.yes)
+            elif args.command == 'robinhood-setup':
                 robinhood_setup(cfg, action=args.robinhood, yes=args.yes, docker=args.docker)
             elif args.command.startswith('oauth-'):
                 oauth_command(cfg, args.command, args.scope, yes=args.yes)

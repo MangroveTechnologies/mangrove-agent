@@ -21,7 +21,7 @@ from src.services.x402_reconciliation import reconcile_authorization, reconcile_
 from src.shared.logging import get_logger
 
 _log = get_logger(__name__)
-_READ_METHODS = {'eth_chainId', 'eth_getBlockByNumber', 'eth_call', 'eth_getLogs', 'eth_getTransactionReceipt'}
+_READ_METHODS = {'eth_chainId', 'eth_getBlockByNumber', 'eth_call', 'eth_getLogs', 'eth_getTransactionReceipt', 'eth_estimateGas', 'eth_getTransactionCount', 'eth_gasPrice'}
 
 
 def configured_urls() -> dict[str, str]:
@@ -102,9 +102,9 @@ def run_once(*, urls=None, rpc_factory=ReadOnlyRPC, now=None, batch_size=5, oper
     # Claim work durably before any network I/O. Crashed workers become eligible
     # again after a bounded lease. Concurrent inspections remain CAS-protected.
     with spend_service._budget_transaction() as conn:
-        conn.execute("INSERT OR IGNORE INTO x402_reconciliation_jobs(reservation_id) SELECT id FROM x402_payments WHERE state = 'authorized' AND (? IS NULL OR operation_id = ?)", (operation_id, operation_id))
+        conn.execute("INSERT OR IGNORE INTO x402_reconciliation_jobs(reservation_id) SELECT id FROM x402_payments WHERE state = 'authorized' AND NOT EXISTS (SELECT 1 FROM x402_batch_authorizations b WHERE b.reservation_id=x402_payments.id) AND (? IS NULL OR operation_id = ?)", (operation_id, operation_id))
         rows = conn.execute("SELECT p.*, j.attempts, j.scan_block FROM x402_payments p JOIN x402_reconciliation_jobs j ON j.reservation_id = p.id "
-                            "WHERE p.state = 'authorized' AND j.next_check <= ? AND (? IS NULL OR p.operation_id = ?) ORDER BY j.next_check, p.created_at LIMIT ?", (now, operation_id, operation_id, batch_size)).fetchall()
+                            "WHERE p.state = 'authorized' AND NOT EXISTS (SELECT 1 FROM x402_batch_authorizations b WHERE b.reservation_id=p.id) AND j.next_check <= ? AND (? IS NULL OR p.operation_id = ?) ORDER BY j.next_check, p.created_at LIMIT ?", (now, operation_id, operation_id, batch_size)).fetchall()
         for row in rows:
             conn.execute('UPDATE x402_reconciliation_jobs SET next_check = ? WHERE reservation_id = ?', (now + 300, row['id']))
     for raw in rows:

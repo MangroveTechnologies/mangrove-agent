@@ -983,6 +983,48 @@ def sign(unsigned_tx: dict, wallet_address: str, chain_id: int | None = None, *,
     return raw_hex if raw_hex.startswith("0x") else "0x" + raw_hex
 
 
+def sign_batch_withdrawal(*, unsigned_tx: dict, wallet_address: str, channel_config: dict,
+                          action: str, amount: int = 0) -> str:
+    """Human-administrator-only escape signing; deliberately absent from agent RPC."""
+    from src.custody.batch import validate_withdrawal
+
+    if not custody_runtime.active():
+        raise SigningError('Escrow withdrawal signing requires the independent custody administrator.')
+    validate_withdrawal(unsigned_tx=unsigned_tx, wallet_address=wallet_address, channel_config=channel_config,
+                        action=action, amount=amount)
+    require_backup_confirmed(wallet_address)
+    secret = _load_secret(wallet_address)
+    try:
+        signed = _account_from_secret(secret).sign_transaction(unsigned_tx)
+        return '0x' + bytes(signed.raw_transaction).hex()
+    finally:
+        del secret
+
+
+def sign_batch_payment(*, domain: dict, types: dict, primary_type: str, message: dict,
+                       wallet_address: str, channel_config: dict, deposit_salt: str | None = None) -> bytes:
+    """Sign only the official batch voucher/deposit through isolated custody policy."""
+    from src.custody.batch import validate
+
+    message = {key: ("0x" + bytes(value).hex() if isinstance(value, (bytes, bytearray)) else value)
+               for key, value in message.items()}
+    arguments = dict(domain=domain, types=types, primary_type=primary_type, message=message,
+                     wallet_address=wallet_address, channel_config=channel_config, deposit_salt=deposit_salt)
+    validate(**arguments)
+    if not custody_runtime.active():
+        result = custody_client.call("sign_batch_payment", arguments)
+        return bytes.fromhex(result.removeprefix("0x"))
+    secret = _load_secret(wallet_address)
+    try:
+        signed = _account_from_secret(secret).sign_typed_data(
+            domain_data=domain, message_types=types, message_data=message)
+        return bytes(signed.signature)
+    except Exception:
+        raise SigningError("Failed to sign the guarded batch payment.") from None
+    finally:
+        del secret
+
+
 def sign_x402_authorization(
     *,
     domain: dict,

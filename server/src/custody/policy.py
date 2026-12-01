@@ -209,6 +209,10 @@ class Policy:
             return self._swap(args)
         if operation == "sign_x402_authorization":
             return self._x402(args)
+        if operation == "sign_batch_payment":
+            return self._batch(args)
+        if operation == "sign_batch_withdrawal":
+            return self._batch_withdrawal(args)
         if operation == "sign_siwx_message":
             from urllib.parse import urlsplit
 
@@ -233,6 +237,65 @@ class Policy:
             self.db.execute("DELETE FROM approvals WHERE digest=?", (request_digest,))
             return "marketplace:" + request_digest, []
         raise ValueError("Unknown signing operation")
+
+    def _batch(self, args, *, replay=False):
+        from src.custody.batch import validate
+
+        channel_id, config, amount, chain = validate(**args)
+        rule = self.settings.get("x402_batch", {})
+        if (rule.get("wallet_address", "").lower() != config["payer"].lower()
+                or rule.get("chain_id") != chain
+                or config["receiver"].lower() != rule.get("receiver", "").lower()
+                or config["receiverAuthorizer"].lower() != rule.get("receiver_authorizer", "").lower()
+                or config["withdrawDelay"] != rule.get("withdraw_delay_seconds")):
+            raise ValueError("Batch channel is not independently authorized")
+        if args["primary_type"] == "ReceiveWithAuthorization":
+            request_digest = digest({"operation": "sign_batch_payment", "arguments": args})
+            if amount > integer(rule.get("max_deposit_micro_usd", 0)):
+                raise ValueError("Escrow deposit exceeds independent policy")
+            if not replay:
+                approval = self.db.execute("SELECT created_at FROM approvals WHERE digest=?", (request_digest,)).fetchone()
+                if not approval or approval[0] < int(time.time()) - 600:
+                    raise ValueError("Escrow deposit requires an exact, recent human approval")
+                self.db.execute("DELETE FROM approvals WHERE digest=?", (request_digest,))
+            from src.custody.batch import bytes32
+            return f"batch-deposit:{config['payer'].lower()}:{chain}:" + bytes32(args['message']['nonce']), [("x402_deposits", amount,
+                                                       integer(rule.get("lifetime_deposit_micro_usd", 0)))]
+        slot = "batch-voucher:" + channel_id
+        _released, reserved = self._slot(slot).get("x402", (0, 0))
+        # A failed/partially charged call can make the next requested ceiling
+        # smaller. Signing less authority is safe; the old larger authority
+        # stays counted by the slot's high-water mark and is never revoked here.
+        if (amount - reserved > integer(rule.get("max_payment_micro_usd", 0))
+                or amount > integer(rule.get("max_channel_micro_usd", 0))):
+            raise ValueError("Batch voucher exceeds independent payment or channel policy")
+        return slot, [("x402", amount, integer(rule.get("lifetime_micro_usd", 0)))]
+
+    def _batch_withdrawal(self, args):
+        from x402.mechanisms.evm.batch_settlement.constants import VOUCHER_TYPES
+        from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
+        from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id, get_batch_settlement_eip712_domain
+
+        from src.custody.batch import validate_withdrawal
+
+        config, chain = validate_withdrawal(**args)
+        channel = compute_channel_id(ChannelConfig.from_dict(config), chain)
+        self._batch(dict(domain=get_batch_settlement_eip712_domain(chain), types=VOUCHER_TYPES,
+            primary_type='Voucher', message={'channelId': channel, 'maxClaimableAmount': 0},
+            wallet_address=args['wallet_address'], channel_config=config))
+        rule, tx = self.settings['x402_batch'], args['unsigned_tx']
+        if (tx['gas'] > integer(rule.get('max_withdraw_gas', 0))
+                or tx['gasPrice'] > integer(rule.get('max_withdraw_gas_price', 0))
+                or tx['gas'] * tx['gasPrice'] > integer(rule.get('max_withdraw_fee_wei', 0))):
+            raise ValueError('Escrow withdrawal exceeds independently authorized gas limits')
+        request_digest = digest({'operation': 'sign_batch_withdrawal', 'arguments': args})
+        approved = self.db.execute('SELECT created_at FROM approvals WHERE digest=?', (request_digest,)).fetchone()
+        if not approved or approved[0] < int(time.time()) - 600:
+            raise ValueError('Escrow withdrawal requires an exact, recent human approval')
+        self.db.execute('DELETE FROM approvals WHERE digest=?', (request_digest,))
+        return f"tx:{config['payer'].lower()}:{chain}:{tx['nonce']}", [
+            (f"gas:{config['payer'].lower()}:{chain}", tx['gas'] * tx['gasPrice'],
+             integer(rule.get('lifetime_withdraw_fee_wei', 0)))]
 
     def sign(self, operation: str, args: dict, sign_function):
         """Reserve, sign and journal one request.
@@ -266,6 +329,8 @@ class Policy:
                     self.authorize(operation, args)
                 elif operation == "sign_x402_authorization":
                     self._x402(args)
+                elif operation == "sign_batch_payment":
+                    self._batch(args, replay=True)
                 elif operation == "sign_siwx_message":
                     self.authorize(operation, args)
                 elif operation == "sign_marketplace_proof":
@@ -278,7 +343,7 @@ class Policy:
             self._release_unsigned(replay_key)
             other = self.db.execute("SELECT 1 FROM signatures WHERE replay_key=? AND digest<>? AND result IS NOT NULL",
                                     (replay_key, request_digest)).fetchone()
-            if other and not replay_key.startswith("tx:"):
+            if other and not replay_key.startswith(("tx:", "batch-voucher:", "batch-deposit:")):
                 raise ValueError("A different request already used this signing nonce")
             self._reserve(replay_key, claims)
             self.db.execute("INSERT INTO signatures(replay_key,digest,policy_digest,result) VALUES(?,?,?,NULL)",
