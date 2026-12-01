@@ -9,8 +9,12 @@ path (`scripts/setup.sh`, `scripts/run-bare.sh`, `scripts/plugin-start-agent.sh`
 
 ## Current locked release
 
-The normal and custody installs pin published `mangroveai==2.8.0`, while
-`mangrovemarkets==1.1.1` is unchanged. MangroveAI SDK 2.8.0 adds Oracle
+The normal and custody installs pin published `mangroveai==2.8.1`, while
+`mangrovemarkets==1.1.1` is unchanged. MangroveAI SDK 2.8.1 surfaces the
+organization's `CALLER_LIMIT_REACHED` response immediately, preserving its
+`retry_after` value for the caller instead of sleeping and retrying until the
+daily allowance resets. Other retryable HTTP 429 responses keep their existing
+retry behavior. It retains SDK 2.8.0's Oracle
 result-search filters and order-book, order-flow and liquidation market-data
 reads. It keeps the behavior of 2.5.0, which omits unset legacy backtest
 controls so the service selects its current defaults and preserves optional
@@ -50,6 +54,12 @@ CI runs `server/tests/integration/test_installed_sdk_local_deployment.py` with
 `MANGROVE_LOCAL_DEPLOYMENT_EXPECTED=present`. The test fails if the locked SDK lacks
 the helper, and it sends the installed SDK's real HTTP request to a loopback server
 that returns the synthetic fixture `server/tests/fixtures/local-deployment-not-ready.json`.
+
+`server/tests/integration/test_installed_sdk_read_limits.py` checks the installed
+SDK against loopback HTTP limit responses. It verifies that the daily cap makes
+one request without waiting, preserves `retry_after`, and leaves ordinary rate
+limit retries enabled. External connections are blocked; this check makes no
+paid provider request.
 
 ## Upgrade the SDK
 

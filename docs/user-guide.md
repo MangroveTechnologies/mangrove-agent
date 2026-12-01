@@ -149,6 +149,16 @@ not configured on the service, `get_x_post_counts` returns 503 and `run_backtest
 the X rules. Depleted credits, a rate limit or a gap make the X rules evaluate False and
 the condition is logged.
 
+An uncached X read that would exceed the organization's daily X read limit is
+refused with `CALLER_LIMIT_REACHED` (HTTP 429 on the REST API). The error's
+`retry_after` gives seconds until the limit resets at 00:00 UTC. Report the limit
+and wait until that reset before retrying; do not treat the failed read as a zero
+count or a false signal. This also applies to a live signal evaluation and to a
+backtest's X backfill, whether submitted synchronously or asynchronously. Fully
+cached count ranges still work without spending X allowance. A live strategy
+evaluation continues its other rules, including price-based exits, and reports
+`x` in `data_unavailable` when the limit blocks its X rules.
+
 ## Example: a social sentiment exit
 
 The connected server's `list_signals` and `get_signal` results are authoritative for
