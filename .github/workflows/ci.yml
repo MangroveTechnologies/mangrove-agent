@@ -102,12 +102,19 @@ jobs:
 
       - name: Verify development and release policy
         run: |
-          ruff check --config server/pyproject.toml scripts/tests/test_release_policy.py scripts/tests/test_prepare_release.py
+          ruff check --config server/pyproject.toml scripts/publish_release.py scripts/tests/test_release_policy.py scripts/tests/test_prepare_release.py scripts/tests/test_publish_release.py
           python -m unittest discover -s scripts/tests -p 'test_release_policy.py' -v
           python -m unittest discover -s scripts/tests -p 'test_prepare_release.py' -v
+          python -m unittest discover -s scripts/tests -p 'test_publish_release.py' -v
 
       - name: Verify the custody hashed lock against requirements.lock and PyPI wheel hashes
         run: python scripts/hash_custody_lock.py --verify
+
+      - name: Validate release version before main promotion
+        if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py --check-candidate
 
       - name: Lint custody administration and acceptance tests
         run: >-
