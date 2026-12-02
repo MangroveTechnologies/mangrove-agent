@@ -103,7 +103,7 @@ Then run the installer from a reviewed source checkout as host administrator:
 sudo python3 scripts/install-custody.py --custody-user mangrove-custody --agent-user mangrove-agent
 ```
 
-This installs into `/opt/mangrove-custody`, creates private state at
+On Linux, this installs into `/opt/mangrove-custody`, creates private state at
 `/var/lib/mangrove-custody`, a read-only-to-agent socket directory at
 `/run/mangrove-custody`, and root-owned configuration at `/etc/mangrove-custody`.
 Existing paths are rejected rather than overwritten. It installs the locked
