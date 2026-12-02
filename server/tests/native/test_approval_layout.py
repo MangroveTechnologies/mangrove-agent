@@ -32,12 +32,22 @@ class ApprovalLayoutTests(unittest.TestCase):
             root.deiconify()
             root.update_idletasks()
             notebook = next(w for w in children(root) if isinstance(w, ttk.Notebook))
+            for label in (w for w in children(root) if isinstance(w, ttk.Label) and w.cget('textvariable')):
+                root.setvar(str(label.cget('textvariable')), 'An approved change still needs synchronization. Its previous limit remains active; use Retry original synchronization.')
             for size in ['760x540', '960x680', '1100x800']:
                 root.geometry(size)
                 for tab in notebook.tabs():
                     notebook.select(tab)
                     root.update_idletasks()
                     frame = root.nametowidget(tab)
+                    for box in (w for w in children(frame) if isinstance(w, tk.Text)):
+                        box.configure(state='normal')
+                        box.delete('1.0', 'end')
+                        box.insert('1.0', '\n'.join('Synthetic review line ' + str(i) for i in range(100)))
+                        box.configure(state='disabled')
+                        root.update_idletasks()
+                        box.yview_moveto(1)
+                        self.assertAlmostEqual(box.yview()[1], 1.0)
                     for button in (w for w in children(frame) if isinstance(w, ttk.Button)):
                         x, y = button.winfo_rootx(), button.winfo_rooty()
                         assert button.winfo_height() >= button.winfo_reqheight(), (size,button.cget('text'),'height')

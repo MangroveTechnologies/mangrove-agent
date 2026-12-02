@@ -16,7 +16,10 @@ echo 'Update the protected approval window layout and restart only that window.'
 echo 'Wallets, policy, spending history and pending approvals remain unchanged.'
 echo 'Close any private backup/import dialog and wait for ongoing wallet actions to finish first.'
 echo "Reviewed UI SHA-256: $expected"
-read -r -p 'Type UPDATE to continue, or press Return to cancel: ' consent
+if ! read -r -p 'Type UPDATE to continue, or press Return to cancel: ' consent; then
+  echo 'Update cancelled.'
+  exit 0
+fi
 [ "$consent" = UPDATE ] || { echo 'Update cancelled.'; exit 0; }
 root_stage='
 set -eu
