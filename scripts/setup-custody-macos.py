@@ -160,7 +160,8 @@ def install(args):
     for username in (args.agent_user, *([args.custody_user] if custody else [])):
         result = subprocess.run(['/usr/bin/sudo', '-l', '-U', username], capture_output=True, check=False)
         if result.returncode != 1:
-            raise ValueError('Account has sudo authority or its policy could not be verified: ' + username)
+            raise ValueError('Account has sudo authority or its policy could not be verified: '
+                             + username + ' (sudo inspection exit ' + str(result.returncode) + ')')
     if protect:
         print('Protecting Python framework version:', runtime, flush=True)
         run('/usr/sbin/chown', '-hRP', 'root:wheel', runtime)

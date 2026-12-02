@@ -103,14 +103,9 @@ jobs:
           custody_python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
           agent_uid=$("$custody_python" -I -c 'import pwd; used={p.pw_uid for p in pwd.getpwall()}; print(next(i for i in range(450,500) if i not in used))')
           sudo sysadminctl -addUser _mangrove_agent -UID "$agent_uid" -GID 20 -home /var/empty -shell /usr/bin/false -roleAccount
-          # The disposable runner must grant sudo only to its operator, not
-          # service identities through an image-wide wildcard. Keep the real
-          # installer's sudo checks unchanged; establish the actual boundary.
+          # Record the real root-side inspection on the disposable runner.
           sudo -l -U _mangrove_agent || true
-          ci_operator=$(id -un)
-          printf '%s\n' 'Defaults env_reset' 'root ALL=(ALL) ALL' "$ci_operator ALL=(ALL) NOPASSWD: ALL" > "$RUNNER_TEMP/custody-sudoers"
-          sudo visudo -cf "$RUNNER_TEMP/custody-sudoers"
-          sudo install -o root -g wheel -m 0440 "$RUNNER_TEMP/custody-sudoers" /etc/sudoers
+          sudo "$custody_python" -I -c 'import subprocess; r=subprocess.run(["/usr/bin/sudo","-l","-U","_mangrove_agent"],capture_output=True,text=True,check=False); print("Root sudo inspection:",r.returncode,repr(r.stdout),repr(r.stderr))'
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
           sudo "$custody_python" -I scripts/setup-custody-macos.py install \
