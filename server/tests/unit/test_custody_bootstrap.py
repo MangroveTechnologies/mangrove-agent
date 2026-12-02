@@ -56,7 +56,7 @@ def test_nonwallet_offer_never_prompts_or_launches(guide, monkeypatch, mode):
     guide.run.assert_not_called()
 
 
-@pytest.mark.parametrize('answer,expected', [('n', 0), ('', 0), ('y', 20)])
+@pytest.mark.parametrize('answer,expected', [('n', 0), ('', 0), ('y', 20), ('yes', 20)])
 def test_offer_only_opens_independent_terminal_after_consent(guide, monkeypatch, answer, expected):
     monkeypatch.setattr(guide.sys, 'platform', 'darwin')
     monkeypatch.setattr(guide, 'module', lambda *a: SimpleNamespace(read_config=lambda _: {'MANGROVE_ACCESS_MODE': 'x402'}))
@@ -346,8 +346,9 @@ def test_human_can_select_local_backend_without_config_editing(guide, monkeypatc
     assert cfg == {'X402_MANGROVE_ENVIRONMENT': 'dev'}
 
 
-def test_unrecognized_connection_choice_fails_before_installation(guide, monkeypatch):
-    monkeypatch.setattr('builtins.input', lambda _: 'unrecognized')
+def test_unrecognized_connection_choice_can_cancel_before_installation(guide, monkeypatch):
+    answers = iter(['yes', 'CANCEL'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
     with pytest.raises(ValueError, match='no installation'):
         guide.choose_routing({})
     guide.run.assert_not_called()
@@ -748,3 +749,36 @@ def test_persisted_enrollment_metadata_requires_a_real_freshness_challenge(guide
     public['CUSTODY_SERVICE_METADATA']['challenge'] = None
     with pytest.raises(ValueError, match='metadata'):
         guide.routing(public)
+
+
+@pytest.mark.parametrize('answers,approved', [(['yes', 'INSTALL'], True), (['yes', 'CANCEL'], False), ([''], False)])
+def test_installation_consent_reprompts_without_treating_yes_as_authority(guide, monkeypatch, capsys, answers, approved):
+    responses = iter(answers)
+    monkeypatch.setattr('builtins.input', lambda _: next(responses))
+    assert guide.approve_installation() is approved
+    output = capsys.readouterr().out
+    if answers[0] == 'yes':
+        assert 'No approval recorded' in output
+    if not approved:
+        assert 'Installation cancelled' in output
+    guide.run.assert_not_called()
+
+
+def test_connection_typo_reprompts_without_selecting_default(guide, monkeypatch):
+    responses = iter(['yes', 'local'])
+    monkeypatch.setattr('builtins.input', lambda _: next(responses))
+    assert guide.choose_routing({})['X402_MANGROVE_ENVIRONMENT'] == 'local'
+    guide.run.assert_not_called()
+
+
+def test_terminal_launcher_preserves_failure_and_shows_recovery(tmp_path):
+    import subprocess
+    interpreter = tmp_path / 'python3.13'
+    interpreter.write_text('#!/bin/bash\nif [ "$1" = "-c" ]; then exit 0; fi\necho "Synthetic setup failure" >&2\nexit 7\n')
+    interpreter.chmod(0o700)
+    result = subprocess.run(['/bin/bash', str(ROOT / 'scripts/custody-setup.command')],
+                            env={'PATH': str(tmp_path) + ':/usr/bin:/bin'}, input='', capture_output=True, text=True)
+    assert result.returncode == 7
+    assert 'Synthetic setup failure' in result.stderr
+    assert 'stopped before completion' in result.stderr
+    assert 'run scripts/setup.sh again' in result.stderr

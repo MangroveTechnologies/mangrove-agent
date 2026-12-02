@@ -143,7 +143,7 @@ def offer():
     print('\nProtected wallet setup needs a separate human administrator window.')
     print('It will prepare the accounts, protected runtime and restricted workspace.')
     print('Your existing wallet, credentials and payment records will stay here.')
-    if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() != 'y':
+    if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
     print('Continue in the separate Terminal window. This setup has handed off without elevating.')
@@ -164,12 +164,28 @@ def choose_routing(cfg):
     environment = public.get('X402_MANGROVE_ENVIRONMENT', 'prod')
     destination = public.get('X402_MANGROVE_BASE_URL') or environment + ' service default'
     print('Current MangroveAI connection:', destination)
-    choice = input('Keep this connection [Enter], or type LOCAL to use localhost:5013: ').strip()
-    if choice == 'LOCAL':
-        public.update(X402_MANGROVE_ENVIRONMENT='local', X402_MANGROVE_BASE_URL='http://127.0.0.1:5013/api/v1')
-    elif choice:
-        raise ValueError('Connection choice was not recognized; no installation was started.')
+    while True:
+        choice = input('Keep this connection [Enter], or type LOCAL to use localhost:5013 (CANCEL to stop): ').strip()
+        if choice.upper() == 'LOCAL':
+            public.update(X402_MANGROVE_ENVIRONMENT='local', X402_MANGROVE_BASE_URL='http://127.0.0.1:5013/api/v1')
+            break
+        if not choice:
+            break
+        if choice.upper() == 'CANCEL':
+            raise ValueError('Setup cancelled; no installation was started.')
+        print('Choose the connection explicitly: press Enter to keep it, or type LOCAL. Yes/no does not select a server.')
     return public
+
+
+def approve_installation():
+    while True:
+        answer = input('Type INSTALL to authorize the installation described above, or CANCEL to stop: ').strip()
+        if answer == 'INSTALL':
+            return True
+        if not answer or answer.upper() in {'CANCEL', 'N', 'NO'}:
+            print('Installation cancelled. No installation was started. Run scripts/setup.sh to begin again.')
+            return False
+        print('No approval recorded. Type INSTALL exactly to approve, or CANCEL to stop.')
 
 
 def protected_record():
@@ -494,7 +510,7 @@ def human():
             print('The approval window starts at sign-in. Closing hides it; Quit stops desktop notifications.')
             print('Previously approved synchronization continues in custody. No action is approved automatically.')
             print('Existing wallets and credentials are not copied; no spending is authorized.')
-            if input('Type INSTALL to authorize this installation: ').strip() != 'INSTALL':
+            if not approve_installation():
                 return
             stage_and_provision(snapshot, expected, package, revision, public, receipt_key)
         record = protected_record()
