@@ -5,7 +5,8 @@
 Feature PRs go to `dev`; tested releases go from this repository's `dev` to `main`.
 `main` stays the public default. Both branches run the existing `lint-and-test` and
 `custody-security` jobs plus `Enforce Source Branch`. No staging branch, hosted environment,
-wallet configuration change, deployment credentials or automatic publication is introduced.
+wallet configuration change or deployment credentials are introduced. Tagged publication
+follows a reviewed dev-to-main merge and successful main CI, as described below.
 Public users can clone either branch; they cannot push without repository write access.
 
 ## Activation after review
@@ -35,6 +36,8 @@ Local branches are not remote branches. Nothing in this change pushes or applies
 6. Verify both branches' protection through the API/UI. Check that the three checks, one
    code-owner approval, stale-review dismissal, last-push approval, resolved discussions and
    up-to-date base are required; admin enforcement is on; force pushes and deletion are off.
+   Apply `.github/branch-protection/main-merge-method.json` as an active repository
+   ruleset for main so only merge commits are offered there; retain other rulesets.
    Keep default branch `main` and retain remote `dev` after releases. Do not enable automatic
    head-branch deletion without protecting the permanent dev branch.
 7. Retarget existing feature and dependency PRs to `dev`. Dependabot's configuration targets
@@ -66,6 +69,11 @@ The source check validates PR metadata, while code-owner review protects edits t
 It is not a tamper-proof policy against an administrator or a malicious approved workflow.
 
 ## Daily development
+
+The Engineering team is secret and GitHub rejects it as a CODEOWNER. The default
+CODEOWNERS entry lists its current members with repository write access instead.
+Keep that list current when team membership changes. A different eligible reviewer
+must approve after the last push; author self-approval does not satisfy protection.
 
 Create a feature branch from dev, make the change, and open a PR to dev. Fork contributors
 follow the same target. Checks run for every PR to either branch without path filters.
@@ -131,6 +139,47 @@ button end to end after activation by creating a release PR, approving its CI ru
 and running the button again to confirm it links to the same PR. Keep dev after
 merging with a merge commit. Local mocked tests cannot verify live permissions or
 GitHub's approval UI.
+
+## Tagged releases
+
+`main` remains the stable public default; feature and dependency PRs target `dev`.
+Before promoting dev, update the version together in `server/pyproject.toml`,
+`server/src/__init__.py`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
+`.cursor-plugin/plugin.json`, and `gemini-extension.json`. Add
+`release-notes/<version>.md`. The Perplexity hosted-service plugin has its own
+version and is not the local-agent distribution. Versions use stable
+`major.minor.patch`; the first tagged release uses the existing local-agent 0.3.0.
+Release PR CI checks these files against the live tag/release registry before
+merge, so a missing note, mismatched version, or already-used version fails early.
+
+After the human merges dev into main with a merge commit, main CI runs the full
+application and real custody checks. The **Publish Release** workflow then reads
+the exact tested source as data and verifies its upstream dev-to-main PR, merge
+parents, successful main-push CI jobs, matching version files, and release notes.
+It rejects a stale source when main has advanced, a squash/rebase promotion, a
+reused version pointing elsewhere, or a version older than the latest release.
+Only trusted main controller code executes with the release-writing token.
+
+The workflow creates `v<version>` and the GitHub release on that exact commit,
+then reads both back. It never merges, pushes main/dev, deploys, or restarts user
+installations. An existing stable release at the same source is an idempotent
+no-op. A tag at another source is never moved. A failed or uncertain write is not
+retried automatically: inspect the release and tag, then rerun the successful
+main CI to invoke qualification again. A same-source tag without a release can
+be recovered without moving it. No personal access token or organization policy
+bypass is installed.
+
+The organization currently denies Actions-created PRs. Use the documented
+maintainer fallback to open `dev` -> `main`; that restriction does not prevent
+the separate release workflow from using its scoped `contents: write` permission.
+The Prepare Release button remains available when organization policy permits
+creation, and it can find an existing PR without modifying it.
+
+Read-only qualification (no tag or release write) uses actual GitHub state:
+
+```sh
+python scripts/publish_release.py --source <full-main-merge-sha> --run-id <successful-main-ci-id>
+```
 
 ## Recovery
 

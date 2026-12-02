@@ -1,2 +1,3 @@
-# Default: engineering team reviews all PRs
-* @MangroveTechnologies/engineering
+# Engineering reviewers with repository write access. The secret Engineering
+# team cannot be a GitHub CODEOWNER; keep this list in sync with its membership.
+* @meho99 @Efem67 @Roger-RumbleFish @mangrove-one @nirajg0408 @AkshayDang
