@@ -222,7 +222,19 @@ def request(cfg, path, payload=None, *, authenticated=True, timeout=10):
             return json.loads(data)
     except urllib.error.HTTPError as exc:
         code = exc.code
-        exc.close()
+        # Only display fixed, reviewed diagnostics. Error bodies can contain
+        # secrets or terminal controls; never echo arbitrary server messages.
+        try:
+            body = exc.read(64 * 1024 + 1)
+            error = json.loads(body) if len(body) <= 64 * 1024 else {}
+        except (OSError, ValueError):
+            error = {}
+        finally:
+            exc.close()
+        if isinstance(error, dict) and error.get('code') == 'SIGNING_ERROR':
+            raise SetupError(f'Agent returned HTTP {code}; isolated custody could not perform this operation. '
+                             'Check custody configuration, migration, and policy in docs/custody.md. '
+                             'No automatic retry will be made.') from None
         raise SetupError(f'Agent returned HTTP {code}; check local authentication and server logs.') from None
     except (OSError, ValueError):
         raise SetupError('No valid response from the local agent. For wallet operations, list wallets before retrying.') from None
@@ -739,20 +751,20 @@ def guide(cfg, *, yes=False, docker=False):
     else:
         steps = []
         if selected == '1':
-            steps.append(('Create your wallet - creates an encrypted local wallet and prints its public address.',
+            steps.append(('Create your wallet in the installed custody service and return its public address.',
                           f'{cmd} --wallet create'))
         elif selected == '2':
-            steps.append(('Import your wallet - securely saves your existing wallet in this agent.',
-                          'Human administrator: custody-service.py admin --config POLICY import'))
+            steps.append(('Import your wallet in the separate custody service; give this agent only its public address.',
+                          'Use the installed admin import command in docs/custody.md#human-backup-and-import.'))
         else:
             steps.append(('List saved wallets - shows addresses on this network and their backup status.',
                           f'{cmd} --wallet list'))
         if selected != '2':
             steps.extend([
                 ('Save a backup - reveals the secret in your terminal so you can save it securely; skip if already backed up.',
-                 'Human administrator: custody-service.py admin --config POLICY backup WALLET_ADDRESS'),
+                 'Use the installed admin backup command in docs/custody.md#human-backup-and-import.'),
                 ('Confirm your backup - records that you have saved the secret outside this agent; skip if already confirmed.',
-                 'Human administrator: custody-service.py admin --config POLICY confirm-backup WALLET_ADDRESS'),
+                 'Use the installed admin confirm-backup command in docs/custody.md#human-backup-and-import.'),
             ])
         steps.extend([
             ('Select the payer - choose the saved wallet and review its spending limit.', f'{cmd} --wallet select'),
@@ -859,6 +871,37 @@ def saved_wallets(cfg):
     return result
 
 
+def require_custody(cfg):
+    """Free preflight, before any wallet prompt or mutation checkpoint."""
+    status = request(cfg, '/api/v1/agent/status', authenticated=False)
+    custody = status.get('custody') if isinstance(status, dict) else None
+    if not isinstance(custody, dict) or custody.get('configured') is not True:
+        raise SetupError(
+            'Wallet setup needs isolated custody before creating, recovering, or selecting a wallet. '
+            'The running agent does not report custody configured. No wallet request was sent; '
+            'existing wallets and setup progress are preserved. A host administrator must install '
+            'custody with separate restricted agent and custody OS users, then configure '
+            'CUSTODY_SOCKET and CUSTODY_UID. Follow docs/custody.md#administrator-installation '
+            'in a private administrator terminal; ordinary setup cannot install custody.')
+
+
+def require_wallet_custody(wallet):
+    if wallet.get('custody_status') != 'isolated':
+        raise SetupError(
+            'This saved wallet is not ready in isolated custody. Complete the administrator '
+            'migration and legacy retirement in docs/custody.md#existing-wallet-recovery-and-migration '
+            'before backup or payer selection. Existing wallet and setup progress are preserved.')
+
+
+def backup_instructions(addr):
+    """No guessed launcher paths or executable-looking POLICY placeholders."""
+    print('In a private administrator terminal, use the installed custody admin launcher.')
+    print('Run its backup operation for wallet ' + address(addr) + ' and save the secret securely.')
+    print('Then run its confirm-backup operation for that same address.')
+    print('Use the full commands for your OS in docs/custody.md#human-backup-and-import.')
+    print('The repository script alone is not an installed custody service. Never paste the backup here.')
+
+
 def choose_saved_wallet(wallets, *, payer=None):
     if not wallets:
         raise SetupError('No saved EVM wallet is available yet.')
@@ -868,7 +911,9 @@ def choose_saved_wallet(wallets, *, payer=None):
         key = str(i)
         addr = address(wallet['address'])
         addresses[key] = addr
-        status = 'Backed up' if wallet.get('backup_confirmed_at') else 'Backup needed'
+        status = ('Migration required' if wallet.get('custody_status') == 'migration_required'
+                  else 'Custody unavailable' if wallet.get('custody_status') != 'isolated'
+                  else 'Backed up' if wallet.get('backup_confirmed_at') else 'Backup needed')
         if addr.lower() == str(payer).lower():
             status = 'Current · ' + status
             default = key
@@ -888,24 +933,17 @@ def wait_for_backup(cfg, addr):
             wallet = next((w for w in saved_wallets(cfg) if w['address'].lower() == addr.lower()), None)
         if wallet is None:
             raise SetupError('Wallet is no longer available. No payer was selected.')
+        require_wallet_custody(wallet)
         if wallet.get('backup_confirmed_at'):
             flow_success('Backup confirmed')
             return True
         if not shown:
             flow_step(2, 'Save your backup', 'The human administrator must use a separate private custody terminal:')
-            flow_text('1. Open the protected custody installation, outside this agent', tone='2')
-            flow_text('Use the installed Python -I launcher and root-owned policy described in docs/custody.md.', tone='2')
-            print()
-            flow_text('2. Back up this exact wallet and save its secret securely', tone='2')
-            print('     custody-service.py admin --config POLICY backup ' + addr)
-            print()
-            flow_text('3. Confirm only after saving it outside the agent', tone='2')
-            print('     custody-service.py admin --config POLICY confirm-backup ' + addr)
-            print()
+            backup_instructions(addr)
             shown = True
         else:
             print()
-            flow_text('Backup not confirmed yet. Complete step 3 in your other terminal.', tone='33')
+            flow_text('Backup not confirmed yet. Complete confirm-backup in your private administrator terminal.', tone='33')
             print()
         reply = choose('Ready to continue?', {
             '1': 'Check backup and continue', '2': 'Finish later'}, '1')
@@ -928,6 +966,12 @@ def _onboard(cfg, *, yes=False):
         return
     if not sys.stdin.isatty():
         raise SetupError('Wallet setup requires an interactive terminal; use --yes to defer it.')
+    try:
+        require_custody(cfg)
+    except SetupError as exc:
+        print(str(exc))
+        print('Wallet setup deferred. No payment was made.')
+        return
     print()
     flow_text('PAYMENT WALLET', tone='1;36')
     flow_text(f'{payment_network(cfg)} · USDC', tone='2')
@@ -985,13 +1029,14 @@ def _onboard(cfg, *, yes=False):
             addr = choose_saved_wallet(wallets, payer=payer)
             if addr is None:
                 return
-            if active and active['address'].lower() == addr.lower() and active.get('backup_confirmed_at'):
+            if (active and active['address'].lower() == addr.lower() and active.get('backup_confirmed_at')
+                    and active.get('custody_status') == 'isolated'):
                 flow_success('Keeping your current wallet and spending settings')
                 flow_text(addr, tone='2')
                 return
         else:
             flow_step(1, 'Create your wallet' if action == 'create' else 'Import your wallet',
-                      f'{payment_network(cfg)} · Encrypted on this computer. No payment now.')
+                      f'{payment_network(cfg)} · Keys stay in the separate custody service. No payment now.')
             def pending():
                 state['stage'] = 'pending'
                 save_onboarding(state)
@@ -1025,6 +1070,12 @@ def _onboard(cfg, *, yes=False):
                 addr = choose_saved_wallet(wallets)
                 if addr is None:
                     return
+                candidate = next(w for w in wallets if w['address'].lower() == addr.lower())
+                try:
+                    require_wallet_custody(candidate)
+                except SetupError as exc:
+                    print(str(exc))
+                    return
                 state.update(stage='wallet', address=addr)
                 save_onboarding(state)
                 break
@@ -1034,6 +1085,14 @@ def _onboard(cfg, *, yes=False):
     flow_text('Wallet address', tone='2')
     flow_text(addr)
     print()
+    selected = next((w for w in saved_wallets(cfg) if w['address'].lower() == addr.lower()), None)
+    if selected is None:
+        raise SetupError('Wallet is no longer available. No payer was selected.')
+    try:
+        require_wallet_custody(selected)
+    except SetupError as exc:
+        print(str(exc))
+        return
     if (state['stage'] == 'selected' and cfg.get('X402_PAYER_WALLET') == addr):
         print('Payment settings already confirmed. Continuing application and verification.')
         return
@@ -1074,6 +1133,20 @@ def finish_onboarding(cfg):
             and state.get('address') == cfg.get('X402_PAYER_WALLET')
             and state.get('network') == cfg.get('X402_NETWORK')):
         # Called only after the shell has applied config and verified local access.
+        # A deferred onboarding run must not make a stale selected checkpoint
+        # look complete merely because its public payer is still in config.
+        try:
+            require_custody(cfg)
+            wallet = next((w for w in saved_wallets(cfg)
+                           if w['address'].lower() == state['address'].lower()), None)
+            if wallet is None:
+                raise SetupError('Selected wallet is unavailable; setup progress is preserved.')
+            require_wallet_custody(wallet)
+            if not wallet.get('backup_confirmed_at'):
+                raise SetupError('Custody backup is not confirmed; setup progress is preserved.')
+        except SetupError as exc:
+            print(str(exc))
+            return
         path.unlink()
         print()
         flow_success('Wallet configuration complete.')
@@ -1215,6 +1288,8 @@ def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mu
         raise SetupError('Run wallet commands yourself in an interactive terminal.')
     if upstream_key(cfg):
         raise SetupError('These payment-wallet commands require x402 mode; run setup --auth x402 first.')
+    if action in {'create', 'select'}:
+        require_custody(cfg)
     wallets = check(cfg)
     chain, net, label = network(cfg)
     if not guided:
@@ -1242,6 +1317,7 @@ def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mu
             choice = choose('Select a payment wallet:', {str(i): address(w['address']) for i, w in enumerate(eligible, 1)}, '1')
             item = eligible[int(choice) - 1]
         addr = address(item['address'])
+        require_wallet_custody(item)
         if not item.get('backup_confirmed_at'):
             raise SetupError('The human custody administrator must back up this wallet and confirm its backup before selecting it.')
         budget = request(cfg, '/api/v1/agent/x402/spend')
@@ -1302,8 +1378,8 @@ def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mu
     payload = {'chain': 'evm', 'network': net, 'chain_id': chain, 'label': 'x402 payments'}
     if action == 'import':
         raise SetupError('Wallet import runs only in the isolated custody administrator terminal. '
-                         'Ask the human administrator to run custody-service.py admin --config '
-                         'POLICY import, then select the public address here.')
+                         'Use the installed admin import command in docs/custody.md#human-backup-and-import, '
+                         'then select the public address here.')
     # Persist only public recovery metadata before sending a mutation. An uncertain
     # response must never result in an automatic second create/import request.
     if before_mutation is not None:
@@ -1326,12 +1402,10 @@ def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mu
         print('Step 4. Check the address above - it should match the wallet you intended to import.')
         if result.get('backup_required'):
             print('This saved wallet still needs backup confirmation. After saving its secret securely:')
-            print(f'  Human administrator: custody-service.py admin --config POLICY confirm-backup {addr}')
+            backup_instructions(addr)
     if action == 'create':
         print('Save your backup yourself in a private terminal:')
-        print(f'  Human administrator: custody-service.py admin --config POLICY backup {addr}')
-        print('Only after saving it:')
-        print(f'  Human administrator: custody-service.py admin --config POLICY confirm-backup {addr}')
+        backup_instructions(addr)
     print('Next: select this wallet as payer and review its spending limit:')
     print('  ./scripts/setup.sh --wallet select')
     print('No payment was made.')

@@ -80,6 +80,63 @@ jobs:
       - name: Verify real processes, OS users, signatures and adversarial requests
         run: docker run --rm --network none mangrove-custody-security
 
+  custody-macos-install:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install checksum-pinned Python.org framework on disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Published checksum: https://www.python.org/downloads/release/python-31317/
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            https://www.python.org/ftp/python/3.13.17/python-3.13.17-macos11.pkg \
+            --output "$RUNNER_TEMP/custody-python.pkg"
+          printf '%s  %s\n' 3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3 "$RUNNER_TEMP/custody-python.pkg" | shasum -a 256 -c -
+          pkgutil --check-signature "$RUNNER_TEMP/custody-python.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/custody-python.pkg" -target /
+      - name: Create restricted client identity and run native installation acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          custody_python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
+          agent_uid=$("$custody_python" -I -c 'import pwd; used={p.pw_uid for p in pwd.getpwall()}; print(next(i for i in range(450,500) if i not in used))')
+          sudo sysadminctl -addUser _mangrove_agent -UID "$agent_uid" -GID 20 -home /var/empty -shell /usr/bin/false -roleAccount
+          "$custody_python" -I scripts/setup-custody-macos.py check \
+            --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
+          sudo "$custody_python" -I scripts/setup-custody-macos.py install \
+            --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
+          # A second installation must refuse rather than replace state.
+          if sudo "$custody_python" -I scripts/setup-custody-macos.py install \
+              --python "$custody_python" --agent-user _mangrove_agent; then
+            echo 'Unexpectedly accepted an existing installation'
+            exit 1
+          fi
+          # Only this disposable CI runner uses root to arrange identities.
+          # The connector itself runs without elevation and writes only its own config.
+          client_dir=/Users/Shared/mangrove-custody-client-acceptance
+          sudo install -d -o "$agent_uid" -m 0700 "$client_dir"
+          sudo -H -u _mangrove_agent "$custody_python" -I -c '
+          import json,os,secrets,sys
+          from pathlib import Path
+          os.umask(0o077)
+          cfg={"AUTH_ENABLED":True,"API_KEYS":secrets.token_urlsafe(32),"MANGROVE_ACCESS_MODE":"x402"}
+          Path(sys.argv[1]).write_text(json.dumps(cfg))
+          ' "$client_dir/local-config.json"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json" --check
+          if "$custody_python" -I scripts/connect-custody.py \
+              --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json"; then
+            echo 'Unexpectedly accepted the administrator desktop identity'
+            exit 1
+          fi
+      - name: Stop native service on disposable runner
+        if: always()
+        run: sudo launchctl bootout system/io.mangrove.custody || true
+
   lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -121,6 +178,8 @@ jobs:
           ruff check --config server/pyproject.toml
           scripts/custody-service.py scripts/custody-retire-legacy.py
           scripts/install-custody.py scripts/custody_security_e2e.py scripts/hash_custody_lock.py
+          scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
+          scripts/connect-custody.py server/tests/unit/test_connect_custody.py
           server/tests/unit/test_custody.py server/tests/unit/test_transaction_intent.py
 
       - name: Verify shared agent instructions and client launchers
