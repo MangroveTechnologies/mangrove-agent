@@ -80,6 +80,54 @@ administrator installation and migration requirements below still apply.
 
 ## Administrator installation
 
+### Start from setup.sh on macOS
+
+Run `./scripts/setup.sh` interactively and select wallet/x402 access. When the
+default custody installation is missing, setup offers to open its guided
+installer in a separate macOS Terminal window. The original setup exits and
+releases its lock; it never requests administrator credentials or elevates.
+`--yes`, non-interactive setup, Docker, API-key and OAuth access do not provision
+custody or open an administrator window.
+
+In that independent human window, review the source revision and public service
+destination (or choose `LOCAL` for `http://127.0.0.1:5013/api/v1`), then type
+`INSTALL`. The guided installer:
+
+1. Downloads the checksum-pinned Python.org 3.13 runtime if missing, checks its
+   package signature, and protects that framework before running Python as root.
+2. Creates the standard `mangrove-agent` login if missing, using the hidden system
+   password prompt. Existing account passwords are never reset. The existing
+   macOS custody installer creates the separate non-login custody account,
+   installs the protected service, starts launchd and checks socket identities.
+3. Prepares a root-owned template from the clean committed source. Git-ignored
+   files, local credentials, wallets, databases and recovery checkpoints are not
+   copied. Dirty tracked source or missing committed installer files are refused.
+4. Revokes the administrator terminal's sudo ticket and switches with `su` to
+   the restricted account, asking for that account's password. The restricted
+   process prepares `~/MangroveAgent`, generates its own local API credentials,
+   connects custody, and runs the ordinary setup script on port 9083.
+5. Leaves a restricted login shell open for the coding client after setup.
+
+Fresh guided installation uses Base Sepolia and disables batch payments. Only
+validated public MangroveAI service overrides are carried from the original
+configuration, and the fresh protected application receives the same overrides.
+Wallet selection, signing permissions, budgets, deposits and secret migration
+are not transferred or approved by installing. Backup/import and spending
+approval still use the independent human administration operations below.
+
+Rerunning `setup.sh` from the original checkout can reopen the same managed
+installation and restricted workspace without copying source or resetting
+configuration. A custom custody socket is never silently replaced. Installations
+without this guide's completion record, interrupted installs and source upgrades
+require administrator inspection; this entry point does not delete private state
+or implement repair/upgrade/rollback. The new workspace is a source snapshot, not
+a Git checkout. Your original checkout and any legacy wallets remain intact.
+
+The separate Terminal must be controlled by the human, outside the coding
+client. Opening a window or checking a TTY cannot prove human independence, and
+this does not remove privileges from an already-running desktop coding client.
+Run the coding client under the restricted account using its own sign-in.
+
 ### Guided fresh installation on macOS
 
 The maintained macOS entry point is `scripts/setup-custody-macos.py` in this

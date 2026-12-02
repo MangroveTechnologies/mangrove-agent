@@ -293,6 +293,19 @@ else
 fi
 ok "config ready; existing wallets and spending records preserved"
 
+# The macOS handoff opens an independent human Terminal. This process never
+# invokes sudo, receives an administrator password, or copies wallet state.
+# Unattended/API-key/OAuth setup continues without provisioning custody.
+if [ "$MODE" = bare ] && [ "$ASSUME_YES" = no ] && [ -t 0 ]; then
+  CUSTODY_HANDOFF=0
+  "$PY" -I "$SCRIPT_DIR/custody_bootstrap.py" offer || CUSTODY_HANDOFF=$?
+  case "$CUSTODY_HANDOFF" in
+    0) ;;
+    20) exit 0 ;;
+    *) fail "Custody setup could not continue. Existing state was preserved." ;;
+  esac
+fi
+
 # -- 2. agent-data directory -------------------------------------------------
 
 step "2. agent-data/ directory"

@@ -335,6 +335,9 @@ def checkout(tmp_path):
     for name in ['setup.sh', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
                  'agent_context.py', 'local_mcp_bridge.py']:
         shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
+    # Shell orchestration never opens real administrator windows. The handoff
+    # helper's real behavior is covered independently in test_custody_bootstrap.
+    (repo / 'scripts/custody_bootstrap.py').write_text('raise SystemExit(0)\n')
     for name in ['SAGE.md', '.claude/rules/trading-bot-workflow.md',
                  '.claude/rules/wallet-presentation.md', '.claude/rules/risk-management.md']:
         destination = repo / name
