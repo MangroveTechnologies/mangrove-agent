@@ -47,6 +47,53 @@ silently enables local in-process signing.
 
 ## Administrator installation
 
+### Guided fresh installation on macOS
+
+The maintained macOS entry point is `scripts/setup-custody-macos.py` in this
+repository. Run it from the reviewed checkout in a human administrator terminal.
+It checks prerequisites, creates a non-login `_mangrove_custody` role account
+when missing, invokes the locked-dependency installer, installs and starts the
+launchd service, and verifies that the restricted agent UID can list public
+wallet metadata while the administrator's ordinary UID is rejected. It never
+creates/imports/migrates a wallet, reads a backup, or grants signing authority.
+
+First create a **standard**, non-administrator `mangrove-agent` login using macOS
+Users & Groups, or the following command. Enter passwords only at the hidden
+terminal prompts, never as command arguments or in chat:
+
+```bash
+sudo /usr/sbin/sysadminctl -addUser mangrove-agent -fullName "Mangrove Agent" -shell /bin/zsh -password -
+```
+
+Use the installed Python.org framework executable, for example Python 3.12:
+
+```bash
+/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 -I scripts/setup-custody-macos.py check --python /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 --protect-python-framework
+sudo /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 -I scripts/setup-custody-macos.py install --python /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 --protect-python-framework
+```
+
+`check` is read-only. `--protect-python-framework` explicitly permits `install`
+to make that shared Python framework version root-owned and remove group/other
+write access, including from its `Versions` parent. Other Python versions are
+not changed. Omit the flag when the runtime is already protected. External
+symlinks, extended ACLs, non-framework runtimes and unsafe ancestors are refused;
+this tool does not download or select a Python runtime for the administrator.
+Use `--agent-user` and `--custody-user` for existing custom accounts.
+
+This entry point is for a fresh installation. Existing destination paths or a
+service definition cause a refusal, preserving private state. If installation
+is interrupted, inspect the partial state before repair; rerunning is not an
+upgrade or rollback operation. Recoverable lifecycle work is tracked in
+[issue #280](https://github.com/MangroveTechnologies/mangrove-agent/issues/280).
+
+After the installation check passes, run **both** the coding client and payment
+agent as the restricted login, configure the public socket/UID printed by the
+installer, and complete the independent migration/backup/signing-policy steps
+below. A service installation check is not funded-payment acceptance or proof
+that an existing desktop client's privileges have been removed.
+
+### Manual installation on Linux or macOS
+
 Create a restricted agent OS user and a separate non-login custody OS user using
 the host's account-management tools. Run the coding client and agent service as
 the restricted agent user. Keep administrator authentication outside that client.
@@ -145,12 +192,12 @@ sudo -u mangrove-custody /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove
 sudo -u mangrove-custody /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove-custody/scripts/custody-service.py admin --config /etc/mangrove-custody/policy.json import --chain evm --network testnet --chain-id 84532
 ```
 
-For macOS with the default installation paths and account name:
+For macOS with the guided installer's paths and `_mangrove_custody` account:
 
 ```bash
-sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json backup WALLET_ADDRESS
-sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json confirm-backup WALLET_ADDRESS
-sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json import --chain evm --network testnet --chain-id 84532
+sudo -u _mangrove_custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json backup WALLET_ADDRESS
+sudo -u _mangrove_custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json confirm-backup WALLET_ADDRESS
+sudo -u _mangrove_custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json import --chain evm --network testnet --chain-id 84532
 ```
 
 These commands require the administrator installation above. If its interpreter,
