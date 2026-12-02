@@ -37,7 +37,7 @@ def ready_custody_preflight(monkeypatch):
     """Existing workflow cases assume custody ready; failure cases live in test_wallet_setup."""
     monkeypatch.setattr(setup, 'setup_status', lambda *a, **k: {
         'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved',
-        'payment_policy': 'configured', 'signed': False, 'funds_checked': False})
+        'payment_policy': 'configured', 'limits': {'lifetime_micro_usd': 25_000_000}, 'signed': False, 'funds_checked': False})
 
 
 def arguments(**kwargs):
@@ -179,33 +179,38 @@ def wallet_config():
             'LOCAL_AGENT_URL': 'http://127.0.0.1:9080'}
 
 
-def test_create_uses_configured_chain_and_no_automatic_backup(interactive, monkeypatch, capsys):
-    monkeypatch.setattr(setup, 'check', lambda cfg: [])
-    monkeypatch.setattr('builtins.input', lambda _: 'CREATE')
-    wire = Mock(return_value={'address': ADDR, 'vault_token': 'do-not-display', 'secret': 'do-not-display'})
+@pytest.mark.parametrize('action', ['create', 'import'])
+def test_wallet_operation_waits_for_human_and_only_reads_public_metadata(interactive, monkeypatch, capsys, action):
+    wallet = dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
+                  network='testnet', backup_confirmed_at=None, secret='must-not-display', vault_token='must-not-display')
+    reads = Mock(side_effect=[[], [wallet]])
+    monkeypatch.setattr(setup, 'check', reads)
+    choices = iter(['1', '1'])
+    monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
+    monkeypatch.setattr(setup, 'hidden', Mock(side_effect=AssertionError('No secret input')))
+    wire = Mock(side_effect=AssertionError('No wallet HTTP mutation'))
     monkeypatch.setattr(setup, 'request', wire)
-    setup.wallet_action('create', wallet_config())
-    assert wire.call_count == 1
-    assert wire.call_args.args[1] == '/api/v1/agent/wallet/create'
-    assert wire.call_args.args[2]['chain_id'] == 84532
-    assert 'do-not-display' not in capsys.readouterr().out
+    assert setup.wallet_action(action, wallet_config()) == ADDR
+    assert reads.call_count == 2
+    wire.assert_not_called()
+    output = capsys.readouterr().out
+    assert 'must-not-display' not in output
+    assert 'Human Wallet Approvals' in output
 
-
-def test_retired_import_never_prompts_for_secret_or_sends_http(interactive, monkeypatch, capsys):
+def test_import_can_pause_with_checkpoint_without_secret_or_mutation(interactive, monkeypatch, capsys):
     monkeypatch.setattr(setup, 'check', lambda cfg: [])
-    monkeypatch.setattr('builtins.input', lambda _: 'IMPORT')
+    monkeypatch.setattr(setup, 'choose', lambda *a: '2')
     hidden = Mock(side_effect=AssertionError('Secret prompt forbidden'))
     wire = Mock(side_effect=AssertionError('Import HTTP forbidden'))
-    before = Mock(side_effect=AssertionError('No mutation checkpoint needed'))
+    before = Mock()
     monkeypatch.setattr(setup, 'hidden', hidden)
     monkeypatch.setattr(setup, 'request', wire)
-    with pytest.raises(setup.SetupError, match='isolated custody administrator'):
+    with pytest.raises(setup.SetupError, match='setup paused'):
         setup.wallet_action('import', wallet_config(), before_mutation=before)
     hidden.assert_not_called()
     wire.assert_not_called()
-    before.assert_not_called()
+    before.assert_called_once()
     assert 'vault_token' not in capsys.readouterr().out
-
 
 def test_select_requires_backup_before_config_mutation(interactive, monkeypatch):
     monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
@@ -222,17 +227,16 @@ def test_select_preserves_ledger_and_saves_only_config(interactive, monkeypatch)
     monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
-    replies = iter(['5', 'SELECT'])
+    replies = iter(['SELECT'])
     monkeypatch.setattr('builtins.input', lambda _: next(replies))
     write = Mock()
     monkeypatch.setattr(setup, 'atomic_config', write)
     wire = Mock(return_value={'cap_usd': 25, 'cap_source': 'config', 'exhausted': False})
     monkeypatch.setattr(setup, 'request', wire)
     setup.wallet_action('select', wallet_config())
-    assert write.call_args.args[0]['X402_SPEND_CAP_USD'] == 5
+    assert write.call_args.args[0]['X402_SPEND_CAP_USD'] == 25
     assert write.call_args.args[0]['X402_PAYER_WALLET'] == ADDR
-    assert wire.call_count == 1
-    assert wire.call_args.args[1] == '/api/v1/agent/x402/spend'
+    wire.assert_not_called()
 
 
 @pytest.fixture
@@ -915,16 +919,17 @@ def test_readiness_refuses_unprotected_server(monkeypatch):
         setup.check(wallet_config())
 
 
-@pytest.mark.parametrize('cap', ['NaN', 'Infinity', '-1', '0', '0.0000001', '1000001'])
-def test_invalid_cap_never_changes_configuration(interactive, monkeypatch, cap):
+@pytest.mark.parametrize('cap', ['NaN', 'Infinity', -1, 0, True, None, 0.1])
+def test_invalid_custody_approved_cap_never_changes_configuration(interactive, monkeypatch, cap):
     monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
-    monkeypatch.setattr('builtins.input', lambda _: cap)
-    monkeypatch.setattr(setup, 'request', lambda *a: {'cap_usd': 25, 'cap_source': 'config'})
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('Invalid policy must refuse before selection')))
+    monkeypatch.setattr(setup, 'setup_status', lambda *a, **k: {'service': 'ready', 'identity': 'approved',
+                                                            'payment_policy': 'configured', 'limits': {'lifetime_micro_usd': cap}})
     write = Mock()
     monkeypatch.setattr(setup, 'atomic_config', write)
-    with pytest.raises(setup.SetupError, match='positive cap'):
+    with pytest.raises(setup.SetupError, match='invalid approved limits'):
         setup.wallet_action('select', wallet_config())
     assert not write.called
 
@@ -1080,21 +1085,22 @@ def test_headers_helper_socket_stdout(tmp_path, metadata):
         assert not output
 
 
-def test_authorized_period_cap_cannot_be_silently_overridden(interactive, monkeypatch):
+def test_agent_cannot_override_missing_human_permissions_with_a_budget_input(interactive, monkeypatch):
     monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
-    monkeypatch.setattr(setup, 'choose', lambda *a: '1')
-    monkeypatch.setattr('builtins.input', lambda _: '5')
-    wire = Mock(return_value={'cap_usd': 100, 'cap_source': 'authorized', 'exhausted': True})
+    choices = iter(['1', '2'])
+    monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
+    monkeypatch.setattr(setup, 'setup_status', lambda *a, **k: {'service': 'ready', 'identity': 'policy_required',
+                                                            'payment_policy': 'policy_required'})
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No agent spending approval input')))
+    wire = Mock(side_effect=AssertionError('No budget-reset call'))
     monkeypatch.setattr(setup, 'request', wire)
     write = Mock()
     monkeypatch.setattr(setup, 'atomic_config', write)
-    with pytest.raises(setup.SetupError, match='authorized period cap overrides'):
+    with pytest.raises(setup.SetupError, match='Permissions are not active'):
         setup.wallet_action('select', wallet_config())
-    assert not write.called
-    assert wire.call_count == 1
-    assert wire.call_args.args[1] == '/api/v1/agent/x402/spend'
-
+    write.assert_not_called()
+    wire.assert_not_called()
 
 @pytest.mark.parametrize('existing_key', ['', 'prod_existing'])
 @pytest.mark.parametrize('selection', ['1', '2', 'default'])
@@ -1583,7 +1589,7 @@ def test_select_existing_evm_wallet_on_configured_network(interactive, monkeypat
                 network='testnet', backup_confirmed_at='2026-09-18')
     monkeypatch.setattr(setup, 'check', lambda cfg: [item])
     monkeypatch.setattr(setup, 'choose', lambda *args: '1')
-    replies = iter(['', 'SELECT'])
+    replies = iter(['SELECT'])
     monkeypatch.setattr('builtins.input', lambda _: next(replies))
     wire = Mock(return_value={'cap_usd': 2, 'cap_source': 'authorized'})
     monkeypatch.setattr(setup, 'request', wire)
@@ -1594,10 +1600,9 @@ def test_select_existing_evm_wallet_on_configured_network(interactive, monkeypat
     setup.wallet_action('select', cfg)
     assert cfg['X402_NETWORK'] == target
     assert cfg['X402_PAYER_WALLET'] == ADDR
-    assert cfg['X402_SPEND_CAP_USD'] == 2
+    assert cfg['X402_SPEND_CAP_USD'] == 25
     assert item['chain_id'] == 84532
-    assert wire.call_count == 1
-    assert wire.call_args.args[1] == '/api/v1/agent/x402/spend'
+    wire.assert_not_called()
     write.assert_called_once()
 
 
@@ -1772,46 +1777,38 @@ def wizard(tmp_path, monkeypatch, interactive):
     return cfg, wallets, checkpoint
 
 
-def test_wizard_creates_once_then_selects_same_wallet(wizard, monkeypatch, capsys):
-    action = 'create'
+def test_wizard_waits_for_human_creation_then_selects_public_wallet(wizard, monkeypatch, capsys):
     cfg, wallets, checkpoint = wizard
-    choices = iter(['1' if action == 'create' else '2', '1'])
-    monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
-    responses = iter([action.upper()] + (['BACKED UP'] if action == 'import' else []) + ['', 'SELECT'])
-    monkeypatch.setattr('builtins.input', lambda _: next(responses))
-    monkeypatch.setattr(setup, 'hidden', lambda _: 'synthetic-secret')
+    turns = []
+    def choose(prompt, *args):
+        turns.append(prompt)
+        if prompt == 'Continue after the human approval screen:':
+            assert json.loads(checkpoint.read_text())['stage'] == 'pending'
+            wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
+        return '1'
+    monkeypatch.setattr(setup, 'choose', choose)
+    monkeypatch.setattr('builtins.input', lambda _: 'SELECT')
+    monkeypatch.setattr(setup, 'hidden', Mock(side_effect=AssertionError('No secret input')))
     real_write = setup.atomic_config
     writes = []
     monkeypatch.setattr(setup, 'atomic_config', lambda value, **kw: real_write(value, **kw) if kw else writes.append(dict(value)))
-    def wire(config, path, payload=None):
-        if path.endswith('/stash-secret'):
-            return {'vault_token': 'synthetic_token_1234567890'}
-        if path.endswith('/' + action):
-            assert json.loads(checkpoint.read_text())['stage'] == 'pending'
-            assert payload['chain_id'] == 8453 and payload['network'] == 'mainnet'
-            wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
-            return {'address': ADDR, 'vault_token': 'must-not-print'}
-        assert path.endswith('/x402/spend')
-        return {'cap_usd': 25, 'cap_source': 'config', 'exhausted': False}
-    request = Mock(side_effect=wire)
+    request = Mock(side_effect=AssertionError('No wallet or budget HTTP mutation'))
     monkeypatch.setattr(setup, 'request', request)
     setup.onboard(cfg)
-    assert sum(c.args[1].endswith('/' + action) for c in request.call_args_list) == 1
+    request.assert_not_called()
     assert writes[0]['X402_PAYER_WALLET'] == ADDR
     assert json.loads(checkpoint.read_text())['stage'] == 'selected'
     assert checkpoint.stat().st_mode & 0o777 == 0o600
+    assert len(wallets) == 1
     output = capsys.readouterr().out
-    assert 'synthetic-secret' not in output and 'must-not-print' not in output
+    assert 'Human Wallet Approvals' in output
     assert 'testnet' not in output.lower()
-    assert '--wallet select' not in output and 'Run ./scripts/setup.sh --yes' not in output
-    assert 'synthetic_token' not in checkpoint.read_text()
+    assert '--wallet select' not in output
 
-
-def test_wizard_import_redirects_to_human_admin_without_secret_or_checkpoint(wizard, monkeypatch, capsys):
+def test_wizard_import_waits_for_human_with_resumable_public_checkpoint(wizard, monkeypatch, capsys):
     cfg, wallets, checkpoint = wizard
-    choices = iter(['2', '4'])  # Import instruction, then finish wallet setup later.
+    choices = iter(['2', '2', '2'])  # import, pause, finish recovery later
     monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
-    monkeypatch.setattr('builtins.input', lambda _: 'IMPORT')
     hidden = Mock(side_effect=AssertionError('Secret input forbidden'))
     request = Mock(side_effect=AssertionError('No wallet HTTP mutation permitted'))
     monkeypatch.setattr(setup, 'hidden', hidden)
@@ -1819,12 +1816,11 @@ def test_wizard_import_redirects_to_human_admin_without_secret_or_checkpoint(wiz
     setup.onboard(cfg)
     hidden.assert_not_called()
     request.assert_not_called()
-    assert wallets == [] and not checkpoint.exists()
+    assert wallets == []
+    assert json.loads(checkpoint.read_text()) == {'stage': 'pending', 'action': 'import', 'network': cfg['X402_NETWORK']}
     output = capsys.readouterr().out
-    assert 'isolated custody administrator' in output
-    assert 'No wallet mutation was sent' in output
+    assert 'Human Wallet Approvals' in output
     assert 'Private key or recovery phrase' not in output
-
 
 def test_backup_enter_does_not_confirm_and_admin_commands_pin_wallet(wizard, monkeypatch, capsys):
     cfg, wallets, _ = wizard
@@ -1841,9 +1837,9 @@ def test_backup_enter_does_not_confirm_and_admin_commands_pin_wallet(wizard, mon
     assert setup.wait_for_backup(cfg, ADDR)
     assert len(turns) == 2
     output = capsys.readouterr().out
-    assert 'backup operation for wallet ' + ADDR in output
-    assert 'confirm-backup operation for that same address' in output
-    assert output.count('backup operation for wallet ') == 1
+    assert 'select wallet ' + ADDR in output
+    assert 'confirm the backup in that window' in output
+    assert output.count('select wallet ') == 1
     assert 'POLICY' not in output
     assert '/untrusted/checkout' not in output
     assert './scripts/reveal-secret.sh' not in output
@@ -1983,7 +1979,7 @@ def test_guided_shell_one_session_applies_wallet_and_restarts(checkout, action, 
     repo, env = checkout
     server = repo / 'server/uvicorn.py'
     source = server.read_text().replace("{'service': 'unconfigured', 'signed': False, 'funds_checked': False}",
-        "{'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved', 'payment_policy': 'configured', 'signed': False, 'funds_checked': False}")
+        "{'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved', 'payment_policy': 'configured', 'limits': {'lifetime_micro_usd': 25000000}, 'signed': False, 'funds_checked': False}")
     source = source.replace("self.path.endswith('/wallet/setup-status')", "self.path.split('?')[0].endswith('/wallet/setup-status')")
     source = source.replace('class Handler', '''with open('starts.jsonl', 'a') as f: f.write(json.dumps(cfg)+'\\n')
 class Handler''')
@@ -2037,25 +2033,18 @@ class Handler''')
     try:
         expect('Set up your payment wallet:')
         send('1' if action == 'create' else '2')
-        expect('Type ' + action.upper())
-        send(action.upper())
-        if action == 'import':
-            expect('Type BACKED UP')
-            send('BACKED UP')
-            expect('Private key or recovery phrase (hidden; never paste into chat):')
-            send('synthetic-secret')
-            expect('Does this address match')
-            send('1')
-        else:
-            expect('Ready to continue?')
-            # This emulates the independently confirmed backup state, without
-            # revealing any secret in the test harness.
-            wallet_file = repo / 'wallets.json'
-            wallets = json.loads(wallet_file.read_text())
-            wallets[0]['backup_confirmed_at'] = 'confirmed-in-private-terminal'
-            wallet_file.write_text(json.dumps(wallets))
-            send('')
-        expect('Spending cap in USD [25]')
+        expect('Continue after the human approval screen:')
+        # Emulate the separate authenticated desktop completing creation; setup
+        # gets only public metadata, never a secret or a create HTTP endpoint.
+        wallet_file = repo / 'wallets.json'
+        wallet_file.write_text(json.dumps([dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at=None)]))
+        send('1')
+        expect('Choose a saved wallet:')
+        send('1')
+        expect('Ready to continue?')
+        wallets = json.loads(wallet_file.read_text())
+        wallets[0]['backup_confirmed_at'] = 'confirmed-in-independent-screen'
+        wallet_file.write_text(json.dumps(wallets))
         send('')
         expect('Type SELECT')
         send('SELECT')
@@ -2082,9 +2071,7 @@ class Handler''')
         starts = [json.loads(line) for line in (repo / 'starts.jsonl').read_text().splitlines()]
         assert len(starts) == 2 and starts[-1]['X402_PAYER_WALLET'] == ADDR
         assert starts[-1]['X402_NETWORK'] == 'eip155:84532'
-        mutations = (repo / 'mutations.jsonl').read_text()
-        assert mutations.count('/' + action + '"') == 1
-        assert '/confirm-backup' not in mutations
+        assert not (repo / 'mutations.jsonl').exists()
         assert not (repo / 'agent-data/wallet-setup.json').exists()
         assert not (repo / 'agent-data/.setup.lock').exists()
         assert (repo / 'robinhood-connected').exists() == (action == 'import')
@@ -2676,8 +2663,10 @@ def test_normal_setup_prepares_exact_amount_or_resumes_pending(monkeypatch, tmp_
         return '5'
     monkeypatch.setattr('builtins.input', answer)
     calls = []
-    def request(cfg, path, body):
+    def request(cfg, path, body=None):
         calls.append((path, body))
+        if path.endswith('/approval'):
+            return {'state': 'rejected'}
         return {'depositId': '00000000-0000-0000-0000-000000000001',
                 'approvalRequest': {'arguments': {'message': {'value': 5000000}}}}
     monkeypatch.setattr(setup, 'request', request)
@@ -2685,7 +2674,8 @@ def test_normal_setup_prepares_exact_amount_or_resumes_pending(monkeypatch, tmp_
                        'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
     assert len(prompts) == (0 if pending else 1)
     assert calls == [('/api/v1/agent/x402/channel/deposit/prepare',
-                      {'top_up': False} if pending else {'top_up': False, 'amount_usdc': '5'})]
+                      {'top_up': False} if pending else {'top_up': False, 'amount_usdc': '5'}),
+                     ('/api/v1/agent/x402/channel/deposit/00000000-0000-0000-0000-000000000001/approval', None)]
 
 
 def test_setup_escrow_failure_does_not_become_empty_balance(monkeypatch):
@@ -2715,3 +2705,28 @@ def test_setup_escrow_can_finish_funding_later(monkeypatch):
     monkeypatch.setattr(setup, 'escrow_command', lambda *a, **k: pytest.fail('Deferred funding must not prepare'))
     setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
                        'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
+
+
+@pytest.mark.parametrize('decision', ['approved', 'rejected', 'expired'])
+def test_guided_deposit_resumes_only_exact_human_approved_id(monkeypatch, tmp_path, decision):
+    identifier = '00000000-0000-0000-0000-000000000001'
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'CONFIG', tmp_path / 'config.json')
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': [], 'pendingDeposits': []})
+    monkeypatch.setattr('builtins.input', lambda _: '5')
+    monkeypatch.setattr(setup.time, 'sleep', lambda _: None)
+    states = iter(['pending', decision])
+    calls = []
+    def request(_cfg, path, body=None):
+        calls.append((path, body))
+        if path.endswith('/prepare'):
+            return {'depositId': identifier, 'approvalRequest': {'arguments': {'message': {'value': 5000000}}}}
+        if path.endswith('/approval'):
+            assert identifier in path
+            return {'state': next(states)}
+        assert path.endswith('/' + identifier + '/submit') and decision == 'approved'
+        return {'state': 'submitted'}
+    monkeypatch.setattr(setup, 'request', request)
+    setup.escrow_command({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True}, 'prepare', auto_submit=True)
+    assert sum(path.endswith('/prepare') for path, _ in calls) == 1
+    assert sum(path.endswith('/submit') for path, _ in calls) == (1 if decision == 'approved' else 0)

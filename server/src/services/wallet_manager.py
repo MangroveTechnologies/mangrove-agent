@@ -498,11 +498,10 @@ def create_wallet(
 ) -> WalletCreateResponse:
     """Create and encrypt a wallet inside the dedicated custody service. Returns public metadata and human backup instructions, with an empty deprecated vault_token field."""
     if not custody_runtime.active():
-        response = WalletCreateResponse.model_validate(custody_client.call("create_wallet", {
-            "chain": chain, "network": network, "chain_id": chain_id, "label": label,
-        }))
-        _cache_wallet_metadata(response.model_dump(mode="json"))
-        return response
+        raise SigningError(
+            "Wallet creation requires a separate human approval in the protected wallet screen.",
+            suggestion="Open Wallets and backups in the independent custody approval screen, create or import the wallet, then refresh the wallet list. This does not authorize spending.",
+        )
     chain_normalized = chain.lower()
     if chain_normalized == "xrpl":
         from xrpl.wallet import Wallet

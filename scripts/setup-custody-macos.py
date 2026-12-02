@@ -173,7 +173,10 @@ def install(args):
         if custody is None or custody.pw_uid != role_uid or custody.pw_shell != '/usr/bin/false':
             raise ValueError('macOS did not create the expected custody role account. Stop for inspection.')
     options = low_level.argument_parser('darwin').parse_args([
-        '--custody-user', args.custody_user, '--agent-user', args.agent_user, '--python', str(python)])
+        '--custody-user', args.custody_user, '--agent-user', args.agent_user, '--python', str(python),
+        '--human-user', operator,
+        '--approval-receipt-public-key', getattr(args, 'approval_receipt_public_key', ''),
+        '--source-revision', getattr(args, 'source_revision', '')])
     low_level.install(options)
     run('/usr/bin/install', '-o', 'root', '-g', 'wheel', '-m', '0644',
         HOME / 'configuration/io.mangrove.custody.plist', PLIST)
@@ -198,6 +201,8 @@ def main():
     parser.add_argument('--python', required=True, help='Absolute Python.org framework Python 3.11+ executable')
     parser.add_argument('--agent-user', default='mangrove-agent')
     parser.add_argument('--custody-user', default='_mangrove_custody')
+    parser.add_argument('--approval-receipt-public-key', default='', help='Independently verified server approval public key')
+    parser.add_argument('--source-revision', default='', help='Reviewed source revision for installation audit')
     parser.add_argument('--protect-python-framework', action='store_true',
                         help='Explicitly authorize root ownership and removal of group/other write access for this Python version and its Versions parent')
     args = parser.parse_args()

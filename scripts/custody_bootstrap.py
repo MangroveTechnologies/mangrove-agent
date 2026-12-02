@@ -12,9 +12,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import pwd
+import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -30,7 +33,8 @@ AGENT = 'mangrove-agent'
 PYTHON = Path('/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13')
 PACKAGE_URL = 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-macos11.pkg'
 PACKAGE_SHA256 = '3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3'
-PUBLIC_KEYS = ('X402_MANGROVE_ENVIRONMENT', 'X402_MANGROVE_BASE_URL', 'X402_MANGROVE_KB_BASE_URL')
+PUBLIC_KEYS = ('X402_MANGROVE_ENVIRONMENT', 'X402_MANGROVE_BASE_URL', 'X402_MANGROVE_KB_BASE_URL',
+               'X402_PAY_TO', 'X402_BATCH_RECEIVER_AUTHORIZER', 'X402_BATCH_WITHDRAW_DELAY', 'CUSTODY_SERVICE_METADATA')
 
 
 def module(name, path):
@@ -52,15 +56,22 @@ def account(name):
 
 
 def owned(path, owner, *, private=False):
-    sys.path.insert(0, str(ROOT / 'server'))
-    from src.custody.transport import check_owned_path
-    check_owned_path(path, owner=owner, private=private)
+    """Bootstrap ownership check with no imports from the mutable checkout."""
+    path = Path(path)
+    info = path.lstat()
+    if (info.st_uid != owner or info.st_mode & (0o077 if private else 0o022)
+            or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+        raise ValueError('Expected a protected regular installation path')
+    listing = run('/bin/ls', '-lde', path, capture_output=True, text=True).stdout
+    if not listing or len(listing.splitlines()) != 1 or '+' in listing.split()[0]:
+        raise ValueError('Extended installation ACLs are unsupported')
 
 
 def routing(cfg):
     """Fresh setup is testnet-only; never copy credentials, payer or budgets."""
+    import re
     from urllib.parse import urlsplit
-    result = {k: cfg[k] for k in PUBLIC_KEYS if cfg.get(k)}
+    result = {k: cfg[k] for k in PUBLIC_KEYS if k in cfg and cfg[k] is not None and cfg[k] != ''}
     if result.get('X402_MANGROVE_ENVIRONMENT', 'prod') not in {'local', 'dev', 'prod'}:
         raise ValueError('Unsupported MangroveAI environment.')
     for key in ('X402_MANGROVE_BASE_URL', 'X402_MANGROVE_KB_BASE_URL'):
@@ -74,8 +85,40 @@ def routing(cfg):
                 or (url.scheme != 'https' and not (url.scheme == 'http' and url.hostname in {'localhost', '127.0.0.1'}))):
             raise ValueError('Service URL must use HTTPS or loopback HTTP, without credentials.')
         _ = url.port
+    for key in ('X402_PAY_TO', 'X402_BATCH_RECEIVER_AUTHORIZER'):
+        if key in result:
+            value = result[key]
+            if not isinstance(value, str) or not re.fullmatch(r'0x[0-9a-fA-F]{40}', value) or int(value, 16) == 0:
+                raise ValueError('Invalid public service receiver')
+            result[key] = value.lower()
+    if 'X402_BATCH_WITHDRAW_DELAY' in result:
+        delay = result['X402_BATCH_WITHDRAW_DELAY']
+        if type(delay) is not int or not 900 <= delay <= 2592000:
+            raise ValueError('Invalid public service withdrawal delay')
     result.update(X402_NETWORK='eip155:84532', X402_USDC_CONTRACT='0x036CbD53842c5426634e7929541eC2318f3dCF7e',
                   X402_BATCH_ENABLED=False)
+    if 'CUSTODY_SERVICE_METADATA' in result:
+        metadata = result['CUSTODY_SERVICE_METADATA']
+        fields = {'version', 'algorithm', 'public_key', 'service_origin', 'chain_id',
+                  'pay_to', 'receiver_authorizer', 'withdraw_delay_seconds', 'signature', 'challenge'}
+        if (not isinstance(metadata, dict) or set(metadata) != fields
+                or type(metadata['version']) is not int or metadata['version'] != 1
+                or metadata['algorithm'] != 'Ed25519'
+                or not isinstance(metadata['challenge'], str) or not re.fullmatch('[0-9a-f]{64}', metadata['challenge'])
+                or not isinstance(metadata['public_key'], str) or not re.fullmatch('[0-9a-f]{64}', metadata['public_key'])
+                or not isinstance(metadata['signature'], str) or not re.fullmatch('[0-9a-f]{128}', metadata['signature'])
+                or type(metadata['chain_id']) is not int or metadata['chain_id'] != 84532
+                or type(metadata['withdraw_delay_seconds']) is not int):
+            raise ValueError('Invalid signed custody service metadata')
+        destination = urlsplit(result.get('X402_MANGROVE_BASE_URL', ''))
+        if (metadata['service_origin'] != f'{destination.scheme}://{destination.netloc}'
+                or metadata['pay_to'] != result.get('X402_PAY_TO')
+                or metadata['receiver_authorizer'] != result.get('X402_BATCH_RECEIVER_AUTHORIZER')
+                or metadata['withdraw_delay_seconds'] != result.get('X402_BATCH_WITHDRAW_DELAY')):
+            raise ValueError('Signed custody service metadata differs from reviewed routing')
+        # Shape/binding only here: isolated custody has the verified crypto
+        # dependency and checks the signature against its pin before permissions.
+        result['CUSTODY_SERVICE_METADATA'] = dict(metadata)
     return result
 
 
@@ -87,6 +130,9 @@ def offer():
     cfg = support.read_config(ROOT / 'server/src/config/local-config.json')
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402':
         return 0
+    if cfg.get('CUSTODY_SOCKET'):
+        # A custom service always wins over the default installation shortcut.
+        return 0
     if POLICY.exists():
         owned(POLICY, 0)
         settings = json.loads(POLICY.read_text())
@@ -94,9 +140,6 @@ def offer():
             connector = module('bootstrap_connector', ROOT / 'scripts/connect-custody.py')
             connector.connect(POLICY, ROOT / 'server/src/config/local-config.json')
             return 0
-    if cfg.get('CUSTODY_SOCKET'):
-        # Do not silently switch a custom installation to the default service.
-        return 0
     print('\nProtected wallet setup needs a separate human administrator window.')
     print('It will prepare the accounts, protected runtime and restricted workspace.')
     print('Your existing wallet, credentials and payment records will stay here.')
@@ -139,24 +182,285 @@ def protected_record():
 
 
 
+# These programs are passed literally to system interpreters. Privileged startup
+# never reopens a helper from the mutable checkout, and never evaluates data as code.
+ROOT_STAGE = r"""set -eu
+[ "$(/usr/bin/id -u)" -eq 0 ] || { echo 'Protected staging requires administrator authorization.' >&2; exit 1; }
+umask 077
+snapshot=$1; expected=$2; package=$3; package_hash=$4; revision=$5; public=$6
+extractor=$7; verifier=$8; receipt_key=$9
+python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
+runtime=/Library/Frameworks/Python.framework/Versions/3.13
+stage=$(/usr/bin/mktemp -d /private/tmp/mangrove-stage.XXXXXXXX)
+trap '/bin/rm -rf "$stage"' EXIT HUP INT TERM
+/bin/cp "$snapshot" "$stage/source.tar"
+actual=$(/usr/bin/shasum -a 256 "$stage/source.tar")
+[ "${actual%% *}" = "$expected" ] || { echo 'Approved source changed; installation refused.' >&2; exit 1; }
+if [ "$package" != '-' ]; then
+  [ ! -e "$runtime" ] && [ ! -L "$runtime" ] || { echo 'Runtime appeared during approval; restart review.' >&2; exit 1; }
+  /usr/bin/perl -T -e "$verifier" -- parents
+  /bin/cp "$package" "$stage/python.pkg"
+  actual=$(/usr/bin/shasum -a 256 "$stage/python.pkg")
+  [ "${actual%% *}" = "$package_hash" ] || { echo 'Runtime package changed; installation refused.' >&2; exit 1; }
+  /usr/sbin/pkgutil --check-signature "$stage/python.pkg"
+  /usr/sbin/installer -pkg "$stage/python.pkg" -target /
+  /usr/bin/perl -T -e "$verifier" -- fresh
+else
+  /usr/bin/perl -T -e "$verifier" -- existing
+fi
+"$python" -I -S -c "$extractor" "$stage/source.tar" "$expected" "$stage/source"
+cd "$stage/source"
+"$python" -I -S "$stage/source/scripts/custody_bootstrap.py" provision \
+  --snapshot "$stage/source.tar" --snapshot-sha256 "$expected" --revision "$revision" \
+  --routing "$public" --approval-receipt-public-key "$receipt_key"
+"""
+
+# A system Perl process validates Python before Python itself can execute. -T and
+# a clean environment prevent module/path injection. Existing mutable runtimes
+# are refused; only a freshly installed verified package may have write bits
+# removed. Symlinks cannot lead outside this version's runtime.
+RUNTIME_VERIFY = r"""use strict; use warnings; use Cwd qw(abs_path); use File::Find; use File::Basename qw(dirname);
+$ENV{PATH} = '/usr/bin:/bin:/usr/sbin:/sbin'; delete @ENV{qw(IFS CDPATH ENV BASH_ENV)};
+my $mode = shift @ARGV;
+my $runtime = '/Library/Frameworks/Python.framework/Versions/3.13';
+sub check {
+  my ($path, $fresh) = @_;
+  my @st = lstat($path); die "Missing protected runtime path\n" unless @st;
+  die "Runtime owner is not root\n" unless $st[4] == 0;
+  open my $ls, '-|', '/bin/ls', '-lde', $path or die "Cannot inspect runtime ACL\n";
+  my @lines = <$ls>; close $ls or die "Cannot inspect runtime ACL\n";
+  die "Runtime ACL is unsupported\n" if @lines != 1 || $lines[0] =~ /^\S*\+/;
+  if (-l _) {
+    my $target = abs_path($path);
+    if (!defined($target)) {
+      $target = readlink($path); $target = dirname($path).'/'.$target unless $target =~ m{^/};
+      my @parts; for my $part (split m{/}, $target) { next if $part eq '' || $part eq '.'; if ($part eq '..') { pop @parts; } else { push @parts, $part; } }
+      $target = '/'.join('/', @parts);
+    }
+    die "Runtime link escapes its version\n" unless $target eq $runtime || index($target, $runtime.'/') == 0;
+  } else {
+    die "Unexpected runtime file type\n" unless -f _ || -d _;
+    die "Existing runtime is writable; independent repair required\n" if !$fresh && ($st[2] & 0022);
+    push @main::protect, [$path, $st[2] & 07777 & ~0022] if $fresh;
+  }
+}
+our @protect;
+for my $path ('/', '/Library', '/Library/Frameworks', '/Library/Frameworks/Python.framework', '/Library/Frameworks/Python.framework/Versions') {
+  next if $mode eq 'parents' && !-e $path && !-l $path;
+  die "Runtime ancestor must not be a symlink\n" if -l $path;
+  check($path, $mode eq 'fresh' && $path eq '/Library/Frameworks/Python.framework/Versions');
+}
+if ($mode ne 'parents') {
+  find({no_chdir=>1, wanted=>sub { my ($safe) = $File::Find::name =~ m{\A(/[^\0\r\n]*)\z}; die "Invalid runtime path\n" unless defined($safe); check($safe, $mode eq 'fresh'); }}, $runtime);
+}
+for my $item (@protect) { chmod($item->[1], $item->[0]) or die "Cannot protect freshly installed runtime\n"; }
+"""
+
+EXTRACT_APPROVED = r"""import hashlib,os,pathlib,sys,tarfile
+archive, expected, target = sys.argv[1:]
+with open(archive,'rb') as stream:
+    if hashlib.file_digest(stream,'sha256').hexdigest()!=expected:
+        raise SystemExit('Approved source changed')
+with tarfile.open(archive) as source:
+    members=source.getmembers()
+    for member in members:
+        path=pathlib.PurePosixPath(member.name)
+        if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()) or any(p in {'.git','.venv','agent-data','__pycache__'} for p in path.parts) or path.name in {'local-config.json','master.key','wallets.db','agent.db','settings.local.json'}:
+            raise SystemExit('Unsafe approved archive')
+    pathlib.Path(target).mkdir(mode=0o700)
+    source.extractall(target,members=members,filter='data')
+for parent,dirs,files in os.walk(target):
+    os.chmod(parent,0o700)
+    for name in files:
+        item=pathlib.Path(parent)/name
+        os.chmod(item,0o700 if item.stat().st_mode & 0o111 else 0o600)
+"""
+
+
 def prepare_runtime(temporary):
-    """Verify a pinned package before sudo; protect the runtime before root Python."""
-    if not PYTHON.exists():
-        package = temporary / 'python.pkg'
-        run('/usr/bin/curl', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
-            '--tlsv1.2', '--max-time', '300', PACKAGE_URL, '--output', package)
-        with package.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != PACKAGE_SHA256:
-                raise ValueError('Python package checksum mismatch; nothing was installed.')
-        run('/usr/sbin/pkgutil', '--check-signature', package)
-        run('/usr/bin/sudo', '/usr/sbin/installer', '-pkg', package, '-target', '/')
-    installer = module('bootstrap_installer', ROOT / 'scripts/setup-custody-macos.py')
-    _python, runtime, protect = installer.runtime_plan(PYTHON, protect=True)
-    if protect:
-        run('/usr/bin/sudo', '/usr/sbin/chown', '-hRP', 'root:wheel', runtime)
-        run('/usr/bin/sudo', '/bin/chmod', '-R', '-P', 'go-w', runtime)
-        run('/usr/bin/sudo', '/bin/chmod', 'go-w', installer.FRAMEWORK)
-    installer.runtime_plan(PYTHON)
+    """Download without privilege; root independently verifies its staged copy."""
+    if PYTHON.exists():
+        return None
+    package = temporary / 'python.pkg'
+    run('/usr/bin/curl', '--disable', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+        '--tlsv1.2', '--max-time', '300', PACKAGE_URL, '--output', package)
+    with package.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != PACKAGE_SHA256:
+            raise ValueError('Python package checksum mismatch; nothing was installed.')
+    return package
+
+
+def stage_and_provision(snapshot, expected, package, revision, public, receipt_key):
+    # Clean environment, literal programs, and separate positional data arguments.
+    # No sudo command executes any checkout or user-temporary Python script.
+    run('/usr/bin/sudo', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
+        'SUDO_USER=' + pwd.getpwuid(os.getuid()).pw_name, '/bin/sh', '-c', ROOT_STAGE,
+        'mangrove-custody-stage', snapshot, expected, package or '-', PACKAGE_SHA256,
+        revision, json.dumps(public), EXTRACT_APPROVED, RUNTIME_VERIFY, receipt_key)
+
+
+def receipt_public_key(public):
+    """TLS binds the service pin; loopback requires an independent human copy."""
+    import re
+    from urllib.parse import urlsplit
+    base = public.get('X402_MANGROVE_BASE_URL')
+    if not base:
+        catalog = json.loads((ROOT / 'server/src/config/mangrove-endpoints.json').read_text())
+        base = catalog['environments'][public.get('X402_MANGROVE_ENVIRONMENT', 'prod')]['base_url']
+    parsed = urlsplit(base)
+    if (parsed.path.rstrip('/') != '/api/v1' or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or not parsed.hostname
+            or (parsed.scheme != 'https' and not (parsed.scheme == 'http' and parsed.hostname in {'localhost', '127.0.0.1'}))):
+        raise ValueError('Expected the reviewed HTTPS or loopback MangroveAI /api/v1 destination')
+    network = public.get('X402_NETWORK', 'eip155:84532')
+    if network not in {'eip155:84532', 'eip155:8453'}:
+        raise ValueError('Unsupported reviewed payment network')
+    # Pin the resolved public route as well as its key; mutable catalog defaults
+    # cannot cause the protected installer to select a different destination.
+    public['X402_MANGROVE_BASE_URL'] = base.rstrip('/')
+    print('Approval records will be sent to:', public['X402_MANGROVE_BASE_URL'])
+    independent_pin = None
+    if parsed.scheme == 'http':
+        independent_pin = input('LOCAL server approval public key (64 hex characters, copied independently from the server): ').strip().lower()
+        if not re.fullmatch('[0-9a-f]{64}', independent_pin):
+            raise ValueError('An independently verified LOCAL server public key is required; no installation was started')
+    challenge = secrets.token_hex(32)
+    response = run('/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error', '--proto', '=' + parsed.scheme,
+                   '--tlsv1.2', '--max-time', '15', '--max-filesize', '4096', '--noproxy', '*',
+                   '--write-out', '\n%{http_code}',
+                   public['X402_MANGROVE_BASE_URL'] + '/wallet-approvals/public-key?challenge=' + challenge,
+                   capture_output=True, text=True, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+    body, status = response.stdout.rsplit('\n', 1)
+    if status != '200':
+        raise ValueError('Approval service did not provide its key; no installation was started')
+    metadata = json.loads(body)
+    if (not isinstance(metadata, dict) or type(metadata.get('version')) is not int
+            or metadata.get('version') != 1 or metadata.get('algorithm') != 'Ed25519'):
+        raise ValueError('Unsupported approval service key')
+    if metadata.get('challenge') != challenge:
+        raise ValueError('Approval service metadata is not fresh for this installation; no installation was started')
+    if (type(metadata.get('chain_id')) is not int or metadata['chain_id'] != int(network.split(':')[1])
+            or metadata.get('service_origin') != f'{parsed.scheme}://{parsed.netloc}'):
+        raise ValueError('Approval service network or origin differs from the reviewed setup; no installation was started')
+    value = metadata.get('public_key', '')
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F]{64}', value):
+        raise ValueError('A verified server approval public key is required; no installation was started')
+    if independent_pin is not None and value.lower() != independent_pin:
+        raise ValueError('LOCAL server key does not match the independently supplied key; no installation was started')
+    receivers = {'X402_PAY_TO': metadata.get('pay_to'),
+                 'X402_BATCH_RECEIVER_AUTHORIZER': metadata.get('receiver_authorizer'),
+                 'X402_BATCH_WITHDRAW_DELAY': metadata.get('withdraw_delay_seconds')}
+    if any(value is None for value in receivers.values()):
+        raise ValueError('Approval service payment receiver metadata is unavailable; no installation was started')
+    validated = routing(receivers)
+    public.update({key: validated[key] for key in receivers})
+    public['CUSTODY_SERVICE_METADATA'] = metadata
+    routing(public)  # Validate the signed envelope shape and every copied term.
+    print('Service payment receiver:', public['X402_PAY_TO'])
+    print('Escrow withdrawal waiting period:', public['X402_BATCH_WITHDRAW_DELAY'], 'seconds')
+    print('Custody will verify these receiver terms before offering payment permissions.')
+    # HTTP metadata is not authenticated by knowing the public key. Custody
+    # verifies the full signed envelope against the independent pin before any
+    # spending permission can be reviewed or granted.
+    return independent_pin if independent_pin is not None else value.lower()
+
+
+def human_owned(path, owner):
+    """Human LaunchAgent paths cannot grant another identity mutation access.
+
+    macOS home/Library directories commonly have a deny-delete ACL. Deny-only
+    ACLs grant nothing; allow entries or unrecognized ACL output fail closed.
+    """
+    import re
+    path = Path(path)
+    info = path.lstat()
+    if (info.st_uid != owner or info.st_mode & 0o022
+            or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+        raise ValueError('Human approval startup path has unsafe ownership or permissions')
+    lines = run('/bin/ls', '-lde', path, capture_output=True, text=True).stdout.splitlines()
+    if not lines or any(not re.fullmatch(r'\s*\d+: .+ deny [a-z_, ]+', line) for line in lines[1:]):
+        raise ValueError('Human approval startup ACL grants or unknown ACLs are unsupported')
+    if '+' in lines[0].split()[0] and len(lines) == 1:
+        raise ValueError('Human approval startup ACL could not be inspected')
+
+
+def _matching_launch_agent(description, path, arguments):
+    """Match the loaded service, not just a similarly named plist on disk."""
+    import re
+    lines = [line.strip() for line in description.splitlines()]
+    if 'path = ' + str(path) not in lines or 'program = ' + arguments[0] not in lines:
+        return False
+    block = re.search(r'^\s*arguments = \{\s*\n(.*?)^\s*\}', description, re.MULTILINE | re.DOTALL)
+    return block is not None and [line.strip() for line in block[1].splitlines() if line.strip()] == arguments
+
+
+def launch_human_approval(record):
+    """Register one normal-user desktop process; never grant the agent authority."""
+    uid = os.getuid()
+    if os.geteuid() != uid or uid <= 0 or record.get('human_uid') != uid:
+        raise ValueError('Reopen setup from the enrolled human desktop account without sudo')
+    app = INSTALL / 'app'
+    python = app / '.venv/bin/python'
+    launcher = app / 'scripts/custody-approval.py'
+    resolved_python = python.resolve(strict=True)
+    for path in (app, resolved_python, launcher, POLICY):
+        owned(path, 0)
+    for parent in (*resolved_python.parents, *launcher.parents):
+        owned(parent, 0)
+    human = pwd.getpwuid(uid)
+    home = Path(human.pw_dir)
+    if not home.is_absolute():
+        raise ValueError('Human account home must be absolute')
+    human_owned(home, uid)
+    for parent in home.parents:
+        owned(parent, 0)
+    directory = home
+    for component in ('Library', 'LaunchAgents'):
+        directory = directory / component
+        if not directory.exists() and not directory.is_symlink():
+            directory.mkdir(mode=0o700)
+        human_owned(directory, uid)
+    label = 'io.mangrove.wallet-approvals'
+    plist = directory / (label + '.plist')
+    arguments = [str(python), '-I', str(launcher), '--config', str(POLICY)]
+    definition = {'Label': label, 'ProgramArguments': arguments, 'RunAtLoad': True,
+                  'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
+                  'ProcessType': 'Interactive',
+                  'EnvironmentVariables': {'HOME': human.pw_dir, 'USER': human.pw_name,
+                                           'LOGNAME': human.pw_name, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}}
+    if not plist.exists() and not plist.is_symlink():
+        descriptor, temporary = tempfile.mkstemp(prefix='.mangrove-wallet-', dir=directory)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(plistlib.dumps(definition))
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, plist)  # Atomic creation; never replace an existing job.
+            except FileExistsError:
+                pass  # Verify the concurrent winner below; never overwrite it.
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    human_owned(plist, uid)
+    if plistlib.loads(plist.read_bytes()) != definition:
+        raise ValueError('A different approval startup entry exists; administrator review is required')
+    target = f'gui/{uid}/{label}'
+    try:
+        loaded = run('/bin/launchctl', 'print', target, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 113:  # launchctl's explicit absent-service result
+            raise ValueError('Cannot inspect the human desktop startup service') from None
+        run('/bin/launchctl', 'bootstrap', f'gui/{uid}', plist)
+        loaded = run('/bin/launchctl', 'print', target, capture_output=True, text=True)
+    if not _matching_launch_agent(loaded.stdout, plist, arguments):
+        raise ValueError('The loaded approval startup entry differs from the protected application')
+    if 'state = running' not in [line.strip() for line in loaded.stdout.splitlines()]:
+        # No -k: never terminate or duplicate an already running approval window.
+        run('/bin/launchctl', 'kickstart', target)
+    else:
+        # The protected launcher installs an initialization-safe wake handler.
+        # Showing a window never approves the displayed request.
+        run('/bin/launchctl', 'kill', 'SIGUSR1', target)
 
 
 def human():
@@ -172,26 +476,32 @@ def human():
         revision = clean_revision()
         support = module('bootstrap_setup', ROOT / 'scripts/setup_support.py')
         public = choose_routing(support.read_config(ROOT / 'server/src/config/local-config.json'))
-        print('Reviewed source revision:', revision)
-        print('Fresh restricted workspace: Base Sepolia; batch payments disabled.')
-        print('MangroveAI connection:', public.get('X402_MANGROVE_BASE_URL') or
-              public.get('X402_MANGROVE_ENVIRONMENT', 'prod') + ' service default')
-        print('This creates a standard agent login and a non-login custody account, and protects Python 3.13.')
-        print('Existing wallets and credentials are not copied; no spending is authorized.')
-        if input('Type INSTALL to authorize this installation: ').strip() != 'INSTALL':
-            return
+        receipt_key = receipt_public_key(public)
         with tempfile.TemporaryDirectory(prefix='mangrove-custody-') as temporary:
             temporary = Path(temporary)
             snapshot = temporary / 'source.tar'
             run('/usr/bin/git', '-C', ROOT, 'archive', '--format=tar', '--output', snapshot, revision)
-            # Public settings are arguments, never credentials or private policy.
-            prepare_runtime(temporary)
-            run('/usr/bin/sudo', PYTHON, '-I', ROOT / 'scripts/custody_bootstrap.py', 'provision',
-                '--snapshot', snapshot, '--revision', revision, '--routing', json.dumps(public))
+            with snapshot.open('rb') as stream:
+                expected = hashlib.file_digest(stream, 'sha256').hexdigest()
+            package = prepare_runtime(temporary)
+            print('Reviewed source revision:', revision)
+            print('Approved source SHA-256:', expected)
+            print('Fresh restricted workspace: Base Sepolia; batch payments disabled.')
+            print('MangroveAI connection:', public.get('X402_MANGROVE_BASE_URL') or
+                  public.get('X402_MANGROVE_ENVIRONMENT', 'prod') + ' service default')
+            print('Server approval public key:', receipt_key)
+            print('This creates restricted agent/custody accounts and installs the protected wallet service.')
+            print('The approval window starts at sign-in. Closing hides it; Quit stops desktop notifications.')
+            print('Previously approved synchronization continues in custody. No action is approved automatically.')
+            print('Existing wallets and credentials are not copied; no spending is authorized.')
+            if input('Type INSTALL to authorize this installation: ').strip() != 'INSTALL':
+                return
+            stage_and_provision(snapshot, expected, package, revision, public, receipt_key)
         record = protected_record()
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
+    launch_human_approval(record)
     print('Enter the restricted account password next. Setup continues under that account.')
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
     os.execv('/usr/bin/su', ['su', '-', record['agent_user'], '-c',
@@ -211,7 +521,7 @@ def extract_source(snapshot, destination):
         archive.extractall(destination, members=members, filter='data')
 
 
-def provision(snapshot, revision, public):
+def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt_public_key=None):
     if sys.platform != 'darwin' or os.geteuid() != 0 or not sys.stdin.isatty():
         raise ValueError('Provisioning requires the independent human administrator terminal.')
     operator = account(os.environ.get('SUDO_USER', ''))
@@ -219,13 +529,20 @@ def provision(snapshot, revision, public):
         raise ValueError('A separate human administrator must authorize installation.')
     if INSTALL.exists() or INSTALL.is_symlink():
         raise ValueError('Installation already exists; private state was preserved. Inspect before repair.')
+    if not snapshot_sha256:
+        raise ValueError('An approved source digest is required')
+    owned(snapshot, 0, private=True)
+    owned(Path(snapshot).parent, 0, private=True)
+    with Path(snapshot).open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != snapshot_sha256:
+            raise ValueError('Approved source changed; no accounts were created')
     public = routing(public)
-    with tempfile.TemporaryDirectory(prefix='mangrove-reviewed-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='mangrove-reviewed-', dir=Path(snapshot).parent) as temporary:
         source = Path(temporary)
         extract_source(snapshot, source)
         installer = module('bootstrap_installer', source / 'scripts/setup-custody-macos.py')
         # Check runtime before account creation. Protection remains explicit.
-        installer.runtime_plan(PYTHON, protect=True)
+        installer.runtime_plan(PYTHON)
         if account(AGENT) is None:
             print('Choose a password for the new restricted agent account at the hidden system prompt.', flush=True)
             run('/usr/sbin/sysadminctl', '-addUser', AGENT, '-fullName', 'Mangrove Agent',
@@ -234,7 +551,9 @@ def provision(snapshot, revision, public):
         if agent is None or agent.pw_uid <= 0 or agent.pw_dir != '/Users/' + AGENT or agent.pw_shell != '/bin/zsh':
             raise ValueError('Restricted account does not match the expected login; no account was changed or reused silently.')
         args = argparse.Namespace(agent_user=AGENT, custody_user='_mangrove_custody',
-                                  python=str(PYTHON), protect_python_framework=True)
+                                  python=str(PYTHON), protect_python_framework=False,
+                                  human_user=operator.pw_name, approval_receipt_public_key=approval_receipt_public_key,
+                                  source_revision=revision)
         # Seed only the fresh protected application's public destination/network.
         # Existing policy, private state and approvals are never modified.
         example = source / 'server/src/config/local-example-config.json'
@@ -245,7 +564,8 @@ def provision(snapshot, revision, public):
         shutil.copytree(source, TEMPLATE)
         for path in [TEMPLATE, *TEMPLATE.rglob('*')]:
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
-        record = {'version': 1, 'agent_user': AGENT, 'revision': revision, 'routing': public}
+        record = {'version': 1, 'agent_user': AGENT, 'revision': revision, 'routing': public, 'human_uid': operator.pw_uid,
+                  'source_sha256': snapshot_sha256}
         # Written last: interrupted installs never masquerade as complete.
         with RECORD.open('x') as stream:
             json.dump(record, stream)
@@ -299,6 +619,8 @@ def main():
     parser.add_argument('action', choices=['offer', 'human', 'provision', 'resume'])
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--revision')
+    parser.add_argument('--snapshot-sha256')
+    parser.add_argument('--approval-receipt-public-key')
     parser.add_argument('--routing')
     args = parser.parse_args()
     try:
@@ -307,12 +629,14 @@ def main():
         if args.action == 'human':
             human()
         elif args.action == 'provision':
-            provision(args.snapshot, args.revision, json.loads(args.routing))
+            provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key)
         else:
             resume()
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         # Public fixed diagnostics only; subprocesses never carry wallet secrets.
-        print('Guided custody setup stopped:', str(error), file=sys.stderr)
+        detail = ('A verified setup step failed; inspect the preceding diagnostic. Existing wallet state was not replaced.'
+                  if isinstance(error, subprocess.CalledProcessError) else str(error))
+        print('Guided custody setup stopped:', detail, file=sys.stderr)
         return 1
     return 0
 

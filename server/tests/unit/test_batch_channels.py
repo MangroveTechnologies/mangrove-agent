@@ -516,3 +516,28 @@ def test_deposit_api_rejects_invalid_amount(value):
     from src.api.routes.x402_channels import PrepareDeposit
     with pytest.raises(ValidationError):
         PrepareDeposit(amount_usdc=value)
+
+
+@pytest.mark.parametrize('mismatch', [False, True])
+def test_deposit_review_status_binds_exact_persisted_request(storage, terms, monkeypatch, mismatch):
+    from src.custody import client
+    from src.custody.policy import digest
+    from src.services import batch_payment_service as service
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    monkeypatch.setattr(service, 'status', lambda: {'channels': []})
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
+    prepared = service.prepare_deposit(amount_usdc='5')
+    sqlite.reset_connection()
+    def review(method, arguments):
+        assert method == 'escrow_review_status'
+        assert arguments == {'identifier': prepared['depositId']}
+        return {'revision': 'changed' if mismatch else digest(prepared['approvalRequest']), 'state': 'approved'}
+    monkeypatch.setattr(client, 'call', review)
+    if mismatch:
+        with pytest.raises(ChannelUnavailable, match='exact prepared request'):
+            service.deposit_approval_status(prepared['depositId'])
+    else:
+        assert service.deposit_approval_status(prepared['depositId']) == {'depositId': prepared['depositId'], 'state': 'approved'}
+    with pytest.raises(ChannelUnavailable, match='not found'):
+        service.deposit_approval_status('missing')

@@ -1,4 +1,5 @@
 """Guided setup tests never elevate, open Terminal, install packages or use keys."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -24,6 +25,7 @@ def guide(monkeypatch, tmp_path):
     monkeypatch.setattr(module, 'RECORD', tmp_path / 'installed/setup.json')
     monkeypatch.setattr(module, 'TEMPLATE', tmp_path / 'installed/template')
     monkeypatch.setattr(module, 'run', Mock(side_effect=AssertionError('No real subprocess')))
+    monkeypatch.setattr(module.secrets, 'token_hex', lambda count: '01'*count)
     return module
 
 
@@ -157,6 +159,7 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
     monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
     guide.INSTALL.mkdir()
     monkeypatch.setattr(guide, 'protected_record', lambda: {'agent_user': guide.AGENT})
+    monkeypatch.setattr(guide, 'launch_human_approval', Mock())
     guide.run.side_effect = None
     execute = Mock(side_effect=RuntimeError('exec intercepted'))
     monkeypatch.setattr(guide.os, 'execv', execute)
@@ -183,7 +186,8 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
         config.write_text(json.dumps({'AUTH_ENABLED': True}))
     monkeypatch.setattr(guide, 'extract_source', extract)
     def install(args):
-        assert args.agent_user == guide.AGENT and args.protect_python_framework
+        assert args.agent_user == guide.AGENT and not args.protect_python_framework
+        assert args.human_user == 'human' and args.source_revision == 'revision'
         assert created == [guide.AGENT]
         guide.INSTALL.mkdir()
     installer = SimpleNamespace(runtime_plan=Mock(), install=Mock(side_effect=install))
@@ -194,7 +198,10 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
         assert not guide.RECORD.exists()
         created.append(guide.AGENT)
     guide.run.side_effect = run
-    guide.provision(tmp_path / 'snapshot', 'revision', {'X402_MANGROVE_ENVIRONMENT': 'local'})
+    snapshot = tmp_path / 'snapshot'
+    snapshot.write_bytes(b'approved')
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
+    guide.provision(snapshot, 'revision', {'X402_MANGROVE_ENVIRONMENT': 'local'}, hashlib.sha256(b'approved').hexdigest())
     record = json.loads(guide.RECORD.read_text())
     assert record['revision'] == 'revision' and record['agent_user'] == guide.AGENT
     assert record['routing']['X402_BATCH_ENABLED'] is False
@@ -218,8 +225,11 @@ def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_p
     monkeypatch.setattr(guide, 'extract_source', extract)
     installer = SimpleNamespace(runtime_plan=Mock(), install=Mock(side_effect=ValueError('native install failed')))
     monkeypatch.setattr(guide, 'module', lambda *a: installer)
+    snapshot = tmp_path / 'snapshot'
+    snapshot.write_bytes(b'approved')
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
     with pytest.raises(ValueError, match='native install failed'):
-        guide.provision(tmp_path / 'snapshot', 'revision', {})
+        guide.provision(snapshot, 'revision', {}, hashlib.sha256(b'approved').hexdigest())
     assert not guide.RECORD.exists()
     guide.run.assert_not_called()  # no password reset for the existing account
 
@@ -311,23 +321,14 @@ def test_bad_package_checksum_never_runs_privileged_installer(guide, monkeypatch
     guide.run.assert_called_once()
 
 
-def test_existing_runtime_is_protected_before_root_python_can_run(guide, monkeypatch, tmp_path):
+def test_existing_runtime_is_never_mutated_or_loaded_before_consent(guide, monkeypatch, tmp_path):
     python = tmp_path / 'python'
     python.touch()
     monkeypatch.setattr(guide, 'PYTHON', python)
-    runtime = tmp_path / 'runtime'
-    parent = tmp_path / 'versions'
-    installer = SimpleNamespace(FRAMEWORK=parent, runtime_plan=Mock(return_value=(python, runtime, True)))
-    monkeypatch.setattr(guide, 'module', lambda *a: installer)
-    guide.run.side_effect = None
-    guide.prepare_runtime(tmp_path)
-    assert [call.args for call in guide.run.call_args_list] == [
-        ('/usr/bin/sudo', '/usr/sbin/chown', '-hRP', 'root:wheel', runtime),
-        ('/usr/bin/sudo', '/bin/chmod', '-R', '-P', 'go-w', runtime),
-        ('/usr/bin/sudo', '/bin/chmod', 'go-w', parent),
-    ]
-    assert installer.runtime_plan.call_args.args == (python,)
-    assert not installer.runtime_plan.call_args.kwargs
+    monkeypatch.setattr(guide, 'module', Mock(side_effect=AssertionError('No mutable checkout imports')))
+    assert guide.prepare_runtime(tmp_path) is None
+    guide.run.assert_not_called()
+
 
 
 @pytest.mark.parametrize('choice', ['', 'LOCAL'])
@@ -350,3 +351,400 @@ def test_unrecognized_connection_choice_fails_before_installation(guide, monkeyp
     with pytest.raises(ValueError, match='no installation'):
         guide.choose_routing({})
     guide.run.assert_not_called()
+
+
+def test_custom_socket_precedes_matching_default_installation(guide, monkeypatch):
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    guide.POLICY.parent.mkdir()
+    guide.POLICY.write_text(json.dumps({'agent_uid': os.getuid()}))
+    monkeypatch.setattr(guide, 'owned', Mock(side_effect=AssertionError('Default policy must not be used')))
+    monkeypatch.setattr(guide, 'module', lambda *a: SimpleNamespace(read_config=lambda _: {
+        'MANGROVE_ACCESS_MODE': 'x402', 'CUSTODY_SOCKET': '/custom/service.sock'}))
+    assert guide.offer() == 0
+    guide.run.assert_not_called()
+
+
+def test_privileged_entry_is_literal_system_shell_not_checkout_code(guide, monkeypatch, tmp_path):
+    monkeypatch.setattr(guide.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name='human'))
+    guide.run.side_effect = None
+    guide.stage_and_provision(tmp_path / 'source.tar', 'a'*64, None, 'revision', {}, 'b'*64)
+    arguments = guide.run.call_args.args
+    assert arguments[:3] == ('/usr/bin/sudo', '/usr/bin/env', '-i')
+    assert arguments[5:8] == ('/bin/sh', '-c', guide.ROOT_STAGE)
+    assert str(guide.ROOT / 'scripts') not in repr(arguments)
+    assert arguments[10] == 'a'*64
+    assert guide.EXTRACT_APPROVED in arguments and guide.RUNTIME_VERIFY in arguments
+    assert 'stage/source/scripts/custody_bootstrap.py' in guide.ROOT_STAGE
+    assert 'chown' not in guide.ROOT_STAGE
+
+
+def test_source_replacement_after_consent_fails_before_runtime_or_extraction(guide, tmp_path):
+    import subprocess
+    snapshot = tmp_path / 'source.tar'
+    snapshot.write_bytes(b'reviewed source')
+    expected = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    snapshot.write_bytes(b'replaced after approval')
+    # Only ID and staging directory are adapted. No privileged operation is
+    # reachable: the real shell must fail at the copied-source hash check.
+    program = guide.ROOT_STAGE.replace('/usr/bin/id -u', 'printf 0').replace(
+        '/private/tmp/mangrove-stage.XXXXXXXX', str(tmp_path / 'stage.XXXXXXXX'))
+    result = subprocess.run(['/bin/sh', '-c', program, 'test', str(snapshot), expected,
+                             '-', guide.PACKAGE_SHA256, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64],
+                            capture_output=True, text=True)
+    assert result.returncode == 1
+    assert 'Approved source changed' in result.stderr
+    assert list(tmp_path.glob('stage.*')) == []
+
+
+def test_package_replacement_fails_before_package_installer(guide, tmp_path):
+    import subprocess
+    snapshot = tmp_path / 'source.tar'
+    snapshot.write_bytes(b'source')
+    package = tmp_path / 'python.pkg'
+    package.write_bytes(b'replacement package')
+    program = guide.ROOT_STAGE.replace('/usr/bin/id -u', 'printf 0').replace(
+        '/private/tmp/mangrove-stage.XXXXXXXX', str(tmp_path / 'stage.XXXXXXXX')).replace(
+        '/Library/Frameworks/Python.framework/Versions/3.13', str(tmp_path / 'absent-runtime')).replace(
+        '/usr/bin/perl -T -e "$verifier" -- parents', ':')
+    result = subprocess.run(['/bin/sh', '-c', program, 'test', str(snapshot), hashlib.sha256(b'source').hexdigest(),
+                             str(package), 'a'*64, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64],
+                            capture_output=True, text=True)
+    assert result.returncode == 1
+    assert 'Runtime package changed' in result.stderr
+    assert list(tmp_path.glob('stage.*')) == []
+
+
+def test_fixed_extractor_checks_digest_and_archive_before_writing(guide, tmp_path):
+    import subprocess
+    import sys
+    snapshot = tmp_path / 'source.tar'
+    with tarfile.open(snapshot, 'w') as archive:
+        member = tarfile.TarInfo('../escape')
+        member.size = 3
+        archive.addfile(member, io.BytesIO(b'bad'))
+    target = tmp_path / 'extracted'
+    expected = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    result = subprocess.run([sys.executable, '-I', '-S', '-c', guide.EXTRACT_APPROVED,
+                             str(snapshot), expected, str(target)], capture_output=True, text=True)
+    assert result.returncode != 0 and 'Unsafe approved archive' in result.stderr
+    assert not target.exists() and not (tmp_path / 'escape').exists()
+
+
+def test_source_digest_required_before_any_account_mutation(guide, monkeypatch):
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(guide, 'account', lambda _: SimpleNamespace(pw_uid=501, pw_name='human'))
+    with pytest.raises(ValueError, match='source digest'):
+        guide.provision(None, 'revision', {})
+    guide.run.assert_not_called()
+
+
+def test_https_pin_is_resolved_without_proxy_redirect_or_agent_endpoint(guide):
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps({'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32, 'chain_id': 84532, 'service_origin': 'https://service.example', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
+    assert guide.receipt_public_key(public) == 'ab'*32
+    args = guide.run.call_args.args
+    assert args[-1] == 'https://service.example/api/v1/wallet-approvals/public-key?challenge=' + '01'*32
+    assert '--location' not in args and '--noproxy' in args and '--proto' in args
+    assert args[1] == '--disable'
+    assert guide.run.call_args.kwargs['env'] == {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
+    assert 'https' in args[args.index('--proto')+1]
+
+
+@pytest.mark.parametrize('status,body', [('302', '{}'), ('200', '{"version":2}'), ('200', '{"version":1,"algorithm":"Ed25519","public_key":"bad"}')])
+def test_bad_or_redirected_key_refuses_before_installation(guide, status, body):
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=body+'\n'+status)
+    with pytest.raises(ValueError):
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+    assert len(guide.run.call_args_list) == 1
+
+
+def test_local_key_is_independent_human_input_not_untrusted_http(guide, monkeypatch):
+    monkeypatch.setattr('builtins.input', lambda _: 'AB'*32)
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps({
+        'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
+        'chain_id': 84532, 'service_origin': 'http://127.0.0.1:5013', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
+    assert guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}) == 'ab'*32
+    assert guide.run.call_count == 1
+
+
+def desktop_fixture(guide, monkeypatch, tmp_path, *, loaded=False, running=False):
+    import plistlib
+    app = guide.INSTALL / 'app'
+    python = app / '.venv/bin/python'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    home = tmp_path / 'human'
+    home.mkdir()
+    monkeypatch.setattr(guide, 'owned', Mock())
+    monkeypatch.setattr(guide.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name='human', pw_dir=str(home)))
+    registered = [loaded]
+    calls = []
+    def command(*args, **kwargs):
+        calls.append(args)
+        if args[0] == '/bin/ls':
+            return SimpleNamespace(stdout='drwx------ human staff path\n')
+        assert args[0] == '/bin/launchctl'
+        if args[1] == 'print':
+            if not registered[0]:
+                raise guide.subprocess.CalledProcessError(113, args)
+            plist = home / 'Library/LaunchAgents/io.mangrove.wallet-approvals.plist'
+            definition = plistlib.loads(plist.read_bytes())
+            arguments = definition['ProgramArguments']
+            return SimpleNamespace(stdout='path = '+str(plist)+'\nprogram = '+arguments[0]+
+                                   '\narguments = {\n'+'\n'.join(arguments)+'\n}\nstate = '+('running' if running else 'waiting')+'\n')
+        if args[1] == 'bootstrap':
+            assert not registered[0]
+            registered[0] = True
+        return SimpleNamespace(stdout='')
+    guide.run.side_effect = command
+    monkeypatch.setattr(guide.subprocess, 'Popen', Mock(side_effect=AssertionError('No duplicate desktop process')))
+    return home, calls
+
+
+def test_desktop_launch_registers_only_protected_code_in_human_domain(guide, monkeypatch, tmp_path):
+    import plistlib
+    home, calls = desktop_fixture(guide, monkeypatch, tmp_path)
+    monkeypatch.setenv('PYTHONPATH', '/untrusted')
+    guide.launch_human_approval({'human_uid': os.getuid()})
+    plist = home / 'Library/LaunchAgents/io.mangrove.wallet-approvals.plist'
+    definition = plistlib.loads(plist.read_bytes())
+    assert definition['ProgramArguments'] == [str(guide.INSTALL / 'app/.venv/bin/python'), '-I',
+                                             str(guide.INSTALL / 'app/scripts/custody-approval.py'), '--config', str(guide.POLICY)]
+    assert definition['RunAtLoad'] is True and definition['KeepAlive'] == {'SuccessfulExit': False}
+    assert definition['EnvironmentVariables']['USER'] == 'human'
+    assert 'PYTHONPATH' not in definition['EnvironmentVariables']
+    assert plist.stat().st_uid == os.getuid() and plist.stat().st_mode & 0o777 == 0o600
+    assert ('/bin/launchctl', 'bootstrap', f'gui/{os.getuid()}', plist) in calls
+    assert ('/bin/launchctl', 'kickstart', f'gui/{os.getuid()}/io.mangrove.wallet-approvals') in calls
+    assert not list(plist.parent.glob('.mangrove-wallet-*'))
+
+
+def test_registered_running_desktop_is_woken_not_duplicated(guide, monkeypatch, tmp_path):
+    _home, calls = desktop_fixture(guide, monkeypatch, tmp_path)
+    guide.launch_human_approval({'human_uid': os.getuid()})
+    # Existing registered job now reports running; never bootstrap or restart it.
+    original = guide.run.side_effect
+    def running_command(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[:2] == ('/bin/launchctl', 'print'):
+            result.stdout = result.stdout.replace('state = waiting', 'state = running')
+        return result
+    guide.run.side_effect = running_command
+    calls.clear()
+    guide.launch_human_approval({'human_uid': os.getuid()})
+    launch = [args for args in calls if args[0] == '/bin/launchctl']
+    assert [args[1] for args in launch] == ['print', 'kill']
+    assert launch[-1][2] == 'SIGUSR1'
+    assert not any('-k' in args for args in launch)
+
+
+@pytest.mark.parametrize('target', ['Library', 'Library/LaunchAgents', 'Library/LaunchAgents/io.mangrove.wallet-approvals.plist'])
+def test_desktop_startup_rejects_symlink_components(guide, monkeypatch, tmp_path, target):
+    home, calls = desktop_fixture(guide, monkeypatch, tmp_path)
+    path = home / target
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(tmp_path / 'outside')
+    with pytest.raises(ValueError, match='ownership'):
+        guide.launch_human_approval({'human_uid': os.getuid()})
+    assert not any(args[0] == '/bin/launchctl' for args in calls)
+
+
+def test_different_existing_plist_is_preserved_and_not_loaded(guide, monkeypatch, tmp_path):
+    home, calls = desktop_fixture(guide, monkeypatch, tmp_path)
+    path = home / 'Library/LaunchAgents/io.mangrove.wallet-approvals.plist'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(guide.plistlib.dumps({'Label': 'other'}))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='different approval startup'):
+        guide.launch_human_approval({'human_uid': os.getuid()})
+    assert path.read_bytes() == before
+    assert not any(args[0] == '/bin/launchctl' for args in calls)
+
+
+def test_loaded_job_arguments_must_match_before_waking(guide, monkeypatch, tmp_path):
+    _home, calls = desktop_fixture(guide, monkeypatch, tmp_path, loaded=True, running=True)
+    original = guide.run.side_effect
+    def wrong_arguments(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[:2] == ('/bin/launchctl', 'print'):
+            result.stdout = result.stdout.replace('\n-I\n', '\n-c\n')
+        return result
+    guide.run.side_effect = wrong_arguments
+    with pytest.raises(ValueError, match='loaded approval startup'):
+        guide.launch_human_approval({'human_uid': os.getuid()})
+    assert not any(args[1] in {'bootstrap', 'kickstart', 'kill'} for args in calls if args[0] == '/bin/launchctl')
+
+
+@pytest.mark.parametrize('acl,allowed', [(' 0: ABCDEF deny delete', True),
+                                        (' 0: agent allow write', False),
+                                        ('unexpected ACL output', False)])
+def test_human_startup_accepts_only_deny_acl_entries(guide, tmp_path, acl, allowed):
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='drwx------@ human staff home\n'+acl+'\n')
+    if allowed:
+        guide.human_owned(home, os.getuid())
+    else:
+        with pytest.raises(ValueError, match='ACL'):
+            guide.human_owned(home, os.getuid())
+
+
+def test_human_startup_rejects_wrong_owner_and_root_launch(guide, monkeypatch, tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir()
+    with pytest.raises(ValueError, match='ownership'):
+        guide.human_owned(home, os.getuid()+1)
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
+    with pytest.raises(ValueError, match='without sudo'):
+        guide.launch_human_approval({'human_uid': os.getuid()})
+    guide.run.assert_not_called()
+
+
+def test_other_human_cannot_reopen_enrolled_desktop(guide, monkeypatch):
+    launched = Mock()
+    monkeypatch.setattr(guide.subprocess, 'Popen', launched)
+    with pytest.raises(ValueError, match='enrolled human'):
+        guide.launch_human_approval({'human_uid': os.getuid()+1})
+    launched.assert_not_called()
+
+
+def test_runtime_verifier_refuses_writable_existing_code_before_protection(guide, tmp_path):
+    import subprocess
+    import sys
+    if sys.platform != 'darwin':
+        pytest.skip('macOS system runtime verifier uses BSD ACL inspection')
+    framework = tmp_path / 'Framework'
+    runtime = framework / 'Versions/3.13'
+    runtime.mkdir(parents=True)
+    executable = runtime / 'python'
+    executable.write_text('untrusted')
+    executable.chmod(0o777)
+    program = guide.RUNTIME_VERIFY.replace('/Library/Frameworks/Python.framework', str(framework))
+    start = program.index("for my $path ('/'")
+    end = program.index(') {', start)
+    program = program[:start]+f"for my $path ('{framework}', '{framework}/Versions'"+program[end:]
+    program = program.replace('$st[4] == 0', f'$st[4] == {os.getuid()}')
+    result = subprocess.run(['/usr/bin/perl', '-T', '-e', program, '--', 'existing'], capture_output=True, text=True)
+    assert result.returncode != 0 and 'Existing runtime is writable' in result.stderr
+    assert executable.stat().st_mode & 0o777 == 0o777
+
+
+@pytest.mark.parametrize('mode,listing,allowed', [(0o600, '-rw------- 1 human staff file', True),
+                                                (0o600, '-rw-------+ 1 human staff file', False),
+                                                (0o666, '-rw-rw-rw- 1 human staff file', False)])
+def test_bootstrap_owned_guard_never_imports_checkout_after_consent(guide, monkeypatch, tmp_path, mode, listing, allowed):
+    path = tmp_path / 'protected'
+    path.write_text('public')
+    path.chmod(mode)
+    monkeypatch.setattr(guide, 'module', Mock(side_effect=AssertionError('Never load checkout helpers')))
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=listing)
+    if allowed:
+        guide.owned(path, os.getuid(), private=True)
+    else:
+        with pytest.raises(ValueError):
+            guide.owned(path, os.getuid(), private=True)
+
+
+@pytest.mark.parametrize('chain,origin', [(8453, 'https://service.example'), (84532, 'https://other.example'), (True, 'https://service.example'), (None, None)])
+def test_service_network_or_origin_mismatch_refuses_without_mainnet_switch(guide, chain, origin):
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps({
+        'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
+        'chain_id': chain, 'service_origin': origin})+'\n200')
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1', 'X402_NETWORK': 'eip155:84532'}
+    with pytest.raises(ValueError, match='network or origin'):
+        guide.receipt_public_key(public)
+    assert public['X402_NETWORK'] == 'eip155:84532'
+    assert guide.run.call_count == 1  # only public metadata GET; no privilege or account calls
+
+
+def test_loopback_metadata_cannot_replace_independent_pin(guide, monkeypatch):
+    monkeypatch.setattr('builtins.input', lambda _: 'ab'*32)
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps({
+        'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'cd'*32,
+        'chain_id': 84532, 'service_origin': 'http://127.0.0.1:5013', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
+    with pytest.raises(ValueError, match='independently supplied'):
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'})
+
+
+
+def test_receivers_are_taken_from_service_metadata_not_example_defaults(guide):
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps({
+        'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
+        'chain_id': 84532, 'service_origin': 'https://service.example',
+        'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 900, 'signature': 'aa'*64})+'\n200')
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+              'X402_PAY_TO': '0x'+'33'*20, 'X402_BATCH_WITHDRAW_DELAY': 86400}
+    guide.receipt_public_key(public)
+    protected = guide.routing(public)
+    assert protected['X402_PAY_TO'] == '0x'+'11'*20
+    assert protected['X402_BATCH_RECEIVER_AUTHORIZER'] == '0x'+'22'*20
+    assert protected['X402_BATCH_WITHDRAW_DELAY'] == 900
+    assert protected['X402_NETWORK'] == 'eip155:84532' and protected['X402_BATCH_ENABLED'] is False
+
+
+@pytest.mark.parametrize('field,value', [('X402_PAY_TO', 'bad'), ('X402_PAY_TO', '0x'+'00'*20),
+                                        ('X402_BATCH_RECEIVER_AUTHORIZER', 'bad'),
+                                        ('X402_BATCH_WITHDRAW_DELAY', True), ('X402_BATCH_WITHDRAW_DELAY', 0),
+                                        ('X402_BATCH_WITHDRAW_DELAY', 899), ('X402_BATCH_WITHDRAW_DELAY', 2592001)])
+def test_public_receiver_routing_rejects_malformed_server_terms(guide, field, value):
+    with pytest.raises(ValueError):
+        guide.routing({field: value})
+
+
+
+def signed_routing():
+    metadata = {'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
+                'chain_id': 84532, 'service_origin': 'https://service.example',
+                'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20,
+                'withdraw_delay_seconds': 900, 'signature': 'aa'*64}
+    return {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+            'X402_PAY_TO': metadata['pay_to'], 'X402_BATCH_RECEIVER_AUTHORIZER': metadata['receiver_authorizer'],
+            'X402_BATCH_WITHDRAW_DELAY': 900, 'CUSTODY_SERVICE_METADATA': metadata}
+
+
+def test_reviewed_signed_envelope_survives_protected_and_workspace_routing(guide):
+    public = signed_routing()
+    result = guide.routing(public)
+    assert result['CUSTODY_SERVICE_METADATA'] == public['CUSTODY_SERVICE_METADATA']
+    assert result['CUSTODY_SERVICE_METADATA'] is not public['CUSTODY_SERVICE_METADATA']
+    assert result['X402_BATCH_ENABLED'] is False
+
+
+@pytest.mark.parametrize('field,value', [('signature', 'bad'), ('public_key', 'bad'), ('chain_id', True),
+                                        ('chain_id', 8453), ('pay_to', '0x'+'33'*20),
+                                        ('receiver_authorizer', '0x'+'33'*20), ('withdraw_delay_seconds', True),
+                                        ('withdraw_delay_seconds', 86400), ('service_origin', 'https://other.example'),
+                                        ('unknown', 'value')])
+def test_signed_metadata_shape_and_copied_terms_cannot_diverge(guide, field, value):
+    public = signed_routing()
+    public['CUSTODY_SERVICE_METADATA'][field] = value
+    with pytest.raises(ValueError, match='metadata'):
+        guide.routing(public)
+
+
+@pytest.mark.parametrize('challenge', [None, '02'*32, 'bad'])
+def test_metadata_replay_or_missing_nonce_is_refused_before_install(guide, challenge):
+    guide.run.side_effect = None
+    metadata = signed_routing()['CUSTODY_SERVICE_METADATA']
+    metadata['challenge'] = challenge
+    guide.run.return_value = SimpleNamespace(stdout=json.dumps(metadata)+'\n200')
+    with pytest.raises(ValueError, match='not fresh'):
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+    assert guide.run.call_count == 1
+
+
+def test_persisted_enrollment_metadata_requires_a_real_freshness_challenge(guide):
+    public = signed_routing()
+    public['CUSTODY_SERVICE_METADATA']['challenge'] = None
+    with pytest.raises(ValueError, match='metadata'):
+        guide.routing(public)

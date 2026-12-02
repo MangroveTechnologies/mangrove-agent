@@ -95,3 +95,15 @@ def test_sudo_inspection_prefers_system_binary_over_caller_path(installer, monke
     monkeypatch.setattr(installer.subprocess, 'run', inspect)
     installer.require_no_sudo_authority('agent')
     assert inspect.call_args.args[0][0] == '/usr/bin/sudo'
+
+
+def test_linux_service_permits_receipt_delivery_without_relaxing_privilege_guards(installer, tmp_path):
+    _name, raw = installer.service_definition(['/protected/python', '-I', '/protected/service.py'],
+                                             'custody', 501, tmp_path / 'state', tmp_path / 'run', 'linux')
+    service = raw.decode()
+    assert 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n' in service
+    assert 'NoNewPrivileges=yes\n' in service
+    assert 'CapabilityBoundingSet=\n' in service
+    assert 'ProtectSystem=strict\n' in service
+    assert 'ProtectHome=yes\n' in service
+    assert 'ExecStart=/protected/python -I /protected/service.py\n' in service

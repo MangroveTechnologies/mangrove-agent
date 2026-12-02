@@ -56,6 +56,9 @@ def status(address: str | None = None) -> dict:
         return result
     for field in ("service", "identity", "payment_policy", "limits", "policy_revision"):
         result[field] = inspected[field]
+    schemes = inspected.get('payment_schemes')
+    if isinstance(schemes, list) and all(isinstance(s, str) and s in {'exact', 'batch'} for s in schemes):
+        result['payment_schemes'] = schemes
     if result["wallet"] != "migration_required":
         result["wallet"] = inspected["wallet"] or "not_selected"
     return result

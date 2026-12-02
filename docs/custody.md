@@ -9,9 +9,17 @@ Paper trading and managed-service API-key access do not require custody.
 
 Both old reveal endpoints, secret stash, wallet import, and backup confirmation
 return HTTP 410. The compatibility `import_wallet` MCP tool refuses the operation.
-Creation returns an empty deprecated `vault_token` and TTL zero, rather than an
-export capability. The old agent-side stash/reveal/confirm helpers refuse without
+Human custody creation returns public metadata; the agent creation API refuses
+authority and cannot generate keys. The old agent-side stash/reveal/confirm helpers refuse without
 collecting a secret or calling an export endpoint.
+
+## Guided approval update
+
+See [human wallet approvals](human-wallet-approvals.md) for the current desktop
+flow, reviewed installer staging, server receipts and native acceptance checklist.
+Agent-side wallet creation is now retired alongside import/backup operations;
+creation happens only in the separately enrolled human desktop or administrator
+session. The new human socket does not grant authority to the agent UID.
 
 ## Required operating-system boundary
 
@@ -108,12 +116,13 @@ destination (or choose `LOCAL` for `http://127.0.0.1:5013/api/v1`), then type
    connects custody, and runs the ordinary setup script on port 9083.
 5. Leaves a restricted login shell open for the coding client after setup.
 
-Fresh guided installation uses Base Sepolia and disables batch payments. Only
-validated public MangroveAI service overrides are carried from the original
-configuration, and the fresh protected application receives the same overrides.
-Wallet selection, signing permissions, budgets, deposits and secret migration
-are not transferred or approved by installing. Backup/import and spending
-approval still use the independent human administration operations below.
+Fresh guided installation defaults to Base Sepolia and keeps payments disabled
+until the human reviews initial permissions in the separate approval window.
+Validated public MangroveAI service metadata is carried into the protected
+application. Setup mirrors the approved payment mode only after custody verifies
+the server acknowledgment. Wallet selection, signing permissions, budgets,
+deposits and secret migration are not approved by installing. Backup/import,
+spending permissions and each deposit remain separate human decisions.
 
 Rerunning `setup.sh` from the original checkout can reopen the same managed
 installation and restricted workspace without copying source or resetting

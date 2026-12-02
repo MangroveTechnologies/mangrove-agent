@@ -159,6 +159,7 @@ def main():
     item.add_argument("--network", choices=["testnet", "mainnet", "devnet"], default="testnet")
     item.add_argument("--chain-id", type=int, default=84532)
     item.add_argument("--label")
+    sub.add_parser("approval-screen")
     item = sub.add_parser("migrate")
     item.add_argument("--legacy-db", type=Path, required=True)
     item.add_argument("--legacy-master-key", type=Path, required=True)
@@ -169,11 +170,15 @@ def main():
     item = sub.add_parser("sign-escrow-withdrawal")
     item.add_argument("request_file", type=Path)
     args = parser.parse_args()
-    require_terminal()
+    if args.action != "approval-screen":
+        require_terminal()
     settings = initialize(args.config)
     from src.services import wallet_manager
 
-    if args.action == "backup":
+    if args.action == "approval-screen":
+        from src.custody.approval_ui import launch
+        launch(settings)
+    elif args.action == "backup":
         from src.custody.terminal import display_wallet_backup
 
         display_wallet_backup(args.address)

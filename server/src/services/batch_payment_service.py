@@ -215,7 +215,40 @@ def _deposit_terms(wallet, network, endpoint="channel-deposit"):
     return terms, config, key
 
 
+def deposit_approval_status(identifier):
+    from src.custody import client
+    from src.custody.policy import digest
+    from src.shared.db.sqlite import get_connection
+    row = get_connection().execute('SELECT request FROM x402_batch_deposits WHERE id=?', (identifier,)).fetchone()
+    if row is None:
+        raise ChannelUnavailable('Prepared deposit not found; do not create a replacement after an uncertain result.')
+    local = payment_operations.unseal(row['request'])['approval']
+    reviewed = client.call('escrow_review_status', {'identifier': identifier})
+    if reviewed.get('revision') != digest(local):
+        raise ChannelUnavailable('Deposit review does not match the exact prepared request.')
+    return {'depositId': identifier, 'state': reviewed['state']}
+
+
 def prepare_deposit(*, top_up=False, amount_usdc=None):
+    result = _prepare_deposit(top_up=top_up, amount_usdc=amount_usdc)
+    if result.get('state') != 'approval_required':
+        return result
+    from src.custody import client, runtime
+    from src.shared.errors import SigningError
+    if client.configured() and not runtime.active():
+        try:
+            queued = client.call('propose_escrow_review', {'identifier': result['depositId'],
+                                                         'request': result['approvalRequest']})
+            result['approval_delivery'] = queued['state']
+        except SigningError:
+            # The prepared deposit already exists. Retain its identity and
+            # distinguish delivery failure from a failed/new deposit.
+            result['approval_delivery'] = 'pending_delivery'
+        result['next_step'] = 'Review the exact deposit in the independent wallet approval window, then submit this same deposit ID.'
+    return result
+
+
+def _prepare_deposit(*, top_up=False, amount_usdc=None):
     requested = deposit_amount(amount_usdc)
     wallet, network = _identity()
     inventory = status()  # Never convert failure or missing server state into zero funds.

@@ -26,7 +26,7 @@ class Policy:
     """The agent cannot raise these bounds or reset this ledger via RPC."""
 
     def __init__(self, settings: dict, state_dir: Path):
-        self.settings = settings
+        self._base_settings = settings
         # The daemon reads requests in worker threads and serializes every
         # ledger use behind one dispatch lock, so the connection crosses threads.
         self.db = sqlite3.connect(state_dir / "policy.db", check_same_thread=False)
@@ -47,6 +47,18 @@ class Policy:
                 digest TEXT NOT NULL, outcome TEXT NOT NULL, policy_digest TEXT NOT NULL);
         """)
         self.db.commit()
+        from src.custody.spending_approvals import initialize
+        initialize(self.db)
+
+    @property
+    def approval_base_settings(self):
+        from src.custody.wallet_enrollment import settings
+        return settings(self)
+
+    @property
+    def settings(self):
+        from src.custody.spending_approvals import effective_settings
+        return effective_settings(self)
 
     def _record(self, operation, request_digest, outcome):
         self.db.execute("INSERT INTO audit(at,operation,digest,outcome,policy_digest) VALUES(?,?,?,?,?)",
@@ -313,9 +325,9 @@ class Policy:
           released a signature is refused.
         """
         request_digest = digest({"operation": operation, "arguments": args})
-        policy_digest = digest(self.settings)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            policy_digest = digest(self.settings)
             # Exact retries return the protected stored signature and never sign
             # or reserve twice, whatever policy was active when it was signed.
             previous = self.db.execute("SELECT result, policy_digest FROM signatures WHERE digest=? AND result IS NOT NULL",

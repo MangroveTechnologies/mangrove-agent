@@ -267,6 +267,7 @@ def test_demo_catalog_follows_configured_network_in_both_registration_paths(monk
 @pytest.mark.parametrize("confirm", [None, False])
 async def test_optional_confirmation_still_refuses_execution(name, confirm):
     from mcp.server.fastmcp import FastMCP
+
     from src.mcp import tools
     server = FastMCP("confirmation-contract")
     tools._register_dex(server)
@@ -278,7 +279,7 @@ async def test_optional_confirmation_still_refuses_execution(name, confirm):
     if confirm is not None:
         args["confirm"] = confirm
     result = json.loads(await server._tool_manager._tools[name].run(args))
-    assert result["code"] == "CONFIRMATION_REQUIRED"
+    assert result["code"] == ("INDEPENDENT_APPROVAL_REQUIRED" if name == "x402_spend_reset" else "CONFIRMATION_REQUIRED")
 
 
 async def test_all_three_discovery_surfaces_preserve_registry_and_pricing(monkeypatch):

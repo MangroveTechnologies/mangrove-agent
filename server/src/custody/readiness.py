@@ -45,6 +45,10 @@ def inspect(policy, *, wallet_address=None, chain_id=None, origin=None, batch=Fa
         return result
     result["wallet"] = "backed_up" if wallet.backup_confirmed_at else "backup_required"
     settings = policy.settings
+    result['payment_schemes'] = [scheme for scheme, key in (('exact', 'x402'), ('batch', 'x402_batch'))
+                                 if settings.get(key, {}).get('wallet_address', '').lower() == wallet_address.lower()
+                                 and settings.get(key, {}).get('chain_id') == chain_id
+                                 and settings.get(key, {}).get('lifetime_micro_usd', 0) > 0]
     result["identity"] = "approved" if (
         origin is not None and origin in settings.get("siwx_origins", [])
         and f"eip155:{chain_id}" in settings.get("identity_chains", [])

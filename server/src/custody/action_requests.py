@@ -1,0 +1,76 @@
+"""Untrusted exact escrow proposals, delivered to the human screen, never approved."""
+import json
+import time
+import uuid
+
+from src.custody.policy import canonical, digest
+
+
+class ActionRequests:
+    def __init__(self, policy):
+        self.policy, self.db = policy, policy.db
+        self.db.execute('''CREATE TABLE IF NOT EXISTS escrow_review_requests (
+            identifier TEXT NOT NULL, revision TEXT NOT NULL, request TEXT NOT NULL,
+            state TEXT NOT NULL, PRIMARY KEY(identifier,revision))''')
+        self.db.commit()
+
+    def propose_escrow(self, identifier, request):
+        from src.custody.batch import validate
+        identifier = str(uuid.UUID(identifier))
+        if (not isinstance(request, dict) or set(request) != {'operation', 'arguments'}
+                or request['operation'] != 'sign_batch_payment'
+                or not isinstance(request['arguments'], dict)
+                or request['arguments'].get('primary_type') != 'ReceiveWithAuthorization'):
+            raise ValueError('Only an exact prepared escrow deposit can be reviewed')
+        revision = digest(request)
+        prior = self.db.execute('SELECT revision,request FROM escrow_review_requests WHERE identifier=? ORDER BY rowid DESC LIMIT 1',
+                                (identifier,)).fetchone()
+        if prior:
+            if prior[0] == revision:
+                return self.get_escrow(identifier)
+        # A durable exact retry remains inspectable after expiry. New or
+        # renewed terms must pass current validation before entering the queue.
+        validate(**request['arguments'])
+        if prior:
+            old = json.loads(prior[1])
+            # A renewed deadline is allowed only after the old request expired.
+            # No amount, receiver, nonce or wallet can change under an existing ID.
+            if old['arguments']['message']['validBefore'] > int(time.time()):
+                raise ValueError('Deposit terms changed; preserve the original review')
+            old['arguments']['message']['validBefore'] = request['arguments']['message']['validBefore']
+            if old != request:
+                raise ValueError('Deposit identity belongs to different terms')
+        if self.db.execute("SELECT count(*) FROM escrow_review_requests WHERE state='pending' AND json_extract(request,'$.arguments.message.validBefore')>?",
+                           (int(time.time()),)).fetchone()[0] >= 50:
+            raise ValueError('Review existing escrow requests first')
+        with self.db:
+            self.db.execute('INSERT INTO escrow_review_requests VALUES(?,?,?,?)',
+                            (identifier, revision, canonical(request), 'pending'))
+        return self.get_escrow(identifier)
+
+    def get_escrow(self, identifier):
+        identifier = str(uuid.UUID(identifier))
+        row = self.db.execute('SELECT revision,request,state FROM escrow_review_requests WHERE identifier=? ORDER BY rowid DESC LIMIT 1',
+                              (identifier,)).fetchone()
+        if row is None:
+            raise ValueError('Escrow request not found')
+        request = json.loads(row[1])
+        state = 'expired' if request['arguments']['message']['validBefore'] <= int(time.time()) else row[2]
+        return dict(identifier=identifier, revision=row[0], request=request, state=state)
+
+    def list_escrow(self):
+        return [self.get_escrow(row[0]) for row in self.db.execute(
+            'SELECT identifier FROM escrow_review_requests GROUP BY identifier ORDER BY max(rowid) DESC LIMIT 100').fetchall()]
+
+    def mark_escrow(self, identifier, expected_digest, state):
+        from src.custody import runtime
+        runtime.require()
+        if state not in {'approved', 'rejected'}:
+            raise ValueError('Invalid human decision')
+        record = self.get_escrow(identifier)
+        if record['revision'] != expected_digest or record['state'] != 'pending':
+            raise ValueError('Escrow request changed or is no longer pending')
+        with self.db:
+            self.db.execute('UPDATE escrow_review_requests SET state=? WHERE identifier=? AND revision=?',
+                            (state, identifier, expected_digest))
+        return self.get_escrow(identifier)
