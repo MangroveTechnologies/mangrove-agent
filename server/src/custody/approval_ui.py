@@ -282,15 +282,25 @@ def open_screen(controller):
     root.title('Mangrove - Human wallet approvals')
     root.geometry('960x680')
     root.minsize(760, 540)
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(1, weight=1)
+
+    def note(parent, **kwargs):
+        label = ttk.Label(parent, wraplength=680, **kwargs)
+        def resize(event):
+            if event.widget is root:
+                label.configure(wraplength=max(240, event.width - 96))
+        root.bind('<Configure>', resize, add='+')
+        return label
+
     heading = ttk.Frame(root, padding=16)
-    heading.pack(fill='x')
+    heading.grid(row=0, column=0, sticky='ew')
     ttk.Label(heading, text='Human wallet approvals', font=('TkDefaultFont', 18, 'bold')).pack(anchor='w')
-    ttk.Label(heading, text='Storage installation, wallet actions, spending permissions and escrow funding are separate approvals.',
-              wraplength=890).pack(anchor='w', pady=(8, 0))
+    note(heading, text='Storage installation, wallet actions, spending permissions and escrow funding are separate approvals.').pack(anchor='w', pady=(8, 0))
     status = tk.StringVar(value='Installation alone does not authorize payments. Use this window outside the coding client.')
-    ttk.Label(root, textvariable=status, wraplength=900, padding=12).pack(side='bottom', fill='x')
+    note(root, textvariable=status, padding=12).grid(row=2, column=0, sticky='ew')
     tabs = ttk.Notebook(root)
-    tabs.pack(fill='both', expand=True, padx=16, pady=8)
+    tabs.grid(row=1, column=0, sticky='nsew', padx=16, pady=8)
     private_closers = []
     visibility = None
     previous_wake_handler = None
@@ -306,8 +316,7 @@ def open_screen(controller):
                 pass  # The window has already been destroyed; no action is approved.
         previous_wake_handler = signal.signal(signal.SIGUSR1, wake)
         root.protocol('WM_DELETE_WINDOW', visibility.hide)
-        ttk.Label(heading, text='Closing hides this window. New requests reopen it; approved synchronization continues in custody.',
-                  wraplength=890).pack(anchor='w', pady=(4, 0))
+        note(heading, text='Closing hides this window. New requests reopen it; approved synchronization continues in custody.').pack(anchor='w', pady=(4, 0))
         menu = tk.Menu(root)
         application_menu = tk.Menu(menu, tearoff=False)
         application_menu.add_command(label='Show approvals', command=visibility.show)
@@ -333,11 +342,36 @@ def open_screen(controller):
         status.set(completed)
         return result
 
-    def text_panel(parent):
-        box = tk.Text(parent, wrap='word', height=18, padx=12, pady=10, exportselection=False)
-        box.pack(fill='both', expand=True, pady=8)
-        box.configure(state='disabled')
+    def text_panel(parent, row):
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, sticky='nsew', pady=8)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        box = tk.Text(frame, wrap='word', height=1, width=1, padx=12, pady=10, exportselection=False)
+        box.grid(row=0, column=0, sticky='nsew')
+        scrollbar = ttk.Scrollbar(frame, orient='vertical', command=box.yview)
+        scrollbar.grid(row=0, column=1, sticky='ns')
+        box.configure(state='disabled', yscrollcommand=scrollbar.set)
         return box
+
+    def request_list(parent, row, **kwargs):
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, sticky='nsew', pady=8)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(frame, **kwargs)
+        tree.grid(row=0, column=0, sticky='nsew')
+        scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        scrollbar.grid(row=0, column=1, sticky='ns')
+        tree.configure(yscrollcommand=scrollbar.set)
+        return tree
+
+    def action_button(frame, index, **kwargs):
+        column = index % 2
+        frame.columnconfigure(column, weight=1)
+        button = ttk.Button(frame, **kwargs)
+        button.grid(row=index // 2, column=column, sticky='ew', padx=3, pady=3)
+        return button
 
     def show_text(box, value):
         box.configure(state='normal')
@@ -347,14 +381,15 @@ def open_screen(controller):
 
     wallet_tab = ttk.Frame(tabs, padding=12)
     tabs.add(wallet_tab, text='Wallets and backups')
+    wallet_tab.columnconfigure(0, weight=1)
+    wallet_tab.rowconfigure(1, weight=1)
     network = tk.StringVar(value=next(iter(NETWORKS)))
-    ttk.Combobox(wallet_tab, textvariable=network, values=list(NETWORKS), state='readonly', width=34).pack(anchor='w')
-    wallet_list = ttk.Treeview(wallet_tab, columns=('network', 'backup'), show='tree headings', height=8)
+    ttk.Combobox(wallet_tab, textvariable=network, values=list(NETWORKS), state='readonly', width=34).grid(row=0, column=0, sticky='w')
+    wallet_list = request_list(wallet_tab, 1, columns=('network', 'backup'), show='tree headings', height=4)
     wallet_list.heading('#0', text='Wallet address')
     wallet_list.heading('network', text='Network')
     wallet_list.heading('backup', text='Backup')
     wallet_list.column('#0', width=440)
-    wallet_list.pack(fill='both', expand=True, pady=12)
 
     def refresh_wallets():
         entries = controller.list_wallets()
@@ -443,7 +478,7 @@ def open_screen(controller):
                 perform(refresh_wallets, 'Backup confirmed; spending permission remains separate.')
 
     wallet_actions = ttk.Frame(wallet_tab)
-    wallet_actions.pack(fill='x')
+    wallet_actions.grid(row=2, column=0, sticky='ew')
     wallet_mutation_busy = [False]
     mutation_buttons = []
     def wallet_mutation(action):
@@ -458,27 +493,30 @@ def open_screen(controller):
             wallet_mutation_busy[0] = False
             for button in mutation_buttons:
                 button.configure(state='normal')
-    for label, action in [('Refresh', lambda: perform(refresh_wallets)), ('Create wallet', create_wallet), ('Import wallet', import_wallet),
-                          ('Show backup', backup_wallet), ('Confirm backup', confirm_backup)]:
+    for index, (label, action) in enumerate([('Refresh', lambda: perform(refresh_wallets)), ('Create wallet', create_wallet), ('Import wallet', import_wallet),
+                          ('Show backup', backup_wallet), ('Confirm backup', confirm_backup)]):
         mutation = label in {'Create wallet', 'Import wallet'}
         command = (lambda target=action: wallet_mutation(target)) if mutation else action
-        button = ttk.Button(wallet_actions, text=label, command=command)
-        button.pack(side='left', padx=3)
+        button = action_button(wallet_actions, index, text=label, command=command)
         if mutation:
             mutation_buttons.append(button)
 
     spending_tab = ttk.Frame(tabs, padding=12)
     tabs.add(spending_tab, text='Spending permissions')
-    ttk.Label(spending_tab, text='Chat can request a change. Only your independent approval can authorize it.\n'
-              'For a new wallet, select it in Wallets and backups, then review its initial permissions below.', wraplength=870).pack(anchor='w')
+    spending_tab.columnconfigure(0, weight=1)
+    spending_tab.rowconfigure(2, weight=1)
+    spending_tab.rowconfigure(3, weight=2)
+    note(spending_tab, text='Chat can request a change. Only your independent approval can authorize it.\n'
+              'For a new wallet, select it in Wallets and backups, then review its initial permissions below.').grid(row=0, column=0, sticky='ew')
     enrollment = ttk.Frame(spending_tab)
-    enrollment.pack(fill='x', pady=6)
+    enrollment.grid(row=1, column=0, sticky='ew', pady=6)
+    enrollment.columnconfigure(2, weight=1)
     per_payment = tk.StringVar(value='1')
     lifetime = tk.StringVar(value='10')
-    ttk.Label(enrollment, text='Maximum per payment (USDC)').pack(side='left')
-    ttk.Entry(enrollment, textvariable=per_payment, width=10).pack(side='left', padx=4)
-    ttk.Label(enrollment, text='Total allowance (USDC)').pack(side='left')
-    ttk.Entry(enrollment, textvariable=lifetime, width=10).pack(side='left', padx=4)
+    ttk.Label(enrollment, text='Maximum per payment (USDC)').grid(row=0, column=0, sticky='w')
+    ttk.Entry(enrollment, textvariable=per_payment, width=10).grid(row=0, column=1, padx=4, pady=2)
+    ttk.Label(enrollment, text='Total allowance (USDC)').grid(row=1, column=0, sticky='w')
+    ttk.Entry(enrollment, textvariable=lifetime, width=10).grid(row=1, column=1, padx=4, pady=2)
 
     def enroll():
         def review():
@@ -495,13 +533,12 @@ def open_screen(controller):
                                'Initial permission approval recorded. Check synchronization before paying.')
             if approved:
                 perform(refresh_requests, 'Review the approval state below. No escrow was funded.')
-    ttk.Button(enrollment, text='Review initial permissions', command=enroll).pack(side='left', padx=4)
-    requests = ttk.Treeview(spending_tab, columns=('state',), show='tree headings', height=5)
+    ttk.Button(enrollment, text='Review initial permissions', command=enroll).grid(row=0, column=2, rowspan=2, sticky='e', padx=4)
+    requests = request_list(spending_tab, 2, columns=('state',), show='tree headings', height=3)
     requests.heading('#0', text='Approval request')
     requests.heading('state', text='State')
     requests.column('#0', width=600)
-    requests.pack(fill='x', pady=8)
-    details = text_panel(spending_tab)
+    details = text_panel(spending_tab, 3)
     reviewed = {}
 
     def refresh_requests(entries=None):
@@ -509,7 +546,7 @@ def open_screen(controller):
             entries = controller.spending.list_requests()
         requests.delete(*requests.get_children())
         reviewed.clear()
-        show_text(details, 'Select a request to review exact terms.')
+        show_text(details, 'Select a request to review exact terms.' if entries else 'No spending requests yet. Review initial permissions above, or request a limit change in chat.')
         for item in entries:
             requests.insert('', 'end', iid=item['approval_id'], text=item['approval_id'], values=(item['state'],))
 
@@ -545,27 +582,30 @@ def open_screen(controller):
         if result:
             perform(refresh_requests, 'Approval state: ' + result['state'] + '. No budget or operation identity was reset.')
     buttons = ttk.Frame(spending_tab)
-    buttons.pack(fill='x')
-    for label, action in [('Refresh', lambda: perform(refresh_requests)), ('Approve exact change', lambda: decide(True)),
-                          ('Reject', lambda: decide(False)), ('Retry original synchronization', synchronize)]:
-        ttk.Button(buttons, text=label, command=action).pack(side='left', padx=3)
+    buttons.grid(row=4, column=0, sticky='ew')
+    for index, (label, action) in enumerate([('Refresh', lambda: perform(refresh_requests)), ('Approve exact change', lambda: decide(True)),
+                          ('Reject', lambda: decide(False)), ('Retry original synchronization', synchronize)]):
+        action_button(buttons, index, text=label, command=action)
 
     escrow_tab = ttk.Frame(tabs, padding=12)
     tabs.add(escrow_tab, text='Escrow funding')
-    ttk.Label(escrow_tab, text='Funding moves funds and needs its own approval. Increasing a spending limit never approves a deposit.', wraplength=870).pack(anchor='w')
-    escrow_queue = ttk.Treeview(escrow_tab, columns=('state',), show='tree headings', height=4)
+    escrow_tab.columnconfigure(0, weight=1)
+    escrow_tab.rowconfigure(1, weight=1)
+    escrow_tab.rowconfigure(2, weight=2)
+    note(escrow_tab, text='Funding moves funds and needs its own approval. Increasing a spending limit never approves a deposit.').grid(row=0, column=0, sticky='ew')
+    escrow_queue = request_list(escrow_tab, 1, columns=('state',), show='tree headings', height=3)
     escrow_queue.heading('#0', text='Prepared escrow request')
     escrow_queue.heading('state', text='State')
     escrow_queue.column('#0', width=600)
-    escrow_queue.pack(fill='x', pady=8)
     queued_escrow = {}
     selected_escrow = []
-    escrow_details = text_panel(escrow_tab)
+    escrow_details = text_panel(escrow_tab, 2)
     escrow_review = []
     def refresh_escrow(entries):
         escrow_queue.delete(*escrow_queue.get_children())
         queued_escrow.clear()
         selected_escrow.clear()
+        show_text(escrow_details, 'Select a deposit request to review it.' if entries else 'No funding requests yet. Prepared deposits from setup appear here for separate approval.')
         for item in entries:
             queued_escrow[item['identifier']] = item
             escrow_queue.insert('', 'end', iid=item['identifier'], text=item['identifier'], values=(item['state'],))
@@ -615,9 +655,9 @@ def open_screen(controller):
                 escrow_review.clear()
                 show_text(escrow_details, 'Approval recorded. Resume the original deposit operation; do not prepare another deposit.')
     escrow_buttons = ttk.Frame(escrow_tab)
-    escrow_buttons.pack(fill='x')
-    ttk.Button(escrow_buttons, text='Review prepared deposit', command=load_escrow).pack(side='left', padx=3)
-    ttk.Button(escrow_buttons, text='Approve exact deposit', command=approve_escrow).pack(side='left', padx=3)
+    escrow_buttons.grid(row=3, column=0, sticky='ew')
+    action_button(escrow_buttons, 0, text='Review prepared deposit', command=load_escrow)
+    action_button(escrow_buttons, 1, text='Approve exact deposit', command=approve_escrow)
     if getattr(controller, 'desktop_remote', False):
         def reject_escrow():
             if not selected_escrow or selected_escrow[0]['state'] != 'pending':
@@ -630,9 +670,9 @@ def open_screen(controller):
                 if result:
                     selected_escrow.clear()
                     show_text(escrow_details, 'Escrow request rejected. No funds were moved.')
-        ttk.Button(escrow_buttons, text='Reject deposit', command=reject_escrow).pack(side='left', padx=3)
-        ttk.Button(escrow_buttons, text='Retry audit synchronization',
-                   command=lambda: perform(controller.audit_retry, 'Retrying original local audit records; no wallet action was repeated.')).pack(side='left', padx=3)
+        action_button(escrow_buttons, 2, text='Reject deposit', command=reject_escrow)
+        action_button(escrow_buttons, 3, text='Retry audit synchronization',
+                      command=lambda: perform(controller.audit_retry, 'Retrying original local audit records; no wallet action was repeated.'))
     perform(refresh_wallets)
     perform(refresh_requests, 'Ready for independent human review. No payments have been authorized by opening this screen.')
     if getattr(controller, 'desktop_remote', False):
