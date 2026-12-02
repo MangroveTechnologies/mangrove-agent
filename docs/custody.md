@@ -136,11 +136,37 @@ agent-controlled PTY or terminal recorder. The OS privilege transition is the
 authorization boundary. A terminal check or typed confirmation by itself cannot
 identify a human or prevent recording.
 
+For a Linux installation using the default paths and account name, replace
+`WALLET_ADDRESS` with the selected public address:
+
 ```bash
 sudo -u mangrove-custody /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove-custody/scripts/custody-service.py admin --config /etc/mangrove-custody/policy.json backup WALLET_ADDRESS
 sudo -u mangrove-custody /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove-custody/scripts/custody-service.py admin --config /etc/mangrove-custody/policy.json confirm-backup WALLET_ADDRESS
 sudo -u mangrove-custody /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove-custody/scripts/custody-service.py admin --config /etc/mangrove-custody/policy.json import --chain evm --network testnet --chain-id 84532
 ```
+
+For macOS with the default installation paths and account name:
+
+```bash
+sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json backup WALLET_ADDRESS
+sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json confirm-backup WALLET_ADDRESS
+sudo -u mangrove-custody /Library/MangroveCustody/app/.venv/bin/python -I /Library/MangroveCustody/app/scripts/custody-service.py admin --config /Library/MangroveCustody/configuration/policy.json import --chain evm --network testnet --chain-id 84532
+```
+
+These commands require the administrator installation above. If its interpreter,
+launcher, policy, or account does not exist, complete installation first; running
+the repository's script with an ordinary Python interpreter does not install custody.
+For custom installation paths or account names, use the administrator's actual
+installed values. `POLICY` in older setup output was a placeholder, not a filename.
+
+Setup checks the running agent's custody status before offering wallet creation
+or recovery. If custody is unconfigured, it preserves existing wallets and setup
+checkpoints and defers wallet setup without a mutation. A saved wallet marked
+`migration_required` must complete migration and legacy retirement before backup
+or payer selection; an old backup flag alone does not make it signable. An EVM
+address may be used on either Base network, but its balances and custody permissions
+are network-specific. A saved address is not evidence that an uncertain creation
+request produced that wallet.
 
 Backup deliberately displays the selected secret after confirmation. Save it in
 an independent secure backup, clear terminal scrollback, then confirm. Import
