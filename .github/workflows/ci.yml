@@ -113,6 +113,26 @@ jobs:
             echo 'Unexpectedly accepted an existing installation'
             exit 1
           fi
+          # Only this disposable CI runner uses root to arrange identities.
+          # The connector itself runs without elevation and writes only its own config.
+          client_dir=/Users/Shared/mangrove-custody-client-acceptance
+          sudo install -d -o "$agent_uid" -m 0700 "$client_dir"
+          sudo -H -u _mangrove_agent "$custody_python" -I -c '
+          import json,os,secrets,sys
+          from pathlib import Path
+          os.umask(0o077)
+          cfg={"AUTH_ENABLED":True,"API_KEYS":secrets.token_urlsafe(32),"MANGROVE_ACCESS_MODE":"x402"}
+          Path(sys.argv[1]).write_text(json.dumps(cfg))
+          ' "$client_dir/local-config.json"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json" --check
+          if "$custody_python" -I scripts/connect-custody.py \
+              --policy /Library/MangroveCustody/configuration/policy.json --config "$client_dir/local-config.json"; then
+            echo 'Unexpectedly accepted the administrator desktop identity'
+            exit 1
+          fi
       - name: Stop native service on disposable runner
         if: always()
         run: sudo launchctl bootout system/io.mangrove.custody || true
@@ -152,6 +172,7 @@ jobs:
           scripts/custody-service.py scripts/custody-retire-legacy.py
           scripts/install-custody.py scripts/custody_security_e2e.py scripts/hash_custody_lock.py
           scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
+          scripts/connect-custody.py server/tests/unit/test_connect_custody.py
           server/tests/unit/test_custody.py server/tests/unit/test_transaction_intent.py
 
       - name: Verify shared agent instructions and client launchers

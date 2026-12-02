@@ -51,6 +51,10 @@ silently enables local in-process signing.
 
 The maintained macOS entry point is `scripts/setup-custody-macos.py` in this
 repository. Run it from the reviewed checkout in a human administrator terminal.
+Keep that terminal outside the coding client. Do not grant a coding app macOS
+administration permission, authenticate administrator operations in its
+integrated terminal, or give it an administrator password. Installing the service
+does not remove the privileges of an already-running coding client.
 It checks prerequisites, creates a non-login `_mangrove_custody` role account
 when missing, invokes the locked-dependency installer, installs and starts the
 launchd service, and verifies that the restricted agent UID can list public
@@ -91,6 +95,48 @@ agent as the restricted login, configure the public socket/UID printed by the
 installer, and complete the independent migration/backup/signing-policy steps
 below. A service installation check is not funded-payment acceptance or proof
 that an existing desktop client's privileges have been removed.
+
+### Connect the restricted payment client without elevation
+
+The service installation and the ordinary payment-agent installation are separate.
+Use a checkout owned by the restricted agent user, with its own configuration and
+database. Do not copy the administrator checkout's credentials, wallet database,
+master key, or recovery checkpoint into it. Existing legacy wallets remain in the
+original installation until the independent migration below is complete.
+
+A separate macOS desktop login is one option. A human can also open a login shell
+for the standard account with `su - mangrove-agent`, entering that account's
+password privately, then launch both the agent and CLI coding client from that
+shell. This does not change an already-open desktop coding client's identity.
+Never use administrator elevation to launch the coding client. Group checks are
+only one part of the host privilege review described above.
+
+In the restricted user's checkout, configure the existing setup flow, connect
+the installed service, and start the ordinary agent. This example reserves 9082
+for the new instance; keep another running instance on its existing port:
+
+```bash
+python3 scripts/setup_support.py configure --auth x402 --yes --url http://127.0.0.1:9082
+python3 scripts/connect-custody.py --policy /Library/MangroveCustody/configuration/policy.json
+BARE_PORT=9082 ./scripts/setup.sh --auth x402 --yes --no-mcp --skip-tour
+```
+
+The first command uses the standard setup configuration logic and generates local
+authentication without printing credentials. The connector requires the actual
+caller to match the protected policy's agent UID, verifies the root-owned policy
+and real socket peer, and lists public wallet metadata before writing only
+`CUSTODY_SOCKET` and `CUSTODY_UID`. It refuses another identity, a different saved
+custody service, a non-x402 access mode, unsafe file permissions, and an
+unavailable/refusing service. Add `--check` to inspect without changing config.
+It never runs administrator commands or modifies custody policy, accounts,
+software, wallets, or spending authority.
+
+`--yes` defers wallet onboarding and payments; it does not approve either.
+Inspect the displayed payment network before continuing. For Codex CLI, use
+`.venv/bin/python3 scripts/client_session.py codex` from that same restricted
+shell, with the client's own sign-in. Do not copy another user's client auth
+files. The next wallet operation and eventual paid request remain separate,
+explicit actions after backup and protected spending-policy approval.
 
 ### Manual installation on Linux or macOS
 
