@@ -175,6 +175,7 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
 
 
 def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path):
+    monkeypatch.setattr(guide, 'ensure_agent_home', Mock())
     monkeypatch.setattr(guide.sys, 'platform', 'darwin')
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
@@ -214,6 +215,7 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
 
 
 def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_path):
+    monkeypatch.setattr(guide, 'ensure_agent_home', Mock())
     monkeypatch.setattr(guide.sys, 'platform', 'darwin')
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
@@ -899,3 +901,50 @@ def test_terminal_launcher_exits_cleanly_without_return_prompt_on_success(tmp_pa
         env={'PATH': str(tmp_path)+':/usr/bin:/bin'}, input='', capture_output=True, text=True, timeout=5)
     assert result.returncode == 0
     assert 'Press Return' not in result.stdout + result.stderr
+
+
+def test_missing_restricted_home_is_created_privately_without_password_reset(guide, monkeypatch, tmp_path):
+    home = tmp_path / 'restricted-home'
+    monkeypatch.setattr(guide, 'AGENT_HOME', home)
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(guide, 'owned', Mock())
+    chown = Mock()
+    monkeypatch.setattr(guide.os, 'fchown', chown)
+    agent = SimpleNamespace(pw_name=guide.AGENT, pw_uid=502, pw_gid=20, pw_dir=str(home), pw_shell='/bin/zsh')
+    guide.ensure_agent_home(agent)
+    assert home.is_dir() and home.stat().st_mode & 0o777 == 0o700
+    assert chown.call_args.args[1:] == (502, 20)
+    guide.owned.assert_called_with(home, 502, private=True)
+    (home / 'existing-data').write_text('preserve')
+    guide.ensure_agent_home(agent)
+    assert (home / 'existing-data').read_text() == 'preserve'
+    chown.assert_called_once()
+    guide.run.assert_not_called()
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'file', 'wrong_owner'])
+def test_existing_home_is_never_adopted_or_replaced(guide, monkeypatch, tmp_path, kind):
+    home = tmp_path / 'restricted-home'
+    target = tmp_path / 'unrelated'
+    target.mkdir()
+    if kind == 'symlink':
+        home.symlink_to(target, target_is_directory=True)
+    elif kind == 'file':
+        home.write_text('preserve')
+    else:
+        home.mkdir()
+    monkeypatch.setattr(guide, 'AGENT_HOME', home)
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
+    def verify(path, owner, **kwargs):
+        if path == home and (home.is_symlink() or kind == 'wrong_owner'):
+            raise ValueError('Existing home ownership refused')
+    monkeypatch.setattr(guide, 'owned', verify)
+    chown = Mock()
+    monkeypatch.setattr(guide.os, 'fchown', chown)
+    agent = SimpleNamespace(pw_name=guide.AGENT, pw_uid=502, pw_gid=20, pw_dir=str(home), pw_shell='/bin/zsh')
+    with pytest.raises(ValueError):
+        guide.ensure_agent_home(agent)
+    chown.assert_not_called()
+    assert target.is_dir()
+    if kind == 'file':
+        assert home.read_text() == 'preserve'

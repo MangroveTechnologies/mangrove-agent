@@ -161,7 +161,9 @@ selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
 1. Downloads the checksum-pinned Python.org 3.13 runtime if missing, checks its
    package signature, and protects that framework before running Python as root.
 2. Creates the standard `mangrove-agent` login if missing, using the hidden system
-   password prompt. Existing account passwords are never reset. The existing
+   password prompt. It creates a missing `/Users/mangrove-agent` home with mode
+   `0700` and that account's ownership, and verifies existing homes without
+   replacing their contents. Existing account passwords are never reset. The existing
    macOS custody installer creates the separate non-login custody account,
    installs the protected service, starts launchd and checks socket identities.
 3. Prepares a root-owned template from the clean committed source. Git-ignored

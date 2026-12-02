@@ -30,6 +30,7 @@ POLICY = INSTALL / 'configuration/policy.json'
 RECORD = INSTALL / 'setup.json'
 TEMPLATE = INSTALL / 'client-template'
 AGENT = 'mangrove-agent'
+AGENT_HOME = Path('/Users') / AGENT
 PYTHON = Path('/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13')
 PACKAGE_URL = 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-macos11.pkg'
 PACKAGE_SHA256 = '3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3'
@@ -53,6 +54,32 @@ def account(name):
         return pwd.getpwnam(name)
     except KeyError:
         return None
+
+
+def ensure_agent_home(agent):
+    """Create only a missing fixed-path restricted home; never adopt user data."""
+    if os.geteuid() != 0:
+        raise ValueError('Restricted home preparation requires independent administrator authorization')
+    if (agent is None or agent.pw_name != AGENT or agent.pw_uid <= 0
+            or agent.pw_dir != str(AGENT_HOME) or agent.pw_shell != '/bin/zsh'):
+        raise ValueError('Restricted account does not match the expected home and login')
+    for parent in AGENT_HOME.parents:
+        owned(parent, 0)
+    try:
+        AGENT_HOME.mkdir(mode=0o700)
+    except FileExistsError:
+        # Existing directories are verified, not recursively chowned or reset.
+        owned(AGENT_HOME, agent.pw_uid, private=True)
+        if not AGENT_HOME.is_dir():
+            raise ValueError('Restricted account home must be a protected directory')
+        return
+    descriptor = os.open(AGENT_HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchown(descriptor, agent.pw_uid, agent.pw_gid)
+        os.fchmod(descriptor, 0o700)
+    finally:
+        os.close(descriptor)
+    owned(AGENT_HOME, agent.pw_uid, private=True)
 
 
 def owned(path, owner, *, private=False):
@@ -546,6 +573,7 @@ def review_code_update(record):
         print('Approved source SHA-256:', expected)
         print('Custody and approval windows will restart. Wallets, keys, accounts, configuration,')
         print('spending history and pending approvals stay in place. No payment is authorized.')
+        print('A missing restricted account home will be created with private permissions; existing data is not replaced.')
         print('Changed custody dependencies require a separate reviewed runtime upgrade.')
         if input('Type UPDATE to authorize this code update, or press Enter to keep the installed version: ').strip() != 'UPDATE':
             if (INSTALL / '.code-upgrade').exists():
@@ -651,6 +679,7 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         agent = account(AGENT)
         if agent is None or agent.pw_uid <= 0 or agent.pw_dir != '/Users/' + AGENT or agent.pw_shell != '/bin/zsh':
             raise ValueError('Restricted account does not match the expected login; no account was changed or reused silently.')
+        ensure_agent_home(agent)
         args = argparse.Namespace(agent_user=AGENT, custody_user='_mangrove_custody',
                                   python=str(PYTHON), protect_python_framework=False,
                                   human_user=operator.pw_name, approval_receipt_public_key=approval_receipt_public_key,
@@ -687,6 +716,11 @@ def upgrade(snapshot, source_revision, snapshot_sha256):
     operator = account(os.environ.get('SUDO_USER', ''))
     if operator is None or operator.pw_uid != record.get('human_uid'):
         raise ValueError('Code updates require the enrolled human administrator')
+    agent = account(AGENT)
+    settings = json.loads(POLICY.read_text())
+    if agent is None or agent.pw_uid != settings.get('agent_uid'):
+        raise ValueError('Restricted account identity differs from the installed custody policy')
+    ensure_agent_home(agent)
     helper = module('custody_code_upgrade', ROOT / 'scripts/custody_upgrade.py')
     helper.ProtectedUpgrade(INSTALL, ROOT, owned, run).apply(source_revision, snapshot_sha256)
 
