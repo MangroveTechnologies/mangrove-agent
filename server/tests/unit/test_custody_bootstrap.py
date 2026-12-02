@@ -62,7 +62,10 @@ def test_offer_only_opens_independent_terminal_after_consent(guide, monkeypatch,
     monkeypatch.setattr(guide, 'module', lambda *a: SimpleNamespace(read_config=lambda _: {'MANGROVE_ACCESS_MODE': 'x402'}))
     monkeypatch.setattr('builtins.input', lambda _: answer)
     guide.run.side_effect = None
+    waiting = Mock()
+    monkeypatch.setattr(guide, 'wait_for_installation', waiting)
     assert guide.offer() == expected
+    assert waiting.call_count == bool(expected)
     if expected:
         guide.run.assert_called_once_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
     else:
@@ -782,3 +785,48 @@ def test_terminal_launcher_preserves_failure_and_shows_recovery(tmp_path):
     assert 'Synthetic setup failure' in result.stderr
     assert 'stopped before completion' in result.stderr
     assert 'run scripts/setup.sh again' in result.stderr
+
+
+def test_handoff_waits_and_rechecks_without_treating_yes_as_completion(guide, monkeypatch, capsys):
+    replies = iter(['no', 'yes', 'yes'])
+    monkeypatch.setattr('builtins.input', lambda _: next(replies))
+    verify = Mock(side_effect=[ValueError('not ready'), None])
+    monkeypatch.setattr(guide, 'verify_installation', verify)
+    guide.wait_for_installation()
+    assert verify.call_count == 2
+    output = capsys.readouterr().out
+    assert 'not verified yet' in output
+    assert 'running custody service verified' in output
+    assert 'restricted Terminal' in output
+    guide.run.assert_not_called()
+
+
+@pytest.mark.parametrize('reply', ['q', 'quit'])
+def test_handoff_can_stop_checking_without_confirming_or_cancelling_installation(guide, monkeypatch, capsys, reply):
+    monkeypatch.setattr('builtins.input', lambda _: reply)
+    verify = Mock()
+    monkeypatch.setattr(guide, 'verify_installation', verify)
+    guide.wait_for_installation()
+    verify.assert_not_called()
+    assert 'not installation confirmation' in capsys.readouterr().out
+    guide.run.assert_not_called()
+
+
+@pytest.mark.parametrize('fault', ['none', 'identity', 'socket', 'service'])
+def test_installation_check_requires_enrolled_roles_sockets_and_running_service(guide, monkeypatch, fault):
+    monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': os.getuid()})
+    guide.POLICY.parent.mkdir(parents=True)
+    guide.POLICY.write_text(json.dumps({'human_uid': os.getuid(), 'agent_uid': 123456,
+        'custody_uid': 123457 if fault != 'identity' else 9,
+        'socket_path': '/test/agent.sock', 'human_socket_path': '/test/human.sock'}))
+    monkeypatch.setattr(guide, 'account', lambda name: SimpleNamespace(pw_uid=123456 if name==guide.AGENT else 123457))
+    monkeypatch.setattr(guide.Path, 'lstat', lambda self: SimpleNamespace(
+        st_mode=guide.stat.S_IFREG if fault=='socket' else guide.stat.S_IFSOCK, st_uid=123457))
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='state = waiting' if fault=='service' else '  state = running\n')
+    if fault == 'none':
+        guide.verify_installation()
+        assert guide.run.call_args.kwargs['timeout'] == 5
+    else:
+        with pytest.raises(ValueError):
+            guide.verify_installation()

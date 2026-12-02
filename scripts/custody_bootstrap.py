@@ -146,8 +146,57 @@ def offer():
     if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
-    print('Continue in the separate Terminal window. This setup has handed off without elevating.')
+    print('Continue installation in the separate Terminal window. This window will verify when you are ready.')
+    wait_for_installation()
     return 20
+
+
+def verify_installation():
+    """Read-only installation check, never wallet readiness or human consent."""
+    record = protected_record()
+    settings = json.loads(POLICY.read_text())
+    agent, custody = account(AGENT), account('_mangrove_custody')
+    if (agent is None or custody is None or min(agent.pw_uid, custody.pw_uid) <= 0
+            or agent.pw_uid == custody.pw_uid or settings.get('agent_uid') != agent.pw_uid
+            or settings.get('custody_uid') != custody.pw_uid
+            or record.get('human_uid') != os.getuid() or settings.get('human_uid') != os.getuid()
+            or os.getuid() in {agent.pw_uid, custody.pw_uid}):
+        raise ValueError('The enrolled installation identities could not be verified.')
+    for key in ('socket_path', 'human_socket_path'):
+        path = Path(settings.get(key, ''))
+        if not path.is_absolute():
+            raise ValueError('The protected service endpoints are not ready.')
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != custody.pw_uid:
+            raise ValueError('The protected service endpoints are not ready.')
+    job = run('/bin/launchctl', 'print', 'system/io.mangrove.custody',
+              capture_output=True, text=True, timeout=5)
+    if 'state = running' not in [line.strip() for line in job.stdout.splitlines()]:
+        raise ValueError('The custody service is not running yet.')
+
+
+def wait_for_installation():
+    while True:
+        try:
+            answer = input('Has installation finished in the other Terminal? [y/N; q to stop checking] ').strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print('\nStopped checking. The other Terminal is unchanged; this is not installation confirmation.')
+            return
+        if answer in {'q', 'quit'}:
+            print('Stopped checking. The other Terminal is unchanged; this is not installation confirmation.')
+            return
+        if answer not in {'y', 'yes'}:
+            print('Continue in the other Terminal. Return here and answer yes when ready to check again.')
+            continue
+        try:
+            verify_installation()
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            print('Installation is not verified yet. Check the other Terminal for progress or an error, then try again.')
+            continue
+        print('Protected installation and running custody service verified.')
+        print('Next: continue wallet setup in the restricted Terminal on port 9083.')
+        print('Wallet creation, backup and spending still need their separate approvals there.')
+        return
 
 
 def clean_revision():

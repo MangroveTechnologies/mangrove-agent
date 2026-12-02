@@ -23,6 +23,11 @@ choose wallet access. Accept opening the separate administrator Terminal. That
 window shows the service/network, source revision and hash, server public-key
 pin, accounts and storage being installed before asking for INSTALL and OS
 credentials. Installation alone grants no wallet/spending authority.
+The original setup window stays open with a check-again prompt. A yes answer
+checks protected installation metadata, enrolled OS identities, custody sockets
+and the running service; it never grants approval or starts wallet operations.
+Failed checks remain in the loop. Quit stops only this observer. After a verified
+installation, wallet setup continues in the separate restricted Terminal.
 
 Root copies the reviewed archive and Python package into protected staging and
 verifies the copies before execution. Privileged execution never reopens checkout
