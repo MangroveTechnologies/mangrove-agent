@@ -103,9 +103,6 @@ jobs:
           custody_python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
           agent_uid=$("$custody_python" -I -c 'import pwd; used={p.pw_uid for p in pwd.getpwall()}; print(next(i for i in range(450,500) if i not in used))')
           sudo sysadminctl -addUser _mangrove_agent -UID "$agent_uid" -GID 20 -home /var/empty -shell /usr/bin/false -roleAccount
-          # Record the real root-side inspection on the disposable runner.
-          sudo -l -U _mangrove_agent || true
-          sudo "$custody_python" -I -c 'import subprocess; r=subprocess.run(["/usr/bin/sudo","-l","-U","_mangrove_agent"],capture_output=True,text=True,check=False); print("Root sudo inspection:",r.returncode,repr(r.stdout),repr(r.stderr))'
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
           sudo "$custody_python" -I scripts/setup-custody-macos.py install \
@@ -154,7 +151,7 @@ jobs:
           ruff check --config server/pyproject.toml
           scripts/custody-service.py scripts/custody-retire-legacy.py
           scripts/install-custody.py scripts/custody_security_e2e.py scripts/hash_custody_lock.py
-          scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py
+          scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
           server/tests/unit/test_custody.py server/tests/unit/test_transaction_intent.py
 
       - name: Verify shared agent instructions and client launchers

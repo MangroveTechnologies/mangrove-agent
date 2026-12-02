@@ -94,16 +94,17 @@ def test_existing_installation_is_preserved_before_runtime_or_account_work(setup
         assert home.is_symlink()
 
 
-@pytest.mark.parametrize('returncode', [0, 2])
-def test_sudo_authority_or_policy_error_refuses_before_protection(setup, monkeypatch, returncode):
+def test_sudo_authority_or_policy_error_refuses_before_protection(setup, monkeypatch):
     args = SimpleNamespace(agent_user='agent', custody_user='_custody')
     monkeypatch.setattr(setup.os, 'geteuid', lambda: 0)
     monkeypatch.setenv('SUDO_USER', 'administrator')
     monkeypatch.setattr(setup, 'account', lambda name: SimpleNamespace(pw_uid=501))
     monkeypatch.setattr(setup, 'preflight', lambda args: (None, None, 450, Path('/python'), Path('/runtime'), True))
-    monkeypatch.setattr(setup.subprocess, 'run', Mock(return_value=SimpleNamespace(returncode=returncode)))
+    guard = Mock(side_effect=ValueError('Account has sudo authority or its policy could not be verified'))
+    monkeypatch.setattr(setup, 'installer_module', lambda: SimpleNamespace(require_no_sudo_authority=guard))
     mutation = Mock(side_effect=AssertionError('must not run'))
     monkeypatch.setattr(setup, 'run', mutation)
     with pytest.raises(ValueError, match='sudo authority or its policy'):
         setup.install(args)
     mutation.assert_not_called()
+    guard.assert_called_once_with('agent')

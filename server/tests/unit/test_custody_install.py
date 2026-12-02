@@ -54,3 +54,33 @@ def test_backup_command_uses_protected_installation_and_policy_paths(monkeypatch
     address = "0x" + "11" * 20
     monkeypatch.setattr(runtime, "_admin_command_prefix", prefix)
     assert shlex.split(_reveal_cmd_for_address(address)) == [*prefix, "backup", address]
+
+
+@pytest.mark.parametrize('code,stdout,stderr', [
+    (0, 'User agent is not allowed to run sudo on host.\n', ''),  # native macOS root inspection
+    (1, '', 'User agent is not allowed to run sudo on host.\n'),
+])
+def test_sudo_policy_requires_explicit_denial_despite_platform_exit_code(installer, monkeypatch, code, stdout, stderr):
+    from unittest.mock import Mock
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/usr/bin/sudo')
+    inspect = Mock(return_value=SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr))
+    monkeypatch.setattr(installer.subprocess, 'run', inspect)
+    installer.require_no_sudo_authority('agent')
+    assert inspect.call_args.args[0] == ['/usr/bin/sudo', '-l', '-U', 'agent']
+    assert inspect.call_args.kwargs['env']['LC_ALL'] == 'C'
+
+
+@pytest.mark.parametrize('code,output', [
+    (0, 'User agent may run the following commands on host:\n    (ALL) ALL'),
+    (1, 'sudo: a password is required'),
+    (1, ''),
+    (1, 'User somebody_else is not allowed to run sudo on host.'),
+    (2, 'User agent is not allowed to run sudo on host.'),
+    (0, 'User agent is not allowed to run sudo on host.\n    (ALL) ALL'),
+])
+def test_sudo_grants_errors_and_ambiguous_results_fail_closed(installer, monkeypatch, code, output):
+    from unittest.mock import Mock
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/usr/bin/sudo')
+    monkeypatch.setattr(installer.subprocess, 'run', Mock(return_value=SimpleNamespace(returncode=code, stdout=output, stderr='')))
+    with pytest.raises(ValueError, match='sudo authority or its policy'):
+        installer.require_no_sudo_authority('agent')

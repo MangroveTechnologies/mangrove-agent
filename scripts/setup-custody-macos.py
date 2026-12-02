@@ -157,11 +157,9 @@ def install(args):
         raise ValueError('Run from a separate human administrator account using sudo.')
     # The existing installer checks sudo authority too. Do this before creating
     # accounts or changing runtime ownership, rather than discovering it later.
+    low_level = installer_module()
     for username in (args.agent_user, *([args.custody_user] if custody else [])):
-        result = subprocess.run(['/usr/bin/sudo', '-l', '-U', username], capture_output=True, check=False)
-        if result.returncode != 1:
-            raise ValueError('Account has sudo authority or its policy could not be verified: '
-                             + username + ' (sudo inspection exit ' + str(result.returncode) + ')')
+        low_level.require_no_sudo_authority(username)
     if protect:
         print('Protecting Python framework version:', runtime, flush=True)
         run('/usr/sbin/chown', '-hRP', 'root:wheel', runtime)
@@ -174,7 +172,6 @@ def install(args):
         custody = account(args.custody_user)
         if custody is None or custody.pw_uid != role_uid or custody.pw_shell != '/usr/bin/false':
             raise ValueError('macOS did not create the expected custody role account. Stop for inspection.')
-    low_level = installer_module()
     options = low_level.argument_parser('darwin').parse_args([
         '--custody-user', args.custody_user, '--agent-user', args.agent_user, '--python', str(python)])
     low_level.install(options)
