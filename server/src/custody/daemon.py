@@ -26,6 +26,10 @@ class Broker:
         if set(request) != {"operation", "arguments"} or not isinstance(request["arguments"], dict):
             raise ValueError("Invalid custody request")
         operation, arguments = request["operation"], request["arguments"]
+        if operation == "readiness":
+            from src.custody.readiness import inspect as inspect_readiness
+
+            return inspect_readiness(self.policy, **arguments)
         if operation == "list_wallets" and not arguments:
             return [item.model_dump(mode="json") for item in wallet_manager.list_wallets()]
         if operation == "create_wallet":

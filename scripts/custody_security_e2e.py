@@ -181,6 +181,9 @@ def provision():
         time.sleep(.05)
     check('real installer produces runnable protected environment',
           rpc('list_wallets', {}, socket_path=installed_socket).get('ok') is True)
+    inspected = rpc('readiness', {}, socket_path=installed_socket)
+    check('installed runtime supports unsigned custody preflight', inspected.get('ok') is True
+          and inspected['result']['service'] == 'ready' and inspected['result']['signed'] is False)
     installed.terminate()
     installed.wait(timeout=15)
     check('installed service shuts down cleanly', not Path(installed_socket).exists())
@@ -262,6 +265,12 @@ def exercise(settings):
         WALLET = item['address']
         check('creation returns neither secret nor redeemable token',
               not any(item.get(k) for k in ('secret', 'private_key', 'seed_phrase', 'vault_token')))
+        inspected = http.get('/api/v1/agent/wallet/setup-status', params={'address': WALLET})
+        check('HTTP preflight reports backup without signing or checking funds', inspected.status_code == 200
+              and inspected.json()['wallet'] == 'backup_required'
+              and inspected.json()['signed'] is False and inspected.json()['funds_checked'] is False)
+        check('HTTP preflight requires local authentication',
+              http.get('/api/v1/agent/wallet/setup-status', headers={'X-API-Key': ''}).status_code in (401, 403))
         for suffix in (WALLET + '/reveal', 'reveal-secret/synthetic-token'):
             result = http.get('/api/v1/agent/wallet/' + suffix)
             check('local API cannot export ' + suffix.split('/')[0], result.status_code in (403, 404, 410))
@@ -279,6 +288,7 @@ def exercise(settings):
     for op in ('reveal_wallet_secret', 'reveal', 'import_wallet', 'confirm_backup', '__import__'):
         check('custody RPC refuses ' + op, rpc(op, {'address': WALLET}).get('ok') is False)
     check('different OS UID cannot use custody RPC', rpc('list_wallets', {}, OUTSIDER).get('ok') is False)
+    check('different OS UID cannot inspect custody readiness', rpc('readiness', {}, OUTSIDER).get('ok') is False)
     for path in ('/var/lib/mangrove-custody/master.key', '/var/lib/mangrove-custody/wallets.db', str(POLICY)):
         access = 'open(__import__("sys").argv[1],"rb").read()' if path != str(POLICY) else 'open(__import__("sys").argv[1],"w")'
         result = run_as(AGENT, [PYTHON, '-I', '-c', access, path])

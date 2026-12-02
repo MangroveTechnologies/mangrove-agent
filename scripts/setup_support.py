@@ -249,6 +249,69 @@ def check(cfg):
     return wallets
 
 
+def setup_status(cfg, addr=None):
+    path = '/api/v1/agent/wallet/setup-status'
+    if addr is not None:
+        path += '?' + urllib.parse.urlencode({'address': address(addr)})
+    result = request(cfg, path)
+    if (not isinstance(result, dict) or result.get('signed') is not False
+            or result.get('funds_checked') is not False
+            or result.get('service') not in {
+                'ready', 'unconfigured', 'unavailable', 'inspection_refused', 'upgrade_required',
+                'unsupported_network', 'invalid_configuration'}):
+        raise SetupError('Cannot verify custody readiness. No wallet action or payment was requested.')
+    return result
+
+
+def check_local_auth(cfg):
+    """An unavailable signer must not prevent the setup guide from starting."""
+    require_auth(cfg)
+    setup_status(cfg)
+    try:
+        request(cfg, '/api/v1/agent/wallet/setup-status', authenticated=False)
+    except SetupError as exc:
+        if str(exc).startswith(('Agent returned HTTP 401;', 'Agent returned HTTP 403;')):
+            return
+        raise
+    raise SetupError('Agent accepted unauthenticated setup access; refusing to report readiness.')
+
+
+def custody_step(cfg, addr=None, *, payment=False, service_only=False):
+    state = setup_status(cfg, addr)
+    if state['service'] != 'ready':
+        messages = {
+            'unconfigured': 'Protected wallet custody is not configured.',
+            'unavailable': 'Custody is unavailable or its OS identity could not be verified.',
+            'inspection_refused': 'Custody refused readiness inspection; its protected installation may need an upgrade.',
+            'upgrade_required': 'The protected custody installation needs a compatible upgrade.',
+            'unsupported_network': 'The selected payment network is unsupported.',
+            'invalid_configuration': 'The payment wallet configuration is invalid.',
+        }
+        print(messages[state['service']])
+        print('The human administrator must check installation and the restricted agent account in a separate session.')
+        print('See docs/custody.md. No installation, wallet mutation or funding was attempted.')
+        return False
+    if service_only:
+        return True
+    wallet = state.get('wallet')
+    if wallet == 'migration_required':
+        print('This wallet requires human migration and retirement of legacy ciphertext. Its identity is preserved.')
+        print('Follow docs/custody.md in the independent administrator session; no replacement wallet was created.')
+        return False
+    if addr is not None and wallet == 'not_found':
+        print('This wallet is not present in custody. Use the independent administrator recovery or import flow.')
+        return False
+    if payment:
+        if wallet != 'backed_up':
+            print('Payment setup deferred: select a custody wallet and complete its independent backup.')
+            return False
+        if state.get('identity') != 'approved' or state.get('payment_policy') != 'configured':
+            print('Payment setup deferred: the human administrator must review this wallet/network policy and remaining limits.')
+            print('Identity permission, protected spending limits and deposit approval are separate from the agent spending cap.')
+            return False
+    return True
+
+
 def check_upstream(cfg):
     """Check upstream authentication separately from local liveness/discovery."""
     if cfg.get('MANGROVE_ACCESS_MODE') == 'oauth':
@@ -665,13 +728,9 @@ def configure(args):
     cfg['MANGROVE_API_KEY'] = key or ''
     cfg['MANGROVE_ACCESS_MODE'] = mode
     if mode == 'x402':
-        if not args.yes and cfg.get('X402_NETWORK') != 'eip155:8453':
-            selection = choose('Payment network (mainnet payments use real USDC):', {
-                '1': 'Base Mainnet — USDC on Base',
-                '2': 'Keep the currently configured network'}, '1')
-            if selection == '1':
-                cfg['X402_NETWORK'] = 'eip155:8453'
-                cfg['X402_USDC_CONTRACT'] = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+        if not exists:
+            cfg['X402_NETWORK'] = 'eip155:84532'
+            cfg['X402_USDC_CONTRACT'] = '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
         configure_reconciliation(cfg)
     raw = cfg.get('API_KEYS', '')
     if raw is None:
@@ -868,7 +927,10 @@ def choose_saved_wallet(wallets, *, payer=None):
         key = str(i)
         addr = address(wallet['address'])
         addresses[key] = addr
-        status = 'Backed up' if wallet.get('backup_confirmed_at') else 'Backup needed'
+        custody_status = wallet.get('custody_status')
+        status = ('Migration required' if custody_status == 'migration_required' else
+                  'Custody unavailable' if custody_status not in {None, 'isolated'} else
+                  'Backed up' if wallet.get('backup_confirmed_at') else 'Backup needed')
         if addr.lower() == str(payer).lower():
             status = 'Current · ' + status
             default = key
@@ -928,6 +990,8 @@ def _onboard(cfg, *, yes=False):
         return
     if not sys.stdin.isatty():
         raise SetupError('Wallet setup requires an interactive terminal; use --yes to defer it.')
+    if not custody_step(cfg, service_only=True):
+        return
     print()
     flow_text('PAYMENT WALLET', tone='1;36')
     flow_text(f'{payment_network(cfg)} · USDC', tone='2')
@@ -985,9 +1049,12 @@ def _onboard(cfg, *, yes=False):
             addr = choose_saved_wallet(wallets, payer=payer)
             if addr is None:
                 return
+            if not custody_step(cfg, addr):
+                return
             if active and active['address'].lower() == addr.lower() and active.get('backup_confirmed_at'):
                 flow_success('Keeping your current wallet and spending settings')
                 flow_text(addr, tone='2')
+                custody_step(cfg, addr, payment=True)
                 return
         else:
             flow_step(1, 'Create your wallet' if action == 'create' else 'Import your wallet',
@@ -1034,6 +1101,8 @@ def _onboard(cfg, *, yes=False):
     flow_text('Wallet address', tone='2')
     flow_text(addr)
     print()
+    if not custody_step(cfg, addr):
+        return
     if (state['stage'] == 'selected' and cfg.get('X402_PAYER_WALLET') == addr):
         print('Payment settings already confirmed. Continuing application and verification.')
         return
@@ -1073,6 +1142,9 @@ def finish_onboarding(cfg):
     if (state.get('stage') == 'selected'
             and state.get('address') == cfg.get('X402_PAYER_WALLET')
             and state.get('network') == cfg.get('X402_NETWORK')):
+        if not custody_step(cfg, state['address'], payment=True):
+            print('Wallet selection is saved. Complete the missing custody step, then rerun setup.')
+            return
         # Called only after the shell has applied config and verified local access.
         path.unlink()
         print()
@@ -1111,6 +1183,8 @@ def setup_escrow(cfg, *, yes=False):
         return
     if not cfg.get('X402_PAYER_WALLET'):
         print('Escrow setup deferred: select a payment wallet first.')
+        return
+    if not custody_step(cfg, cfg['X402_PAYER_WALLET'], payment=True):
         return
     inventory = escrow_status(cfg)
     channels = inventory['channels']
@@ -1242,6 +1316,8 @@ def wallet_action(action, cfg, *, guided=False, selected_address=None, before_mu
             choice = choose('Select a payment wallet:', {str(i): address(w['address']) for i, w in enumerate(eligible, 1)}, '1')
             item = eligible[int(choice) - 1]
         addr = address(item['address'])
+        if item.get('custody_status') == 'migration_required' or not custody_step(cfg, addr):
+            raise SetupError('Wallet custody is not ready. Complete the protected setup before selecting it.')
         if not item.get('backup_confirmed_at'):
             raise SetupError('The human custody administrator must back up this wallet and confirm its backup before selecting it.')
         budget = request(cfg, '/api/v1/agent/x402/spend')
@@ -1599,7 +1675,7 @@ def main():
                 # payload into diagnostics or remove it: Claude needs the raw header.
                 print(json.dumps({'X-API-Key': local_key(cfg)}))
             elif args.command == 'register':
-                check(cfg)
+                check_local_auth(cfg)
                 registration = {'type': 'http', 'url': origin(cfg['LOCAL_AGENT_URL']) + '/mcp/',
                                 'headersHelper': shlex.join([sys.executable, str(Path(__file__).resolve()), 'headers'])}
                 subprocess.run(['claude', 'mcp', 'remove', 'mangrove-agent', '-s', 'local'],
@@ -1612,7 +1688,7 @@ def main():
             elif args.command == 'markets-check':
                 check_markets(cfg)
             elif args.command in {'check', 'verify'}:
-                check(cfg)
+                check_local_auth(cfg)
                 if args.command == 'verify':
                     if request(cfg, '/health', authenticated=False).get('scheduler_running') is not True:
                         raise SetupError('Scheduler is not ready; inspect agent startup logs.')
@@ -1643,7 +1719,7 @@ def main():
                             'Required onboarding tools are missing from discovery: '
                             + ', '.join(sorted(required - names))
                         )
-                print('Local wallet access authenticated; unauthenticated access refused. No payment made.')
+                print('Local setup access authenticated; unauthenticated access refused. Wallet signing and funds are checked separately.')
             elif args.command == 'onboard-finish':
                 finish_onboarding(cfg)
             elif args.command == 'onboard':

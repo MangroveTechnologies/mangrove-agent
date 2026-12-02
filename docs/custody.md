@@ -45,6 +45,39 @@ macOS ownership and service behavior require deployment acceptance on that host;
 Linux acceptance does not establish macOS enforcement. No default installation
 silently enables local in-process signing.
 
+## Setup preflight
+
+`GET /api/v1/agent/wallet/setup-status` requires the ordinary local API key and
+returns public setup metadata. An optional `address` selects a wallet to inspect;
+otherwise it inspects the configured payer. The agent authenticates the custody
+socket and asks its new `readiness` operation for an unsigned snapshot under the
+daemon's dispatch lock. The operation never loads a key, signs, reserves budget,
+consumes an approval, or contacts a remote service.
+
+The response separates service availability, wallet backup/migration state,
+identity permission, payment-policy configuration, remaining protected payment
+limits and policy revision. `payment_policy: configured` means matching wallet
+and network limits exist; it does not authorize a transaction or establish that
+a particular recipient, channel, amount or validity window is permitted. Every
+signature still passes the existing policy checks. `funds_checked: false` is
+explicit: escrow inventory is a later authenticated remote lookup, not part of
+this unsigned inspection. The current payment usage scope remains shared; these
+changes do not reset it or introduce new wallet budgets.
+
+Setup authenticates its local connection independently of custody availability,
+so an unavailable signer does not prevent the guide from explaining the missing
+step. Wallet onboarding checks service readiness before offering mutations;
+legacy wallets are directed to human migration. Escrow onboarding checks backup,
+identity permission and payment-policy limits before requesting an identity
+signature. Reruns preserve the network, payer, budgets and pending-operation
+identities. Fresh wallet-mode configuration defaults to Base Sepolia. An older
+custody daemon without the inspection operation needs an administrator upgrade;
+setup does not fall back to assuming it is ready.
+
+This preflight does not provision accounts, install or upgrade custody, verify
+every host privilege path, or create an independent approval session. The
+administrator installation and migration requirements below still apply.
+
 ## Administrator installation
 
 Create a restricted agent OS user and a separate non-login custody OS user using

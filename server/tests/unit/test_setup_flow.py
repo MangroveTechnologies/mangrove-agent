@@ -29,6 +29,15 @@ PLUGIN_PROBE_SPEC = importlib.util.spec_from_file_location(
 plugin_probe = importlib.util.module_from_spec(PLUGIN_PROBE_SPEC)
 PLUGIN_PROBE_SPEC.loader.exec_module(plugin_probe)
 ADDR = '0x' + '1' * 40
+REAL_SETUP_STATUS = setup.setup_status
+
+
+@pytest.fixture(autouse=True)
+def ready_custody_preflight(monkeypatch):
+    """Existing workflow cases assume custody ready; failure cases live in test_wallet_setup."""
+    monkeypatch.setattr(setup, 'setup_status', lambda *a, **k: {
+        'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved',
+        'payment_policy': 'configured', 'signed': False, 'funds_checked': False})
 
 
 def arguments(**kwargs):
@@ -53,9 +62,9 @@ def test_fresh_keyless_setup_preserves_security(config):
     assert len(cfg['API_KEYS']) >= 32
     assert cfg['AUTH_ENABLED'] is True
     assert cfg['X402_PAYER_WALLET'] == ''
-    assert cfg['X402_NETWORK'] == 'eip155:8453'
-    assert cfg['X402_USDC_CONTRACT'] == '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
-    assert cfg['X402_RECONCILIATION_RPC_URLS']['eip155:8453'] == 'https://mainnet.base.org'
+    assert cfg['X402_NETWORK'] == 'eip155:84532'
+    assert cfg['X402_USDC_CONTRACT'] == '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+    assert cfg['X402_RECONCILIATION_RPC_URLS']['eip155:84532'] == 'https://sepolia.base.org'
     assert config.stat().st_mode & 0o777 == 0o600
 
 
@@ -275,6 +284,7 @@ def test_redirect_not_followed_or_remote_error_printed(wire_server):
 
 
 def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
+    monkeypatch.setattr(setup, 'setup_status', REAL_SETUP_STATUS)
     events = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -284,8 +294,8 @@ def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
         def do_GET(self):
             events.append(self.path)
             authenticated = self.headers.get('X-API-Key') == 'synthetic-local-key'
-            if self.path == '/api/v1/agent/wallet/list':
-                code, body = (200, []) if authenticated else (401, {})
+            if self.path == '/api/v1/agent/wallet/setup-status':
+                code, body = (200, {'service': 'unconfigured', 'signed': False, 'funds_checked': False}) if authenticated else (401, {})
             elif self.path == '/health':
                 code, body = 200, {'scheduler_running': True}
             else:
@@ -311,7 +321,7 @@ def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
-    assert events == ['/api/v1/agent/wallet/list', '/api/v1/agent/wallet/list',
+    assert events == ['/api/v1/agent/wallet/setup-status', '/api/v1/agent/wallet/setup-status',
                       '/health', '/api/v1/agent/tools']
 
 
@@ -375,6 +385,8 @@ class Handler(BaseHTTPRequestHandler):
             if Path('catalog.json').exists(): body = json.loads(Path('catalog.json').read_text())
             code = 200
         elif self.path == '/health': body, code = {'status': 'healthy', 'scheduler_running': True}, 200
+        elif self.path.endswith('/wallet/setup-status'):
+            body, code = {'service': 'unconfigured', 'signed': False, 'funds_checked': False}, 200 if valid else 401
         elif self.path.endswith('/marketplace/readiness'):
             body, code = {'ownership_discovery': 'ready'}, 200 if valid else 401
         else: body, code = [], 200 if valid else 401
@@ -532,7 +544,7 @@ def test_shell_fresh_no_key_rerun_and_mode_switch(checkout):
     requests = [json.loads(line)['path'] for line in (repo / 'requests.jsonl').read_text().splitlines()]
     # The authenticated metrics read is separate from local API-key checks and
     # anonymous MCP catalog discovery.
-    assert set(requests) == {'/api/v1/agent/wallet/list', '/api/v1/agent/tools', '/health',
+    assert set(requests) == {'/api/v1/agent/wallet/setup-status', '/api/v1/agent/tools', '/health',
                              '/api/v1/agent/marketplace/readiness',
                              '/api/v1/users/me/metrics'}
 
@@ -1940,20 +1952,19 @@ def test_selected_checkpoint_resumes_application_without_reapproval(wizard, monk
     assert not checkpoint.exists()
 
 
-@pytest.mark.parametrize('selection,expected', [('1', 'eip155:8453'), ('2', 'eip155:84532')])
-def test_existing_network_switch_is_explicit(config, monkeypatch, selection, expected):
+@pytest.mark.parametrize('network', ['eip155:8453', 'eip155:84532'])
+def test_existing_network_is_preserved_without_prompting(config, monkeypatch, network):
     cfg = setup.read_config(setup.EXAMPLE)
-    cfg.update(MANGROVE_ACCESS_MODE='x402', X402_NETWORK='eip155:84532',
-               X402_USDC_CONTRACT='original-test-contract')
+    cfg.update(MANGROVE_ACCESS_MODE='x402', X402_NETWORK=network,
+               X402_USDC_CONTRACT='original-contract')
     config.write_text(json.dumps(cfg))
     args = arguments()
     args.auth, args.yes = 'x402', False
-    monkeypatch.setattr(setup, 'choose', lambda *a: selection)
+    monkeypatch.setattr(setup, 'choose', lambda *a: pytest.fail('Rerun must preserve network'))
     setup.configure(args)
     after = json.loads(config.read_text())
-    assert after['X402_NETWORK'] == expected
-    assert after['X402_USDC_CONTRACT'] == ('original-test-contract' if selection == '2' else
-                                           '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
+    assert after['X402_NETWORK'] == network
+    assert after['X402_USDC_CONTRACT'] == 'original-contract'
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX interactive terminal')
@@ -1967,7 +1978,9 @@ def test_guided_shell_one_session_applies_wallet_and_restarts(checkout, action, 
     import termios
     repo, env = checkout
     server = repo / 'server/uvicorn.py'
-    source = server.read_text()
+    source = server.read_text().replace("{'service': 'unconfigured', 'signed': False, 'funds_checked': False}",
+        "{'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved', 'payment_policy': 'configured', 'signed': False, 'funds_checked': False}")
+    source = source.replace("self.path.endswith('/wallet/setup-status')", "self.path.split('?')[0].endswith('/wallet/setup-status')")
     source = source.replace('class Handler', '''with open('starts.jsonl', 'a') as f: f.write(json.dumps(cfg)+'\\n')
 class Handler''')
     source = source.replace("        message = json.loads(self.rfile.read(int(self.headers['Content-Length'])))", '''        message = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -2064,7 +2077,7 @@ class Handler''')
         assert proc.returncode == (143 if foreground else 0), output.decode(errors='replace')
         starts = [json.loads(line) for line in (repo / 'starts.jsonl').read_text().splitlines()]
         assert len(starts) == 2 and starts[-1]['X402_PAYER_WALLET'] == ADDR
-        assert starts[-1]['X402_NETWORK'] == 'eip155:8453'
+        assert starts[-1]['X402_NETWORK'] == 'eip155:84532'
         mutations = (repo / 'mutations.jsonl').read_text()
         assert mutations.count('/' + action + '"') == 1
         assert '/confirm-backup' not in mutations
@@ -2128,6 +2141,10 @@ def test_docker_wizard_recreates_after_selection_without_recursive_setup(checkou
     hook = '''
 def check(cfg):
     return []
+def check_local_auth(cfg):
+    pass
+def setup_status(cfg, addr=None):
+    return dict(service='ready', wallet='backed_up', identity='approved', payment_policy='configured')
 def check_markets(cfg):
     pass
 def setup_escrow(cfg, *, yes=False):
@@ -2484,7 +2501,7 @@ def test_oauth_setup_rejects_unavailable_catalog(monkeypatch, capsys, connected)
 def test_final_verification_cannot_skip_failed_oauth_catalog(monkeypatch, capsys):
     monkeypatch.setattr(sys, 'argv', ['setup_support.py', 'verify'])
     monkeypatch.setattr(setup, 'read_config', lambda: {'MANGROVE_ACCESS_MODE': 'oauth'})
-    monkeypatch.setattr(setup, 'check', lambda cfg: None)
+    monkeypatch.setattr(setup, 'check_local_auth', lambda cfg: None)
     monkeypatch.setattr(setup, 'check_upstream', lambda cfg: True)
     def request(cfg, path, **kwargs):
         if path == '/health':
