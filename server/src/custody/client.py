@@ -10,6 +10,10 @@ from src.custody.transport import check_ancestors, peer_uid, receive, send
 from src.shared.errors import SigningError
 
 
+class CustodyRefused(SigningError):
+    """Authenticated custody response refusing to disclose a signature."""
+
+
 def configured() -> bool:
     from src.config import app_config
     return bool(getattr(app_config, "CUSTODY_SOCKET", None))
@@ -40,5 +44,5 @@ def call(operation: str, arguments: dict):
         raise SigningError("The isolated custody service is unavailable or its OS identity could not be verified.") from None
     if result.get("ok") is not True:
         # The service returns a fixed public refusal, never arbitrary exception text.
-        raise SigningError("The isolated custody service refused this operation. Review its protected policy and audit log in the administrator terminal.")
+        raise CustodyRefused("The isolated custody service refused this operation. Review its protected policy and audit log in the administrator terminal.")
     return result.get("result")

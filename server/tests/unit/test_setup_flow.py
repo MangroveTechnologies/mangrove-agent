@@ -2130,6 +2130,11 @@ def check(cfg):
     return []
 def check_markets(cfg):
     pass
+def setup_escrow(cfg, *, yes=False):
+    assert yes is True
+    assert cfg['X402_PAYER_WALLET'] == '0x' + '1'*40
+    assert not onboarding_path().exists()
+    (ROOT / 'escrow-setup-called').write_text('after wallet application')
 def onboard(cfg, *, yes=False):
     assert (ROOT / 'agent-data/.setup.lock/pid').exists()
     cfg['X402_PAYER_WALLET'] = '0x' + '1'*40
@@ -2143,6 +2148,7 @@ def onboard(cfg, *, yes=False):
     assert calls == [['info'], ['compose', 'up', '-d', '--build', '--force-recreate'],
                      ['compose', 'up', '-d', '--force-recreate']]
     assert 'Wallet configuration complete' in result.stdout
+    assert (repo / 'escrow-setup-called').read_text() == 'after wallet application'
     assert not (repo / 'agent-data/wallet-setup.json').exists()
     assert not (repo / 'agent-data/.setup.lock').exists()
 
@@ -2575,3 +2581,116 @@ def test_plugin_quickstart_and_bridge_use_home_without_clone_config(checkout, tm
     assert json.loads(bridge.stdout)['result']['tools'][0]['name'] == 'status'
     assert not clone.exists()
     assert config.read_bytes() == original
+
+
+def test_escrow_setup_custom_amount(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': [], 'pendingDeposits': []})
+    answers = iter(['4.99', 'NaN', '5.0000001', '20.123456'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    monkeypatch.setattr(setup, 'CONFIG', tmp_path / 'config.json')
+    calls = []
+    def request(_cfg, path, body):
+        calls.append(body)
+        return {'depositId': '00000000-0000-0000-0000-000000000001',
+                'approvalRequest': {'arguments': {'message': {'value': 20123456}}}}
+    monkeypatch.setattr(setup, 'request', request)
+    setup.escrow_command({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True}, 'prepare')
+    assert calls == [{'top_up': False, 'amount_usdc': '20.123456'}]
+    assert 'Prepared 20.123456 USDC' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_escrow_setup_reuses_without_amount_prompt(monkeypatch, tmp_path, pending):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'CONFIG', tmp_path / 'config.json')
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {
+        'channels': [] if pending else [{'state': 'ready', 'availableAmount': '1000000'}],
+        'pendingDeposits': [{'depositId': 'existing'}] if pending else []})
+    monkeypatch.setattr('builtins.input', lambda _: pytest.fail('Recovery must not ask for a new amount'))
+    calls = []
+    def request(_cfg, path, body):
+        calls.append(body)
+        return {'depositId': '00000000-0000-0000-0000-000000000001',
+                'approvalRequest': {'arguments': {'message': {'value': 20000000}}}}
+    monkeypatch.setattr(setup, 'request', request)
+    setup.escrow_command({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True}, 'prepare')
+    assert calls == ([{'top_up': False}] if pending else [])
+
+
+@pytest.mark.parametrize('yes,tty', [(True, True), (False, False)])
+def test_setup_escrow_unattended_never_prepares(monkeypatch, yes, tty):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: tty)
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': [], 'pendingDeposits': []})
+    monkeypatch.setattr(setup, 'choose', lambda *a: pytest.fail('Must not prompt'))
+    monkeypatch.setattr(setup, 'escrow_command', lambda *a, **k: pytest.fail('Must not prepare'))
+    setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
+                       'X402_PAYER_WALLET': ADDR}, yes=yes)
+
+
+@pytest.mark.parametrize('channels', [
+    [{'state': 'ready', 'canAuthorize': True}],
+    [{'state': 'review', 'canAuthorize': False}],
+    [{'state': 'pending', 'canAuthorize': False}],
+    [{'state': 'withdrawing', 'canAuthorize': False}],
+])
+def test_setup_escrow_reuses_or_preserves_existing_channel(monkeypatch, channels):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': channels})
+    monkeypatch.setattr(setup, 'choose', lambda *a: pytest.fail('Must not request another deposit'))
+    setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
+                       'X402_PAYER_WALLET': ADDR})
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_normal_setup_prepares_exact_amount_or_resumes_pending(monkeypatch, tmp_path, pending):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'CONFIG', tmp_path / 'config.json')
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {
+        'channels': [], 'pendingDeposits': [{'depositId': 'saved'}] if pending else []})
+    monkeypatch.setattr(setup, 'choose', lambda *a: '1')
+    prompts = []
+    def answer(prompt):
+        prompts.append(prompt)
+        return '5'
+    monkeypatch.setattr('builtins.input', answer)
+    calls = []
+    def request(cfg, path, body):
+        calls.append((path, body))
+        return {'depositId': '00000000-0000-0000-0000-000000000001',
+                'approvalRequest': {'arguments': {'message': {'value': 5000000}}}}
+    monkeypatch.setattr(setup, 'request', request)
+    setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
+                       'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
+    assert len(prompts) == (0 if pending else 1)
+    assert calls == [('/api/v1/agent/x402/channel/deposit/prepare',
+                      {'top_up': False} if pending else {'top_up': False, 'amount_usdc': '5'})]
+
+
+def test_setup_escrow_failure_does_not_become_empty_balance(monkeypatch):
+    def unavailable(cfg):
+        raise setup.SetupError('Cannot verify existing escrow funds')
+    monkeypatch.setattr(setup, 'escrow_status', unavailable)
+    monkeypatch.setattr(setup, 'escrow_command', lambda *a, **k: pytest.fail('Must not prepare'))
+    with pytest.raises(setup.SetupError, match='Cannot verify'):
+        setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
+                           'X402_PAYER_WALLET': ADDR})
+
+
+@pytest.mark.parametrize('cfg', [
+    {'MANGROVE_ACCESS_MODE': 'api-key', 'X402_BATCH_ENABLED': True},
+    {'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': False},
+    {'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True},
+])
+def test_setup_escrow_skips_without_batch_wallet(monkeypatch, cfg):
+    monkeypatch.setattr(setup, 'escrow_status', lambda *a: pytest.fail('No wallet lookup expected'))
+    setup.setup_escrow(cfg)
+
+
+def test_setup_escrow_can_finish_funding_later(monkeypatch):
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': [], 'pendingDeposits': []})
+    monkeypatch.setattr(setup, 'choose', lambda *a: '2')
+    monkeypatch.setattr(setup, 'escrow_command', lambda *a, **k: pytest.fail('Deferred funding must not prepare'))
+    setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
+                       'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
