@@ -11,11 +11,36 @@ import grp
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+
+def require_no_sudo_authority(username):
+    """Require affirmative policy denial, not an exit-code guess.
+
+    macOS sudo can return zero when root successfully lists another user's
+    policy even when the output explicitly denies that user every command.
+    An error exit alone is likewise not evidence that no authority exists.
+    """
+    # Prefer the system binary even if the administrator's PATH omits it or
+    # contains a same-named program in a user-writable directory.
+    sudo = '/usr/bin/sudo' if os.path.isfile('/usr/bin/sudo') else shutil.which('sudo')
+    if not sudo:
+        return  # Minimal Linux installations may have no sudo; other privilege paths still require host review.
+    try:
+        result = subprocess.run([sudo, '-l', '-U', username], capture_output=True,
+                                text=True, check=False, timeout=10,
+                                env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError('Could not inspect sudo authority for account: ' + username) from None
+    output = (result.stdout + result.stderr).strip()
+    denial = re.fullmatch(r'User ' + re.escape(username) + r' is not allowed to run sudo on [^\r\n]+\.', output)
+    if result.returncode not in {0, 1} or denial is None:
+        raise ValueError('Account has sudo authority or its policy could not be verified: ' + username)
 
 
 def service_definition(command, custody_user, custody_gid, state, socket_dir, platform):
@@ -67,9 +92,7 @@ def install(args):
     agent_groups.update(group.gr_name for group in grp.getgrall() if agent.pw_name in group.gr_mem)
     if agent_groups & privileged_groups:
         raise ValueError("The agent user has administrative/container privileges; use a restricted agent OS user")
-    sudo = shutil.which("sudo")
-    if sudo and subprocess.run([sudo, "-l", "-U", agent.pw_name], capture_output=True, check=False).returncode == 0:
-        raise ValueError("The agent user has sudo authority; remove it before installing isolated custody")
+    require_no_sudo_authority(agent.pw_name)
     destination = Path(args.destination)
     config_home = Path(args.config_home)
     state = Path(args.state_dir)

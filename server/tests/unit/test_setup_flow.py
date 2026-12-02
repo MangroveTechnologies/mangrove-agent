@@ -161,7 +161,7 @@ def test_guide_only_prints_instructions(choice, command, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert 'Payment readiness is not verified' in output
     if command == 'import':
-        assert 'custody-service.py admin --config POLICY import' in output
+        assert 'installed admin import command' in output
         assert '--wallet import' not in output
     elif command:
         assert f'--wallet {command}' in output
@@ -208,7 +208,7 @@ def test_retired_import_never_prompts_for_secret_or_sends_http(interactive, monk
 
 
 def test_select_requires_backup_before_config_mutation(interactive, monkeypatch):
-    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', chain_id=84532,
+    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at=None)])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
     write = Mock()
@@ -219,7 +219,7 @@ def test_select_requires_backup_before_config_mutation(interactive, monkeypatch)
 
 
 def test_select_preserves_ledger_and_saves_only_config(interactive, monkeypatch):
-    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', chain_id=84532,
+    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
     replies = iter(['5', 'SELECT'])
@@ -914,7 +914,7 @@ def test_readiness_refuses_unprotected_server(monkeypatch):
 
 @pytest.mark.parametrize('cap', ['NaN', 'Infinity', '-1', '0', '0.0000001', '1000001'])
 def test_invalid_cap_never_changes_configuration(interactive, monkeypatch, cap):
-    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', chain_id=84532,
+    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
     monkeypatch.setattr('builtins.input', lambda _: cap)
@@ -1078,7 +1078,7 @@ def test_headers_helper_socket_stdout(tmp_path, metadata):
 
 
 def test_authorized_period_cap_cannot_be_silently_overridden(interactive, monkeypatch):
-    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', chain_id=84532,
+    monkeypatch.setattr(setup, 'check', lambda cfg: [dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                                                         network='testnet', backup_confirmed_at='2026-09-18')])
     monkeypatch.setattr(setup, 'choose', lambda *a: '1')
     monkeypatch.setattr('builtins.input', lambda _: '5')
@@ -1576,7 +1576,7 @@ def test_arrow_menu_interrupt_restores_terminal():
 
 @pytest.mark.parametrize('target', ['eip155:8453', 'eip155:84532'])
 def test_select_existing_evm_wallet_on_configured_network(interactive, monkeypatch, target):
-    item = dict(address=ADDR, chain='evm', chain_id=84532,
+    item = dict(address=ADDR, chain='evm', custody_status='isolated', chain_id=84532,
                 network='testnet', backup_confirmed_at='2026-09-18')
     monkeypatch.setattr(setup, 'check', lambda cfg: [item])
     monkeypatch.setattr(setup, 'choose', lambda *args: '1')
@@ -1786,7 +1786,7 @@ def test_wizard_creates_once_then_selects_same_wallet(wizard, monkeypatch, capsy
         if path.endswith('/' + action):
             assert json.loads(checkpoint.read_text())['stage'] == 'pending'
             assert payload['chain_id'] == 8453 and payload['network'] == 'mainnet'
-            wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+            wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
             return {'address': ADDR, 'vault_token': 'must-not-print'}
         assert path.endswith('/x402/spend')
         return {'cap_usd': 25, 'cap_source': 'config', 'exhausted': False}
@@ -1825,7 +1825,7 @@ def test_wizard_import_redirects_to_human_admin_without_secret_or_checkpoint(wiz
 
 def test_backup_enter_does_not_confirm_and_admin_commands_pin_wallet(wizard, monkeypatch, capsys):
     cfg, wallets, _ = wizard
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at=None))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at=None))
     monkeypatch.setattr(setup, 'ROOT', Path('/untrusted/checkout with spaces'))
     turns = []
     def answer(prompt):
@@ -1838,9 +1838,10 @@ def test_backup_enter_does_not_confirm_and_admin_commands_pin_wallet(wizard, mon
     assert setup.wait_for_backup(cfg, ADDR)
     assert len(turns) == 2
     output = capsys.readouterr().out
-    assert 'custody-service.py admin --config POLICY backup ' + ADDR in output
-    assert 'custody-service.py admin --config POLICY confirm-backup ' + ADDR in output
-    assert output.count(' admin --config POLICY backup ') == 1
+    assert 'backup operation for wallet ' + ADDR in output
+    assert 'confirm-backup operation for that same address' in output
+    assert output.count('backup operation for wallet ') == 1
+    assert 'POLICY' not in output
     assert '/untrusted/checkout' not in output
     assert './scripts/reveal-secret.sh' not in output
     assert './scripts/confirm-backup.sh' not in output
@@ -1851,7 +1852,7 @@ def test_backup_enter_does_not_confirm_and_admin_commands_pin_wallet(wizard, mon
 
 def test_backup_defer_and_resume_never_recreates(wizard, monkeypatch):
     cfg, wallets, checkpoint = wizard
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at=None))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at=None))
     setup.save_onboarding(dict(stage='wallet', action='create', network=cfg['X402_NETWORK'], address=ADDR))
     choices = iter(['1', '2', '1'])  # resume, defer backup, resume next run
     monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
@@ -1874,7 +1875,7 @@ def test_uncertain_create_recovers_without_repeating(wizard, monkeypatch):
     def action(name, config, **kwargs):
         if name == 'create':
             kwargs['before_mutation']()
-            wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+            wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
             raise setup.SetupError('Response lost')
         assert name == 'select' and kwargs['selected_address'] == ADDR
     operation = Mock(side_effect=action)
@@ -1908,7 +1909,7 @@ def test_nonwallet_or_automated_setup_never_mutates(wizard, monkeypatch, mode, y
 def test_existing_valid_payer_does_not_prompt_for_budget(wizard, monkeypatch):
     cfg, wallets, checkpoint = wizard
     cfg['X402_PAYER_WALLET'] = ADDR
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
     choices = iter(['3', '1'])
     monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
     monkeypatch.setattr(setup, 'wallet_action', Mock(side_effect=AssertionError('No selection mutation')))
@@ -1918,7 +1919,7 @@ def test_existing_valid_payer_does_not_prompt_for_budget(wizard, monkeypatch):
 
 def test_import_address_rejection_keeps_wallet_but_not_payer(wizard, monkeypatch):
     cfg, wallets, checkpoint = wizard
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
     setup.save_onboarding(dict(stage='wallet', action='import', network=cfg['X402_NETWORK'], address=ADDR))
     choices = iter(['1', '2', '4'])  # resume, reject address, finish later
     monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
@@ -1929,7 +1930,7 @@ def test_import_address_rejection_keeps_wallet_but_not_payer(wizard, monkeypatch
 
 def test_invalid_cap_can_retry_without_recreating(wizard, monkeypatch):
     cfg, wallets, checkpoint = wizard
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
     setup.save_onboarding(dict(stage='wallet', action='create', network=cfg['X402_NETWORK'], address=ADDR))
     choices = Mock(return_value='1')
     monkeypatch.setattr(setup, 'choose', choices)
@@ -1943,7 +1944,7 @@ def test_invalid_cap_can_retry_without_recreating(wizard, monkeypatch):
 def test_selected_checkpoint_resumes_application_without_reapproval(wizard, monkeypatch):
     cfg, wallets, checkpoint = wizard
     cfg['X402_PAYER_WALLET'] = ADDR
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
     setup.save_onboarding(dict(stage='selected', action='create', network=cfg['X402_NETWORK'], address=ADDR))
     monkeypatch.setattr(setup, 'wallet_action', Mock(side_effect=AssertionError('Already selected')))
     setup.onboard(cfg)
@@ -1990,7 +1991,7 @@ class Handler''')
                 body = {'vault_token': 'synthetic_token_1234567890'}
             else:
                 body = {'address': '0x' + '1'*40}
-                Path('wallets.json').write_text(json.dumps([dict(body, chain='evm', backup_confirmed_at='confirmed' if self.path.endswith('/import') else None)]))
+                Path('wallets.json').write_text(json.dumps([dict(body, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed' if self.path.endswith('/import') else None)]))
             self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode()); return''')
     source = source.replace("        else: body, code = [], 200 if valid else 401", '''        elif self.path.endswith('/wallet/list'):
             body = json.loads(Path('wallets.json').read_text()) if Path('wallets.json').exists() else []
@@ -2140,7 +2141,7 @@ def test_docker_wizard_recreates_after_selection_without_recursive_setup(checkou
     helper = repo / 'scripts/setup_support.py'
     hook = '''
 def check(cfg):
-    return []
+    return [dict(address='0x' + '1'*40, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed')]
 def check_local_auth(cfg):
     pass
 def setup_status(cfg, addr=None):
@@ -2222,8 +2223,8 @@ def test_saved_wallet_menu_can_switch_away_from_current(wizard, monkeypatch, bac
     other = '0x' + '2' * 40
     cfg['X402_PAYER_WALLET'] = ADDR
     wallets.extend([
-        dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'),
-        dict(address=other, chain='evm', backup_confirmed_at='confirmed' if backed_up else None),
+        dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'),
+        dict(address=other, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed' if backed_up else None),
     ])
     menus = []
     answers = iter(['3', '2'])
@@ -2264,7 +2265,7 @@ def test_wallet_action_menu_always_highlights_first_option(wizard, monkeypatch, 
     cfg, wallets, _ = wizard
     if has_payer:
         cfg['X402_PAYER_WALLET'] = ADDR
-        wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at='confirmed'))
+        wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed'))
     menu = Mock(return_value='4')
     monkeypatch.setattr(setup, 'choose', menu)
     setup.onboard(cfg)
@@ -2278,7 +2279,7 @@ def test_unfinished_create_can_switch_to_import_without_deleting_wallet(wizard, 
     cfg, wallets, checkpoint = wizard
     other = '0x' + '2' * 40
     cfg['X402_PAYER_WALLET'] = ADDR
-    wallets.append(dict(address=ADDR, chain='evm', backup_confirmed_at=None))
+    wallets.append(dict(address=ADDR, chain='evm', custody_status='isolated', backup_confirmed_at=None))
     setup.save_onboarding(dict(stage='wallet', action='create', network=cfg['X402_NETWORK'], address=ADDR))
     choices = iter(['2', '2', '1'])  # change setup option, import, verify imported address
     monkeypatch.setattr(setup, 'choose', lambda *a: next(choices))
@@ -2286,7 +2287,7 @@ def test_unfinished_create_can_switch_to_import_without_deleting_wallet(wizard, 
     def operation(action, config, **kwargs):
         assert action == 'import'
         kwargs['before_mutation']()
-        wallets.append(dict(address=other, chain='evm', backup_confirmed_at=None))
+        wallets.append(dict(address=other, chain='evm', custody_status='isolated', backup_confirmed_at=None))
         return other
     action = Mock(side_effect=operation)
     monkeypatch.setattr(setup, 'wallet_action', action)
