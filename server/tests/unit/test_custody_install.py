@@ -84,3 +84,14 @@ def test_sudo_grants_errors_and_ambiguous_results_fail_closed(installer, monkeyp
     monkeypatch.setattr(installer.subprocess, 'run', Mock(return_value=SimpleNamespace(returncode=code, stdout=output, stderr='')))
     with pytest.raises(ValueError, match='sudo authority or its policy'):
         installer.require_no_sudo_authority('agent')
+
+
+def test_sudo_inspection_prefers_system_binary_over_caller_path(installer, monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(installer.os.path, 'isfile', lambda path: path == '/usr/bin/sudo')
+    monkeypatch.setattr(installer.shutil, 'which', lambda name: '/tmp/caller-controlled-sudo')
+    inspect = Mock(return_value=SimpleNamespace(returncode=0,
+                   stdout='User agent is not allowed to run sudo on host.\n', stderr=''))
+    monkeypatch.setattr(installer.subprocess, 'run', inspect)
+    installer.require_no_sudo_authority('agent')
+    assert inspect.call_args.args[0][0] == '/usr/bin/sudo'

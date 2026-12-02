@@ -26,7 +26,9 @@ def require_no_sudo_authority(username):
     policy even when the output explicitly denies that user every command.
     An error exit alone is likewise not evidence that no authority exists.
     """
-    sudo = shutil.which('sudo')
+    # Prefer the system binary even if the administrator's PATH omits it or
+    # contains a same-named program in a user-writable directory.
+    sudo = '/usr/bin/sudo' if os.path.isfile('/usr/bin/sudo') else shutil.which('sudo')
     if not sudo:
         return  # Minimal Linux installations may have no sudo; other privilege paths still require host review.
     try:
