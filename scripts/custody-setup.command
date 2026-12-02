@@ -4,11 +4,15 @@ set -euo pipefail
 finish() {
   result=$?
   trap - EXIT
+  if [ "$result" -eq 130 ]; then
+    exit 130
+  fi
   if [ "$result" -ne 0 ]; then
     printf '\n%s\n' 'Guided setup stopped before completion. Read the error above.' >&2
     printf '%s\n' 'After resolving it, run scripts/setup.sh again from this same checkout.' >&2
   fi
   if [ -t 0 ]; then
+    trap 'printf "\nSetup window closed.\n"; exit 130' INT
     read -r -p 'Press Return to close this setup window. ' _ || true
   fi
   exit "$result"

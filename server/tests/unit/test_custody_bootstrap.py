@@ -830,3 +830,30 @@ def test_installation_check_requires_enrolled_roles_sockets_and_running_service(
     else:
         with pytest.raises(ValueError):
             guide.verify_installation()
+
+
+@pytest.mark.parametrize('failure', ['keyboard', 'child_signal', 'child_status'])
+def test_interrupted_setup_has_normal_message_and_interrupt_status(guide, monkeypatch, capsys, failure):
+    error = KeyboardInterrupt() if failure == 'keyboard' else guide.subprocess.CalledProcessError(
+        -2 if failure == 'child_signal' else 130, 'synthetic-child')
+    monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'human'])
+    monkeypatch.setattr(guide, 'human', Mock(side_effect=error))
+    assert guide.main() == 130
+    output = capsys.readouterr().err
+    assert 'Setup flow interrupted' in output
+    assert 'completion has not been confirmed' in output
+    assert 'Traceback' not in output
+    assert 'verified setup step failed' not in output
+
+
+def test_terminal_launcher_does_not_report_interrupt_as_failure(tmp_path):
+    import subprocess
+    interpreter = tmp_path / 'python3.13'
+    interpreter.write_text('#!/bin/bash\nif [ "$1" = "-c" ]; then exit 0; fi\necho "Setup flow interrupted." >&2\nexit 130\n')
+    interpreter.chmod(0o700)
+    result = subprocess.run(['/bin/bash', str(ROOT / 'scripts/custody-setup.command')],
+                            env={'PATH': str(tmp_path) + ':/usr/bin:/bin'}, input='', capture_output=True, text=True)
+    assert result.returncode == 130
+    assert 'Setup flow interrupted' in result.stderr
+    assert 'Read the error above' not in result.stderr
+    assert 'Traceback' not in result.stderr

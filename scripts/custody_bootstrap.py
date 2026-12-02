@@ -697,7 +697,13 @@ def main():
             provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key)
         else:
             resume()
+    except KeyboardInterrupt:
+        print('\nSetup flow interrupted. Installation completion has not been confirmed.', file=sys.stderr)
+        return 130
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.returncode in {-2, 130}:
+            print('\nSetup flow interrupted. Installation completion has not been confirmed.', file=sys.stderr)
+            return 130
         # Public fixed diagnostics only; subprocesses never carry wallet secrets.
         detail = ('A verified setup step failed; inspect the preceding diagnostic. Existing wallet state was not replaced.'
                   if isinstance(error, subprocess.CalledProcessError) else str(error))

@@ -302,6 +302,7 @@ if [ "$MODE" = bare ] && [ "$ASSUME_YES" = no ] && [ -t 0 ]; then
   case "$CUSTODY_HANDOFF" in
     0) ;;
     20) exit 0 ;;
+    130) exit 130 ;;
     *) fail "Custody setup could not continue. Existing state was preserved." ;;
   esac
 fi
