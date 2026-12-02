@@ -482,6 +482,8 @@ RUNTIME_APPLIED=yes
 apply_runtime
 
 # The parent owns the setup lock throughout wallet onboarding and application.
+# Supported native custody uses the independent approval window; onboarding
+# resumes its public plan and escrow-setup skips duplicate terminal prompts.
 # Do not recursively invoke setup.sh: that would conflict with this lock.
 ONBOARD_ARGS=(onboard)
 [ "$ASSUME_YES" = "no" ] || ONBOARD_ARGS+=(--yes)

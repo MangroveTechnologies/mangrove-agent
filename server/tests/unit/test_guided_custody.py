@@ -1,0 +1,219 @@
+"""Synthetic durable setup tests: no installed state, live chain, or real funds."""
+import time
+import uuid
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from x402.mechanisms.evm.batch_settlement.constants import (
+    ERC3009_DEPOSIT_COLLECTOR_ADDRESS,
+    RECEIVE_AUTHORIZATION_TYPES,
+)
+from x402.mechanisms.evm.batch_settlement.encoding import build_erc3009_deposit_nonce
+from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
+from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
+
+from src.custody import guided_setup, runtime
+from src.custody.action_requests import ActionRequests
+from src.custody.guided_setup import GuidedSetup
+from tests.unit.test_spending_approvals import approvals  # noqa: F401 -- shared synthetic crypto fixture
+
+READ_BALANCES = guided_setup.read_balances
+
+
+@pytest.fixture
+def guide(approvals, monkeypatch):  # noqa: F811 -- pytest fixture injection
+    from src.config import app_config
+    from src.services import wallet_manager
+    a = approvals
+    for name, value in dict(X402_NETWORK='eip155:84532', X402_PAY_TO='0x'+'22'*20,
+                            X402_BATCH_RECEIVER_AUTHORIZER='0x'+'22'*20, X402_BATCH_WITHDRAW_DELAY=86400).items():
+        monkeypatch.setattr(app_config, name, value)
+    monkeypatch.setattr(wallet_manager, 'list_wallets', lambda: [SimpleNamespace(address=a.wallet, chain='evm', chain_id=84532, backup_confirmed_at=1)])
+    a.policy._base_settings['x402_batch'].update(receiver='0x'+'22'*20, receiver_authorizer='0x'+'22'*20,
+        withdraw_delay_seconds=86400, max_deposit_micro_usd=50_000_000, lifetime_deposit_micro_usd=50_000_000)
+    monkeypatch.setattr(guided_setup, 'read_balances', lambda _: dict(state='verified', wallet_micro_usd=30_000_000,
+        escrow_onchain_micro_usd=0, checked_at=int(time.time())))
+    g = GuidedSetup(a.policy)
+    g.select(a.wallet)
+    return g, a
+
+
+def start(g, funding=0, total=25_000_000):
+    plan = g.plan(total, funding)['plan']
+    return g.approve(plan['id'], plan['review_digest'])['plan']
+
+
+def deposit(g, a, **changes):
+    config = dict(payer=a.wallet, payerAuthorizer=a.wallet, receiver='0x'+'22'*20,
+                  receiverAuthorizer='0x'+'22'*20, token='0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+                  withdrawDelay=86400, salt='0x'+'00'*32)
+    config.update(changes)
+    channel = compute_channel_id(ChannelConfig.from_dict(config), 84532)
+    salt = '0x'+'44'*32
+    args = dict(wallet_address=a.wallet, channel_config=config, deposit_salt=salt,
+                domain=dict(name='USDC', version='2', chainId=84532, verifyingContract=config['token']),
+                primary_type='ReceiveWithAuthorization', types=RECEIVE_AUTHORIZATION_TYPES,
+                message=dict(from_=a.wallet))
+    args['message'] = {'from': a.wallet, 'to': ERC3009_DEPOSIT_COLLECTOR_ADDRESS, 'value': 5_000_000,
+                       'validAfter': 0, 'validBefore': int(time.time())+300, 'nonce': build_erc3009_deposit_nonce(channel, salt)}
+    return ActionRequests(a.policy).propose_escrow(str(uuid.uuid4()), dict(operation='sign_batch_payment', arguments=args))
+
+
+def test_draft_has_no_authority_and_ready_skip_preserves_guards(guide):
+    g, a = guide
+    draft = g.plan(25_000_000, 0)['plan']
+    assert a.posted == []
+    assert g.status()['limits']['total_micro_usd'] == 10_000_000
+    with pytest.raises(ValueError, match='not authorized'):
+        g.report(draft['id'], 'confirmed')
+    done = g.approve(draft['id'], draft['review_digest'])
+    assert done['plan']['state'] == 'ready'
+    assert done['limits'] == dict(total_micro_usd=25_000_000, used_micro_usd=7_000_000,
+        remaining_micro_usd=18_000_000, max_payment_micro_usd=1_000_000)
+    assert g.approve(draft['id'], draft['review_digest']) == done
+    assert len(a.posted) == 1
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+def test_only_verified_ack_activates_and_retry_keeps_identity(guide, monkeypatch):
+    from src.custody import receipt_transport
+    g, a = guide
+    post = receipt_transport.post_json
+    monkeypatch.setattr(receipt_transport, 'post_json', lambda *a, **k: (_ for _ in ()).throw(httpx.ConnectError('offline')))
+    plan = start(g)
+    assert plan['state'] == 'permissions_pending'
+    assert g.status()['limits']['total_micro_usd'] == 10_000_000
+    assert g.plan(25_000_000, 0)['plan']['id'] == plan['id']
+    monkeypatch.setattr(receipt_transport, 'post_json', post)
+    done = g.retry(plan['id'])['plan']
+    assert done['state'] == 'ready' and done['approval_id'] == plan['approval_id']
+    assert a.policy.db.execute('SELECT count(*) FROM spending_requests').fetchone()[0] == 1
+
+
+def test_restart_before_receipt_creation_resumes_original_identity(guide, monkeypatch):
+    g, a = guide
+    original = g.spending.propose
+    monkeypatch.setattr(g.spending, 'propose', lambda *a: (_ for _ in ()).throw(OSError('stopped')))
+    draft = g.plan(25_000_000, 0)['plan']
+    with pytest.raises(OSError):
+        g.approve(draft['id'], draft['review_digest'])
+    assert g.status()['plan']['state'] == 'needs_review'
+    monkeypatch.setattr(g.spending, 'propose', original)
+    done = g.retry(draft['id'])['plan']
+    assert done['state'] == 'ready'
+    assert done['approval_id'] == str(uuid.uuid5(uuid.UUID(draft['id']), 'allowance'))
+
+
+@pytest.mark.parametrize('changes', [dict(receiver='0x'+'33'*20), dict(receiverAuthorizer='0x'+'33'*20),
+                                   dict(withdrawDelay=172800), dict(salt='0x'+'11'*32)])
+def test_funding_must_match_reviewed_destination(guide, changes):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a, **changes)
+    with pytest.raises(ValueError, match='differs'):
+        g.report(plan['id'], 'prepared', record['identifier'])
+
+
+def test_separate_exact_approval_and_chain_proof_required(guide, monkeypatch):
+    from src.services import batch_payment_service
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    for phase in ('submitted', 'confirmed'):
+        with pytest.raises(ValueError, match='needs human approval'):
+            g.report(plan['id'], phase, record['identifier'], '0x'+'aa'*32)
+    g.check_funding_approval(record['identifier'], record['revision'])
+    ActionRequests(a.policy).mark_escrow(record['identifier'], record['revision'], 'approved')
+    assert g.report(plan['id'], 'submitted', record['identifier'])['plan']['state'] == 'funding_submitting'
+    monkeypatch.setattr(batch_payment_service, 'confirm_deposit_transaction', lambda *a, **k: (_ for _ in ()).throw(ValueError('unconfirmed')))
+    with pytest.raises(ValueError, match='unconfirmed'):
+        g.report(plan['id'], 'confirmed', record['identifier'], '0x'+'aa'*32)
+    assert g.status()['plan']['state'] == 'funding_submitting'
+    calls = []
+    monkeypatch.setattr(batch_payment_service, 'confirm_deposit_transaction', lambda *a, **k: calls.append(a))
+    assert g.report(plan['id'], 'confirmed', record['identifier'], '0x'+'aa'*32)['plan']['state'] == 'ready'
+    g.report(plan['id'], 'confirmed', record['identifier'], '0x'+'aa'*32)
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match='already complete'):
+        g.report(plan['id'], 'submitted', record['identifier'])
+
+
+def test_unavailable_balance_is_not_zero_and_blocks_funding(guide, monkeypatch):
+    g, _ = guide
+    monkeypatch.setattr(guided_setup, 'read_balances', lambda _: (_ for _ in ()).throw(ValueError('offline')))
+    assert g.balance()['balance']['wallet_micro_usd'] is None
+    assert g.balance()['balance']['state'] == 'unavailable'
+    with pytest.raises(ValueError, match='offline'):
+        g.plan(25_000_000, 5_000_000)
+    assert g.plan(25_000_000, 0)['plan']['state'] == 'draft'
+
+
+def test_guards_rechecked_before_approval(guide, monkeypatch):
+    g, a = guide
+    draft = g.plan(25_000_000, 0)['plan']
+    a.policy._add_usage('x402', 1_000_000)
+    a.policy.db.commit()
+    with pytest.raises(ValueError, match='changed'):
+        g.approve(draft['id'], draft['review_digest'])
+    assert not a.posted
+    monkeypatch.setattr(runtime, '_active', False)
+    for action in (lambda: g.select(a.wallet), lambda: g.plan(25_000_000, 0),
+                   lambda: g.approve(draft['id'], draft['review_digest']), lambda: g.retry(draft['id'])):
+        with pytest.raises(Exception, match='isolated custody'):
+            action()
+
+
+def test_expired_unsigned_funding_keeps_id_for_new_review(guide, monkeypatch):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    monkeypatch.setattr(time, 'time', lambda: record['request']['arguments']['message']['validBefore']+1)
+    assert g.status()['plan']['state'] == 'needs_review'
+    resumed = g.retry(plan['id'])['plan']
+    assert resumed['state'] == 'funding_requested' and resumed['deposit_id'] == record['identifier']
+
+
+def test_readonly_rpc_refuses_wrong_chain(guide, monkeypatch):
+    monkeypatch.setattr(guided_setup, 'PublicChain', lambda _: lambda method, params: '0x1')
+    with pytest.raises(ValueError, match='identity'):
+        READ_BALANCES(guide[1].wallet)
+
+
+def test_new_enrollment_recovers_after_policy_saved_before_receipt(guide, monkeypatch):
+    from src.custody.spending_approvals import SpendingApprovals
+    g, a = guide
+    a.policy._base_settings.pop('x402')
+    a.policy._base_settings.pop('x402_batch')
+    original = SpendingApprovals.propose
+    draft = g.plan(25_000_000, 0)['plan']
+    monkeypatch.setattr(SpendingApprovals, 'propose', lambda *a: (_ for _ in ()).throw(OSError('stopped')))
+    with pytest.raises(OSError):
+        g.approve(draft['id'], draft['review_digest'])
+    assert a.policy.db.execute('SELECT count(*) FROM wallet_enrollment').fetchone()[0] == 1
+    assert g.status()['limits']['total_micro_usd'] == 0
+    monkeypatch.setattr(SpendingApprovals, 'propose', original)
+    done = g.retry(draft['id'])
+    assert done['plan']['state'] == 'ready'
+    assert done['limits']['used_micro_usd'] == 7_000_000
+    assert len(a.posted) == 1
+
+
+@pytest.mark.parametrize('funding', [1, 4_999_999, 30_000_001, 51_000_000])
+def test_invalid_or_unfunded_amount_cannot_be_reviewed(guide, funding):
+    with pytest.raises(ValueError):
+        guide[0].plan(25_000_000, funding)
+
+
+def test_deposit_ceiling_rechecked_after_usage_changes(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    a.policy._add_usage('x402_deposits', 49_000_000)
+    a.policy.db.commit()
+    with pytest.raises(ValueError, match='ceiling'):
+        g.check_funding_approval(record['identifier'], record['revision'])
+    assert ActionRequests(a.policy).get_escrow(record['identifier'])['state'] == 'pending'

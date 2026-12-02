@@ -21,6 +21,60 @@ Agent-side wallet creation is now retired alongside import/backup operations;
 creation happens only in the separately enrolled human desktop or administrator
 session. The new human socket does not grant authority to the agent UID.
 
+## Guided Payments screen
+
+The independent human approval window guides payment setup in this order:
+
+1. Select the wallet. Creation/import and backup stay separate from spending.
+2. Enter the total allowance; the screen shows how much has already been used
+   and how much would remain. Increasing the allowance does not erase usage.
+3. Enter the funding amount and review the wallet's available chain balance.
+4. Review the wallet, network, MangroveAI receiver, allowance and deposit terms.
+5. Approve the allowance and exact funding transaction separately. Neither step
+   grants blanket permission for the other.
+6. Wait for confirmation. A server acknowledgement is required before an
+   approved allowance becomes active; an uncertain deposit retains its original
+   operation identity instead of creating a second payment.
+
+Retry or decline actions appear only when applicable to the current step. The
+agent can request a change but cannot click these approvals or bypass server
+payment enforcement. Closing the window hides it; already-approved background
+synchronization can continue. Ordinary setup selects the reviewed service.
+`./scripts/setup.sh --local-backend` is a development-only route to a local
+backend, not a production onboarding requirement.
+
+## Updating an existing guided macOS installation
+
+Rerun normal interactive setup from a clean, committed checkout. When its
+revision differs from the protected installed version, the independent Terminal
+shows both revisions and the archive SHA-256 and asks the human to type
+`UPDATE`. Administrator authorization follows. Declining keeps the current
+version. The root process verifies a protected copy of exactly that archive;
+it never executes the writable checkout as administrator.
+
+The update stops custody and its approval window, waits for the custody state
+lock, then replaces application code and the protected client template. It
+preserves wallet state, signing keys, identities, installed configuration,
+receipt pins, permissions, pending requests and spending history. The existing
+Python environment stays in place; a changed custody dependency lock refuses
+this update and requires a separately reviewed runtime upgrade. A public
+readiness check must pass before the update is recorded as complete.
+
+A durable journal allows interrupted code swaps to recover. Failed readiness
+restores the previous code and installation record, never an older wallet
+state snapshot. Replaced code and configuration are retained in root-private
+`/Library/MangroveCustody/code-backups`; these are not wallet backups. Old public
+source templates remain available to update the restricted workspace. That
+workspace update preserves local configuration, data and its virtual environment,
+and refuses edited tracked files or conflicting local files for manual merging.
+It does not silently discard user work. The normal human session reopens the
+approval window after successful installation or completed rollback.
+
+These update and recovery paths have synthetic tests. Actual privileged macOS
+upgrade, restart and interrupted-update acceptance still require a human-run
+native test; no test result alone establishes that installation worked on a
+particular machine. Windows is not supported by this OS identity implementation.
+
 ## Required operating-system boundary
 
 The custody process runs as a dedicated non-root UID, distinct from the agent
@@ -126,13 +180,14 @@ the server acknowledgment. Wallet selection, signing permissions, budgets,
 deposits and secret migration are not approved by installing. Backup/import,
 spending permissions and each deposit remain separate human decisions.
 
-Rerunning `setup.sh` from the original checkout can reopen the same managed
-installation and restricted workspace without copying source or resetting
-configuration. A custom custody socket is never silently replaced. Installations
-without this guide's completion record, interrupted installs and source upgrades
-require administrator inspection; this entry point does not delete private state
-or implement repair/upgrade/rollback. The new workspace is a source snapshot, not
-a Git checkout. Your original checkout and any legacy wallets remain intact.
+Rerunning `setup.sh` from the original checkout reopens the same managed
+installation and restricted workspace. A newer committed revision offers the
+reviewed code update described above, preserving configuration and private
+state. A custom custody socket is never silently replaced. Installations
+without this guide's completion record and interrupted initial installations
+still require administrator inspection. The restricted workspace is a source
+snapshot, not a Git checkout. Your original checkout and any legacy wallets
+remain intact.
 
 The separate Terminal must be controlled by the human, outside the coding
 client. Opening a window or checking a TTY cannot prove human independence, and

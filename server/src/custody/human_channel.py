@@ -46,12 +46,17 @@ class HumanBroker:
             'approve_escrow_request': self.approve_escrow_request,
             'reject_escrow_request': self.reject_escrow_request,
         }
+        if isinstance(request['operation'], str) and request['operation'].startswith('guided_'):
+            guide = self._guide()
+            methods.update(guided_status=guide.status, guided_select=guide.select,
+                           guided_balance=guide.balance, guided_plan=guide.plan,
+                           guided_approve=guide.approve, guided_retry=guide.retry)
         method = methods.get(request['operation']) if isinstance(request['operation'], str) else None
         if method is None:
             raise ValueError('Operation is not available to the human channel')
         result = method(**request['arguments'])
         if request['operation'] in {'create_wallet', 'import_wallet', 'backup_secret', 'confirm_backup',
-                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve'}:
+                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry'}:
             try:
                 self._audit().capture_events()
             except Exception:
@@ -59,6 +64,10 @@ class HumanBroker:
                 # Never misreport a completed wallet action as failed or retry it.
                 pass
         return result
+
+    def _guide(self):
+        from src.custody.guided_setup import GuidedSetup
+        return GuidedSetup(self.broker.policy)
 
     def enrollment_review(self, wallet_address, per_payment_micro_usd, total_limit_micro_usd):
         from src.custody.wallet_enrollment import Enrollment
@@ -95,6 +104,7 @@ class HumanBroker:
         record = self._escrow().get_escrow(identifier)
         if record['state'] != 'pending' or record['revision'] != expected_digest:
             raise ValueError('Escrow request changed or is no longer pending')
+        self._guide().check_funding_approval(identifier, expected_digest)
         self.controller.approve_escrow(ReviewedEscrow(canonical(record['request']), record['revision']))
         return self._escrow().mark_escrow(identifier, expected_digest, 'approved')
 

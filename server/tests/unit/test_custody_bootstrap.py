@@ -161,7 +161,8 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
     monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
     guide.INSTALL.mkdir()
-    monkeypatch.setattr(guide, 'protected_record', lambda: {'agent_user': guide.AGENT})
+    monkeypatch.setattr(guide, 'protected_record', lambda **kw: {'agent_user': guide.AGENT})
+    monkeypatch.setattr(guide, 'review_code_update', lambda record: record)
     monkeypatch.setattr(guide, 'launch_human_approval', Mock())
     guide.run.side_effect = None
     execute = Mock(side_effect=RuntimeError('exec intercepted'))
@@ -382,7 +383,7 @@ def test_source_replacement_after_consent_fails_before_runtime_or_extraction(gui
     program = guide.ROOT_STAGE.replace('/usr/bin/id -u', 'printf 0').replace(
         '/private/tmp/mangrove-stage.XXXXXXXX', str(tmp_path / 'stage.XXXXXXXX'))
     result = subprocess.run(['/bin/sh', '-c', program, 'test', str(snapshot), expected,
-                             '-', guide.PACKAGE_SHA256, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64],
+                             '-', guide.PACKAGE_SHA256, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64, 'provision'],
                             capture_output=True, text=True)
     assert result.returncode == 1
     assert 'Approved source changed' in result.stderr
@@ -400,7 +401,7 @@ def test_package_replacement_fails_before_package_installer(guide, tmp_path):
         '/Library/Frameworks/Python.framework/Versions/3.13', str(tmp_path / 'absent-runtime')).replace(
         '/usr/bin/perl -T -e "$verifier" -- parents', ':')
     result = subprocess.run(['/bin/sh', '-c', program, 'test', str(snapshot), hashlib.sha256(b'source').hexdigest(),
-                             str(package), 'a'*64, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64],
+                             str(package), 'a'*64, 'revision', '{}', 'DO NOT RUN', 'DO NOT RUN', 'b'*64, 'provision'],
                             capture_output=True, text=True)
     assert result.returncode == 1
     assert 'Runtime package changed' in result.stderr
@@ -839,3 +840,36 @@ def test_terminal_launcher_does_not_report_interrupt_as_failure(tmp_path):
     assert 'Setup flow interrupted' in result.stderr
     assert 'Read the error above' not in result.stderr
     assert 'Traceback' not in result.stderr
+
+
+def test_existing_revision_does_not_request_update(guide):
+    record = {'revision': 'a'*40}
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='a'*40)
+    assert guide.review_code_update(record) is record
+
+
+@pytest.mark.parametrize('accept', [True, False])
+def test_reviewed_update_requires_consent_and_stages_exact_digest(guide, monkeypatch, accept):
+    record = {'revision': 'a'*40, 'routing': {'X402_NETWORK': 'eip155:84532'}}
+    updated = {**record, 'revision': 'b'*40}
+    def run(*args, **kwargs):
+        if 'archive' in args:
+            args[args.index('--output') + 1].write_bytes(b'approved archive')
+        return SimpleNamespace(stdout='b'*40)
+    guide.run.side_effect = run
+    monkeypatch.setattr(guide, 'clean_revision', lambda: 'b'*40)
+    monkeypatch.setattr('builtins.input', lambda _: 'UPDATE' if accept else '')
+    staged = Mock()
+    monkeypatch.setattr(guide, 'stage_and_provision', staged)
+    monkeypatch.setattr(guide, 'protected_record', lambda: updated)
+    result = guide.review_code_update(record)
+    if accept:
+        assert result == updated
+        args = staged.call_args.args
+        assert args[1] == hashlib.sha256(b'approved archive').hexdigest()
+        assert args[2:6] == (None, 'b'*40, record['routing'], '')
+        assert staged.call_args.kwargs == {'operation': 'upgrade'}
+    else:
+        assert result is record
+        staged.assert_not_called()

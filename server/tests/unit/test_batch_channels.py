@@ -541,3 +541,41 @@ def test_deposit_review_status_binds_exact_persisted_request(storage, terms, mon
         assert service.deposit_approval_status(prepared['depositId']) == {'depositId': prepared['depositId'], 'state': 'approved'}
     with pytest.raises(ChannelUnavailable, match='not found'):
         service.deposit_approval_status('missing')
+
+
+@pytest.mark.parametrize('available', [True, False])
+def test_confirmed_deposit_recovers_original_receipt_without_resubmission(storage, terms, monkeypatch, available):
+    from src.services import batch_payment_service as service
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    monkeypatch.setattr(service, 'status', lambda: {'channels': []})
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
+    prepared = service.prepare_deposit()
+    identifier = prepared['depositId']
+    with spend_service._budget_transaction() as conn:
+        conn.execute("UPDATE x402_batch_deposits SET state='confirmed' WHERE id=?", (identifier,))
+    transaction = '0x' + 'ab' * 32
+    calls = []
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        assert method == 'GET' and path == 'operation-status'
+        assert kwargs['params'] == {'operation_id': identifier}
+        return (200, {'state': 'complete', 'receipt': {'transaction': transaction}}) if available else (503, {})
+    monkeypatch.setattr(service, 'request', request)
+    verified = []
+    def confirm(tx, *_):
+        verified.append(tx)
+        return tx
+    monkeypatch.setattr(service, 'confirm_deposit_transaction', confirm)
+    monkeypatch.setattr(service.wallet_manager, 'sign_batch_payment', lambda **_: pytest.fail('Confirmed operation must never sign again'))
+    if available:
+        result = service.submit_deposit(identifier)
+        assert result == {'depositId': identifier, 'state': 'confirmed', 'transaction': transaction}
+        assert verified == [transaction]
+    else:
+        with pytest.raises(ChannelUnavailable, match='original operation'):
+            service.submit_deposit(identifier)
+        assert not verified
+    assert len(calls) == 1
+    with spend_service._budget_transaction() as conn:
+        assert conn.execute('SELECT state FROM x402_batch_deposits WHERE id=?', (identifier,)).fetchone()[0] == 'confirmed'

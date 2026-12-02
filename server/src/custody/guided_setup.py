@@ -1,0 +1,444 @@
+"""Durable human setup intent; the agent may prepare/report, never approve.
+
+All calls are serialized by the custody daemon lock. On-chain reads use protected
+routing and bounded subprocess transport. Public agent reports cannot manufacture
+human consent or a confirmed deposit.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+
+from src.custody import receipt_transport, runtime
+from src.custody.action_requests import ActionRequests
+from src.custody.policy import canonical, digest, integer
+from src.custody.spending_approvals import MAX_LIMIT, SpendingApprovals
+from src.custody.wallet_enrollment import Enrollment
+
+DEFAULT_PAYMENT = 1_000_000
+RPC_DEFAULTS = {84532: 'https://sepolia.base.org', 8453: 'https://mainnet.base.org'}
+ERRORS = {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE',
+          'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED'}
+
+
+class PublicChain:
+    """Read-only, absolute eight-second budget; no environment credentials."""
+    def __init__(self, chain):
+        from src.config import app_config
+        urls = getattr(app_config, 'X402_RECONCILIATION_RPC_URLS', None) or {}
+        if isinstance(urls, str):
+            urls = json.loads(urls)
+        if not isinstance(urls, dict):
+            raise ValueError('Invalid protected chain configuration')
+        self.url = urls.get(f'eip155:{chain}') or RPC_DEFAULTS[chain]
+        self.deadline = time.monotonic() + 8
+
+    def __call__(self, method, params):
+        if method not in {'eth_chainId', 'eth_getBlockByNumber', 'eth_call', 'eth_getTransactionReceipt'}:
+            raise ValueError('Only public chain reads are available')
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('Chain read deadline exceeded')
+        response = receipt_transport.post_json(self.url, {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
+                                               timeout_seconds=min(remaining, 4))
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict) or body.get('jsonrpc') != '2.0' or body.get('id') != 1 or 'error' in body or 'result' not in body:
+            raise ValueError('Chain read did not return a verified result')
+        return body['result']
+
+    def close(self):
+        pass  # Each bounded transport child closes and reaps its own connection.
+
+
+def chain_context(wallet):
+    from eth_utils import to_checksum_address
+    from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
+    from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
+
+    from src.config import app_config
+    from src.services.x402_inspection import TOKENS
+    network = str(app_config.X402_NETWORK)
+    if network not in {'eip155:84532', 'eip155:8453'}:
+        raise ValueError('Unsupported protected network')
+    chain = int(network.split(':')[1])
+    payee = to_checksum_address(app_config.X402_PAY_TO)
+    authorizer = to_checksum_address(app_config.X402_BATCH_RECEIVER_AUTHORIZER)
+    token = TOKENS[network]
+    config = dict(payer=to_checksum_address(wallet), payerAuthorizer=to_checksum_address(wallet), receiver=payee,
+                  receiverAuthorizer=authorizer, token=to_checksum_address(token),
+                  withdrawDelay=int(app_config.X402_BATCH_WITHDRAW_DELAY), salt='0x' + '00' * 32)
+    channel = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
+    return chain, token, channel
+
+
+def read_balances(wallet):
+    from eth_abi import decode
+    from eth_utils import keccak
+    from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
+    chain, token, channel = chain_context(wallet)
+    rpc = PublicChain(chain)
+    if int(rpc('eth_chainId', []), 16) != chain:
+        raise ValueError('Chain identity differs from the selected network')
+    block = rpc('eth_getBlockByNumber', ['latest', False])
+    if not isinstance(block, dict) or not re.fullmatch(r'0x[0-9a-fA-F]+', block.get('number', '')):
+        raise ValueError('Chain block is unavailable')
+    def call(to, data):
+        result = rpc('eth_call', [{'to': to, 'data': data}, block['number']])
+        if not isinstance(result, str) or not re.fullmatch(r'0x[0-9a-fA-F]+', result):
+            raise ValueError('Token balance is unavailable')
+        return bytes.fromhex(result[2:])
+    balance, = decode(['uint256'], call(token, '0x70a08231' + wallet[2:].lower().rjust(64, '0')))
+    deposited, claimed = decode(['uint128', 'uint128'], call(BATCH_SETTLEMENT_ADDRESS,
+        '0x' + keccak(text='channels(bytes32)')[:4].hex() + channel[2:]))
+    if claimed > deposited:
+        raise ValueError('Escrow chain state is inconsistent')
+    return {'state': 'verified', 'wallet_micro_usd': balance, 'escrow_onchain_micro_usd': deposited - claimed,
+            'checked_at': int(time.time())}
+
+
+class GuidedSetup:
+    def __init__(self, policy):
+        self.policy, self.db = policy, policy.db
+        self.spending = SpendingApprovals(policy)
+        self.db.execute('CREATE TABLE IF NOT EXISTS guided_wallet_setup (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+        self.db.commit()
+
+    def _load(self):
+        row = self.db.execute('SELECT value FROM guided_wallet_setup WHERE id=1').fetchone()
+        return json.loads(row[0]) if row else {'selected_wallet': None, 'plan': None, 'balance': None, 'heartbeat': 0}
+
+    def _save(self, value):
+        with self.db:
+            self.db.execute('INSERT INTO guided_wallet_setup VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+                            (canonical(value),))
+
+    def _context(self):
+        from src.config import app_config
+        network = str(app_config.X402_NETWORK)
+        if network not in {'eip155:8453', 'eip155:84532'}:
+            raise ValueError('Unsupported protected network')
+        return int(network.split(':')[1]), self.spending._destination()[0]
+
+    def _wallet(self, address, *, backup=False):
+        from src.services import wallet_manager
+        if not isinstance(address, str) or not re.fullmatch(r'0x[0-9a-fA-F]{40}', address):
+            raise ValueError('Select a wallet first')
+        chain, _ = self._context()
+        wallet = next((item for item in wallet_manager.list_wallets() if item.chain == 'evm' and item.chain_id == chain
+                       and item.address.lower() == address.lower()), None)
+        if wallet is None or (backup and not wallet.backup_confirmed_at):
+            raise ValueError('Select a backed-up custody wallet before continuing')
+        return wallet
+
+    def _limits(self, wallet):
+        chain, _ = self._context()
+        rule = self.policy.settings.get('x402', {})
+        matching = wallet and rule.get('wallet_address', '').lower() == wallet.lower() and rule.get('chain_id') == chain
+        used = self.spending._used()
+        cap = integer(rule.get('lifetime_micro_usd', 0)) if matching else 0
+        maximum = integer(rule.get('max_payment_micro_usd', DEFAULT_PAYMENT)) if matching else DEFAULT_PAYMENT
+        return {'total_micro_usd': cap, 'used_micro_usd': used, 'remaining_micro_usd': max(0, cap-used),
+                'max_payment_micro_usd': maximum}
+
+    def _advance(self, value):
+        plan = value.get('plan')
+        if not plan or plan['state'] != 'permissions_pending':
+            return
+        identifier = plan.get('approval_id')
+        if identifier:
+            try:
+                record = self.spending._get(identifier)
+            except ValueError:
+                plan.update(state='needs_review', error_code='PERMISSION_REVIEW_REQUIRED')
+                return
+            if record['state'] in {'expired', 'superseded', 'rejected'}:
+                plan.update(state='needs_review', error_code='PERMISSION_REVIEW_REQUIRED')
+                return
+            if record['state'] != 'active':
+                return
+        terms = plan['summary']
+        limits = self._limits(terms['wallet_address'])
+        if limits['total_micro_usd'] != terms['total_limit_micro_usd'] or limits['max_payment_micro_usd'] != terms['max_payment_micro_usd']:
+            plan.update(state='needs_review', error_code='PERMISSION_REVIEW_REQUIRED')
+            return
+        plan['state'] = 'funding_requested' if terms['funding_micro_usd'] else 'ready'
+
+    def status(self, *, agent=False):
+        value = self._load()
+        chain, origin = self._context()
+        pending = [self.spending.review(r['approval_id']) for r in self.spending.list_requests()
+                   if r['state'] in {'pending', 'approved_pending_sync'}]
+        if value['selected_wallet'] is None:
+            selected = self.policy.settings.get('x402', {}).get('wallet_address')
+            if not selected and pending:
+                selected = pending[0]['request']['wallet_address']
+            if selected:
+                self._wallet(selected)
+                value['selected_wallet'] = selected.lower()
+        if agent:
+            value['heartbeat'] = int(time.time())
+        self._advance(value)
+        plan = value.get('plan')
+        if plan and plan.get('deposit_id'):
+            request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
+            plan['funding_request'] = request
+            if request['state'] in {'rejected', 'expired'} and plan['state'] == 'funding_review':
+                plan.update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED')
+        self._save(value)
+        balance = value.get('balance') or {'state': 'not_checked', 'wallet_micro_usd': None,
+                                         'escrow_onchain_micro_usd': None, 'checked_at': None}
+        return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
+                'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
+                'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 20}
+
+    def select(self, wallet_address):
+        runtime.require()
+        wallet = self._wallet(wallet_address)
+        value = self._load()
+        if value['selected_wallet'] == wallet.address.lower():
+            return self.status()
+        if value.get('plan') and value['plan']['state'] not in {'draft', 'ready'}:
+            raise ValueError('Finish the existing setup before switching wallets')
+        value.update(selected_wallet=wallet.address.lower(), plan=None, balance=None)
+        self._save(value)
+        return self.status()
+
+    def balance(self):
+        runtime.require()
+        value = self._load()
+        self._wallet(value['selected_wallet'])
+        try:
+            value['balance'] = read_balances(value['selected_wallet'])
+        except Exception:  # noqa: BLE001 -- RPC payloads/errors are not display data
+            value['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
+                                'escrow_onchain_micro_usd': None, 'checked_at': None}
+        self._save(value)
+        return self.status()
+
+    def _summary(self, wallet, total, funding):
+        from src.config import app_config
+        self._wallet(wallet, backup=True)
+        total, funding = integer(total, minimum=1), integer(funding)
+        limits = self._limits(wallet)
+        if total > MAX_LIMIT or total < limits['used_micro_usd'] or funding > MAX_LIMIT or (funding and funding < 5_000_000):
+            raise ValueError('Allowance or funding amount is outside supported limits')
+        chain, origin = self._context()
+        per_payment = limits['max_payment_micro_usd'] or DEFAULT_PAYMENT
+        rule = self.policy.approval_base_settings.get('x402', {})
+        existing = rule.get('wallet_address', '').lower() == wallet.lower() and rule.get('chain_id') == chain
+        enrollment = None if existing else Enrollment(self.policy).review(wallet, min(per_payment, total), total)
+        if enrollment:
+            per_payment = enrollment['per_payment_micro_usd']
+        if funding:
+            balance = read_balances(wallet)
+            if balance['wallet_micro_usd'] < funding:
+                raise ValueError('The wallet does not have enough USDC on this network')
+            batch = self.policy.settings.get('x402_batch', {}) if existing else enrollment['escrow_limits']
+            used = self.db.execute("SELECT amount FROM usage WHERE scope='x402_deposits'").fetchone()
+            deposited = int(used[0]) if used else 0
+            if funding > integer(batch.get('max_deposit_micro_usd', 0)) or funding+deposited > integer(batch.get('lifetime_deposit_micro_usd', 0)):
+                raise ValueError('Funding exceeds the existing custody deposit ceiling')
+        summary = {'wallet_address': wallet.lower(), 'chain_id': chain, 'service_origin': origin,
+                   'payee': str(app_config.X402_PAY_TO).lower(), 'total_limit_micro_usd': total,
+                   'receiver_authorizer': str(app_config.X402_BATCH_RECEIVER_AUTHORIZER or app_config.X402_PAY_TO).lower(),
+                   'used_micro_usd': limits['used_micro_usd'], 'remaining_micro_usd': total-limits['used_micro_usd'],
+                   'max_payment_micro_usd': per_payment, 'funding_micro_usd': funding,
+                   'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
+        return summary, enrollment
+
+    def plan(self, total_limit_micro_usd, funding_micro_usd):
+        runtime.require()
+        value = self._load()
+        old = value.get('plan')
+        if old and old['state'] == 'needs_review' and old['error_code'] == 'PERMISSION_REVIEW_REQUIRED' and not old.get('deposit_id'):
+            record = self.spending._get(old['approval_id']) if old.get('approval_id') else None
+            if record and record['state'] in {'expired', 'rejected', 'superseded'}:
+                old = None
+        if old and old['state'] not in {'draft', 'ready'}:
+            if (old['summary']['total_limit_micro_usd'], old['summary']['funding_micro_usd']) == (total_limit_micro_usd, funding_micro_usd):
+                return self.status()
+            raise ValueError('Resolve the existing request before changing its terms')
+        if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
+            raise ValueError('Review or synchronize the existing spending request first')
+        summary, enrollment = self._summary(value['selected_wallet'], total_limit_micro_usd, funding_micro_usd)
+        reviewed = digest({'summary': summary, 'base': self.policy.approval_base_settings, 'enrollment': enrollment})
+        if old and old['state'] == 'draft' and old['review_digest'] == reviewed:
+            return self.status()
+        value['plan'] = {'id': str(uuid.uuid4()), 'state': 'draft', 'review_digest': reviewed, 'summary': summary,
+                         'enrollment': enrollment, 'approval_id': None, 'deposit_id': None, 'funding_request': None, 'error_code': None}
+        self._save(value)
+        return self.status()
+
+    def approve(self, plan_id, review_digest):
+        runtime.require()
+        value = self._load()
+        plan = value.get('plan')
+        if not plan or plan['id'] != plan_id or plan['review_digest'] != review_digest:
+            raise ValueError('Review the current setup terms')
+        if plan['state'] != 'draft':
+            return self.status()  # Exact replay never creates a second approval.
+        summary, enrollment = self._summary(value['selected_wallet'], plan['summary']['total_limit_micro_usd'], plan['summary']['funding_micro_usd'])
+        if digest({'summary': summary, 'base': self.policy.approval_base_settings, 'enrollment': enrollment}) != review_digest:
+            raise ValueError('Wallet, policy or usage changed; review again')
+        if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
+            raise ValueError('Resolve the existing spending request first')
+        limits = self._limits(value['selected_wallet'])
+        identifier = None
+        if enrollment:
+            identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, 'mangrove-enrollment:' + enrollment['review_digest']))
+        elif limits['total_micro_usd'] != summary['total_limit_micro_usd']:
+            identifier = str(uuid.uuid5(uuid.UUID(plan_id), 'allowance'))
+        # Persist exact human consent/identity before signing. An uncertain result
+        # must be recovered under the same request, never a replacement.
+        plan.update(state='permissions_pending', approval_id=identifier)
+        self._save(value)
+        if enrollment:
+            Enrollment(self.policy).approve(enrollment['review_digest'], summary['wallet_address'],
+                                           summary['max_payment_micro_usd'], summary['total_limit_micro_usd'])
+        elif identifier:
+            record = self.spending.propose(identifier, summary['wallet_address'], summary['chain_id'], summary['total_limit_micro_usd'])
+            if record['state'] == 'pending':
+                self.spending.approve(identifier, record['revision'])
+        return self.status()
+
+    def retry(self, plan_id):
+        runtime.require()
+        value = self._load()
+        plan = value.get('plan')
+        if not plan or plan['id'] != plan_id:
+            raise ValueError('Retry the original setup')
+        if plan.get('approval_id'):
+            try:
+                record = self.spending._get(plan['approval_id'])
+            except ValueError:
+                record = None
+            if record is None or record['state'] == 'pending':
+                summary = plan['summary']
+                enrollment = plan.get('enrollment')
+                if enrollment:
+                    # Enrollment may already be durable when a process stops
+                    # before creating its receipt. Its original review binds
+                    # base policy and usage, and retains the original identity.
+                    current = Enrollment(self.policy).review(summary['wallet_address'], summary['max_payment_micro_usd'], summary['total_limit_micro_usd'])
+                    if current != enrollment:
+                        raise ValueError('Terms changed; a new review is required')
+                else:
+                    current, _ = self._summary(summary['wallet_address'], summary['total_limit_micro_usd'], summary['funding_micro_usd'])
+                    if digest({'summary': current, 'base': self.policy.approval_base_settings, 'enrollment': None}) != plan['review_digest']:
+                        raise ValueError('Terms changed; a new review is required')
+                if enrollment:
+                    Enrollment(self.policy).approve(enrollment['review_digest'], summary['wallet_address'],
+                                                   summary['max_payment_micro_usd'], summary['total_limit_micro_usd'])
+                else:
+                    record = self.spending.propose(plan['approval_id'], summary['wallet_address'], summary['chain_id'], summary['total_limit_micro_usd'])
+                    if record['state'] == 'pending':
+                        self.spending.approve(record['approval_id'], record['revision'])
+                plan.update(state='permissions_pending', error_code=None)
+                self._save(value)
+            elif record['state'] == 'approved_pending_sync':
+                self.spending.sync(record['approval_id'])
+                plan.update(state='permissions_pending', error_code=None)
+                self._save(value)
+            elif not plan.get('deposit_id') and plan['state'] == 'needs_review':
+                # Terminal receipts cannot authorize a new attempt. Return to
+                # an explicit fresh human review without changing any limits.
+                value['plan'] = None
+                self._save(value)
+                return self.status()
+        if plan['state'] == 'needs_review' and plan['error_code'] == 'FUNDING_REVIEW_REQUIRED' and plan.get('deposit_id'):
+            request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
+            row = self.db.execute('SELECT state FROM escrow_review_requests WHERE identifier=? AND revision=?',
+                                  (plan['deposit_id'], request['revision'])).fetchone()
+            if row and row[0] == 'approved':
+                plan.update(state='funding_submitting', error_code=None)
+                self._save(value)
+            elif request['state'] == 'expired':
+                plan.update(state='funding_requested', error_code=None)
+                self._save(value)
+            elif request['state'] == 'rejected':
+                value['plan'] = None
+                self._save(value)
+                return self.status()
+        if plan['state'] == 'needs_review' and plan['error_code'] in {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE'}:
+            plan.update(state='funding_submitting' if plan.get('deposit_id') else 'funding_requested', error_code=None)
+            self._save(value)
+        return self.status()
+
+    def report(self, plan_id, phase, deposit_id=None, transaction=None, error_code=None):
+        value = self._load()
+        self._advance(value)
+        plan = value.get('plan')
+        if not plan or plan['id'] != plan_id or plan['state'] in {'draft', 'permissions_pending'}:
+            raise ValueError('The human has not authorized this setup')
+        if phase == 'error':
+            if error_code not in ERRORS or plan['state'] == 'ready':
+                raise ValueError('Invalid recovery state')
+            plan.update(state='needs_review', error_code=error_code)
+        elif phase in {'prepared', 'submitted', 'confirmed'}:
+            deposit_id = str(uuid.UUID(deposit_id))
+            if plan['summary']['funding_micro_usd'] <= 0 or (plan.get('deposit_id') and plan['deposit_id'] != deposit_id):
+                raise ValueError('Funding identity changed')
+            review = ActionRequests(self.policy).get_escrow(deposit_id)
+            args = review['request']['arguments']
+            config = args['channel_config']
+            summary = plan['summary']
+            if (args['wallet_address'].lower() != plan['summary']['wallet_address'] or args['domain']['chainId'] != plan['summary']['chain_id']
+                    or args['message']['value'] != plan['summary']['funding_micro_usd']
+                    or config['receiver'].lower() != summary['payee']
+                    or config['receiverAuthorizer'].lower() != summary['receiver_authorizer']
+                    or config['withdrawDelay'] != summary['withdraw_delay_seconds']
+                    or config['salt'] != '0x' + '00' * 32):
+                raise ValueError('Prepared funding differs from human intent')
+            if plan['state'] == 'ready':
+                if phase == 'confirmed' and transaction == plan.get('transaction'):
+                    return self.status()
+                raise ValueError('Setup is already complete')
+            if phase == 'prepared':
+                if plan['state'] not in {'funding_requested', 'funding_review'}:
+                    raise ValueError('Funding is already in progress')
+                plan.update(state='funding_review', deposit_id=deposit_id, funding_request=review, error_code=None)
+            else:
+                # Expiry does not erase a previous approval or a signed deposit.
+                approved = self.db.execute('SELECT state FROM escrow_review_requests WHERE identifier=? AND revision=?',
+                                           (deposit_id, review['revision'])).fetchone()
+                if not approved or approved[0] != 'approved' or not plan.get('deposit_id'):
+                    raise ValueError('The exact deposit needs human approval')
+                plan.update(state='funding_submitting', error_code=None)
+                if phase == 'confirmed':
+                    from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
+                    from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
+
+                    from src.services.batch_payment_service import confirm_deposit_transaction
+                    # These immutable terms were validated before exact human
+                    # approval. Expiry cannot prevent recovering a mined receipt.
+                    chain = args['domain']['chainId']
+                    channel = compute_channel_id(ChannelConfig.from_dict(args['channel_config']), chain).lower()
+                    confirm_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=PublicChain(chain))
+                    plan.update(state='ready', transaction=transaction)
+        else:
+            raise ValueError('Unsupported setup report')
+        self._save(value)
+        return self.status()
+
+    def check_funding_approval(self, identifier, revision):
+        request = ActionRequests(self.policy).get_escrow(identifier)
+        if request['revision'] != revision or request['state'] != 'pending':
+            raise ValueError('Review the current exact funding request')
+        args = request['request']['arguments']
+        from src.custody.batch import validate
+        _channel, _config, amount, chain = validate(**args)
+        _slot, usages = self.policy._batch(args, replay=True)
+        for scope, addition, ceiling in usages:
+            row = self.db.execute('SELECT amount FROM usage WHERE scope=?', (scope,)).fetchone()
+            if (int(row[0]) if row else 0) + addition > ceiling:
+                raise ValueError('Funding exceeds the existing custody deposit ceiling')
+        if chain != self._context()[0] or read_balances(args['wallet_address'])['wallet_micro_usd'] < amount:
+            raise ValueError('Funding is not available on the selected chain')
+        value = self._load()
+        plan = value.get('plan')
+        if plan and plan.get('deposit_id') == identifier:
+            if plan['summary']['funding_micro_usd'] != amount or plan['summary']['wallet_address'] != args['wallet_address'].lower():
+                raise ValueError('Funding terms changed')

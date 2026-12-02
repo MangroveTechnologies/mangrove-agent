@@ -1013,6 +1013,45 @@ def wait_for_backup(cfg, addr):
             return False
 
 
+def guided_status(cfg):
+    """Capability discovery only; legacy custody keeps its existing workflow."""
+    if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or not cfg.get('CUSTODY_SOCKET'):
+        return None
+    try:
+        result = request(cfg, '/api/v1/agent/wallet/guided-setup')
+    except SetupError as error:
+        if 'HTTP 404' in str(error):
+            return None
+        raise
+    return result if isinstance(result, dict) and result.get('supported') is True else None
+
+
+def guided_onboard(cfg, snapshot):
+    flow_text('Continue in the independent Human Wallet Approvals window.', tone='1;36')
+    flow_text('Choose or import your wallet, confirm its backup, and review spending and funding there. '
+              'This terminal connects the approved steps automatically. Ctrl-C safely pauses setup.')
+    snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup/progress', {}, timeout=120)
+    previous = None
+    deadline = time.monotonic() + 1800
+    while time.monotonic() < deadline:
+        plan = snapshot.get('plan') or {}
+        state = plan.get('state', 'wallet_and_backup')
+        if state != previous:
+            flow_text('Wallet setup: ' + state.replace('_', ' '))
+            previous = state
+        if state == 'ready' and snapshot.get('settings_synced') is True:
+            cfg.update(read_config())
+            flow_success('Human-approved wallet settings connected.')
+            return
+        time.sleep(2)
+        snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup/progress', {}, timeout=120)
+        if not isinstance(snapshot, dict) or snapshot.get('supported') is not True:
+            raise SetupError('Guided custody became unavailable. Setup is paused; no approvals were replaced.')
+        if snapshot.get('bridge_state') == 'busy':
+            snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup')
+    raise SetupError('Wallet setup paused after waiting for human approval. Rerun setup to resume the same plan.')
+
+
 def onboard(cfg, *, yes=False):
     # Return to the menu without recursive stack growth on invalid confirmation.
     while _onboard(cfg, yes=yes) == 'menu':
@@ -1028,6 +1067,9 @@ def _onboard(cfg, *, yes=False):
         return
     if not sys.stdin.isatty():
         raise SetupError('Wallet setup requires an interactive terminal; use --yes to defer it.')
+    guided = guided_status(cfg)
+    if guided is not None:
+        return guided_onboard(cfg, guided)
     if not custody_step(cfg, service_only=True):
         return
     print()
@@ -1184,6 +1226,8 @@ def _onboard(cfg, *, yes=False):
 
 
 def finish_onboarding(cfg):
+    if guided_status(cfg) is not None:
+        return
     path = onboarding_path()
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or not path.exists():
         return
@@ -1231,6 +1275,8 @@ def setup_escrow(cfg, *, yes=False):
     """Offer funding during setup without signing or submitting a deposit."""
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or cfg.get('X402_BATCH_ENABLED') is not True:
         return
+    if guided_status(cfg) is not None:
+        return  # The independent guided plan already owns funding and recovery.
     if not cfg.get('X402_PAYER_WALLET'):
         print('Escrow setup deferred: select a payment wallet first.')
         return

@@ -1,0 +1,246 @@
+"""Reviewed code upgrades with synthetic source/state; no native services or sudo."""
+import importlib.util
+import json
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+OLD = '1' * 40
+NEW = '2' * 40
+DIGEST = 'a' * 64
+
+
+@pytest.fixture
+def upgrade_module():
+    path = Path(__file__).resolve().parents[3] / 'scripts/custody_upgrade.py'
+    spec = importlib.util.spec_from_file_location('synthetic_custody_upgrade', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write(tree, name, text):
+    path = tree / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.fixture
+def installation(upgrade_module, tmp_path):
+    old = tmp_path / 'old-source'
+    write(old, 'server/requirements-custody.lock', 'unchanged pinned dependencies')
+    write(old, 'server/src/version.py', 'old code')
+    write(old, 'server/src/config/local-example-config.json', '{"public_default":true}')
+    write(old, 'scripts/old.py', 'old script')
+    root = tmp_path / 'installed'
+    app = root / 'app'
+    shutil.copytree(old, app)
+    write(app, '.venv/bin/python', 'existing immutable runtime')
+    config = write(app, 'server/src/config/custody-config.json', '{"private":"synthetic-config-marker"}')
+    config.chmod(0o600)
+    shutil.copytree(old, root / 'client-template')
+    source = tmp_path / 'reviewed-source'
+    shutil.copytree(old, source)
+    write(source, 'server/src/version.py', 'new code')
+    (source / 'scripts/old.py').unlink()
+    write(source, 'scripts/new.py', 'new script')
+    state = root / 'state'
+    for name in ('wallets.db', 'policy.db', 'master.key', 'daemon.lock'):
+        write(state, name, 'synthetic ' + name)
+    settings = {'agent_uid': 503, 'custody_uid': 502, 'human_uid': 501,
+                'state_dir': str(state), 'socket_path': str(root / 'run/agent.sock'),
+                'policy': {'spending': 'preserve'}, 'installation_consent': {'id': 'keep-original'}}
+    policy = write(root, 'configuration/policy.json', json.dumps(settings))
+    record = {'version': 1, 'revision': OLD, 'agent_user': 'mangrove-agent', 'human_uid': 501,
+              'routing': {'X402_MANGROVE_ENVIRONMENT': 'local'}, 'installation_consent': 'preserve-original'}
+    record_path = write(root, 'setup.json', json.dumps(record, indent=2)+'\n')
+    def owned(path, *_args, **_kwargs):
+        assert Path(path).exists() and not Path(path).is_symlink()
+    operations = []
+    def make():
+        updater = upgrade_module.ProtectedUpgrade(root, source, owned, Mock(side_effect=AssertionError('No native commands')))
+        updater.stop = lambda: operations.append('stop')
+        updater.start = lambda: operations.append('start')
+        updater.probe = lambda: operations.append('probe:'+(app / 'server/src/version.py').read_text())
+        return updater
+    return SimpleNamespace(root=root, app=app, source=source, old=old, state=state, policy=policy,
+                           config=config, record=record_path, owned=owned, make=make, operations=operations)
+
+
+def private_snapshot(i):
+    return {str(path.relative_to(i.root)): (path.read_bytes(), path.stat().st_mode & 0o777)
+            for path in [i.policy, i.config, i.app / '.venv/bin/python', *i.state.iterdir()]}
+
+
+def test_code_update_preserves_private_state_config_runtime_and_consent(installation):
+    i = installation
+    before = private_snapshot(i)
+    i.make().apply(NEW, DIGEST)
+    assert private_snapshot(i) == before
+    assert (i.app / 'server/src/version.py').read_text() == 'new code'
+    assert (i.app / 'scripts/new.py').exists() and not (i.app / 'scripts/old.py').exists()
+    record = json.loads(i.record.read_text())
+    assert record['revision'] == NEW and record['source_sha256'] == DIGEST
+    assert record['installation_consent'] == 'preserve-original'
+    assert (i.root / 'source-history' / OLD / 'server/src/version.py').read_text() == 'old code'
+    assert i.operations == ['stop', 'start', 'probe:new code']
+    assert not (i.root / '.code-upgrade').exists()
+    assert len(list((i.root / 'code-backups').iterdir())) == 1
+
+
+def test_dependency_change_refuses_before_service_or_code_mutation(installation):
+    i = installation
+    write(i.source, 'server/requirements-custody.lock', 'changed dependency')
+    before = private_snapshot(i)
+    with pytest.raises(ValueError, match='dependency changes'):
+        i.make().apply(NEW, DIGEST)
+    assert private_snapshot(i) == before and i.operations == []
+    assert (i.app / 'server/src/version.py').read_text() == 'old code'
+    assert not (i.root / '.code-upgrade').exists()
+
+
+def test_failed_new_code_readiness_rolls_back_code_not_new_durable_data(installation):
+    i = installation
+    before_record = i.record.read_bytes()
+    updater = i.make()
+    def probe():
+        if (i.app / 'server/src/version.py').read_text() == 'new code':
+            (i.state / 'policy.db').write_bytes(b'synthetic durable approval completed during startup')
+            raise ValueError('synthetic readiness failure')
+        i.operations.append('old readiness restored')
+    updater.probe = probe
+    with pytest.raises(ValueError, match='readiness failure'):
+        updater.apply(NEW, DIGEST)
+    assert (i.app / 'server/src/version.py').read_text() == 'old code'
+    assert i.record.read_bytes() == before_record
+    assert (i.state / 'policy.db').read_bytes() == b'synthetic durable approval completed during startup'
+    assert i.config.read_text() == '{"private":"synthetic-config-marker"}'
+    assert 'old readiness restored' in i.operations
+    assert not (i.root / '.code-upgrade').exists()
+
+
+def test_interrupted_multi_directory_swap_recovers_then_applies_reviewed_update(installation, upgrade_module):
+    i = installation
+    updater = i.make()
+    updater._inspect()
+    updater._prepare(NEW, DIGEST)
+    transaction = json.loads(updater.journal.read_text())
+    transaction['phase'] = 'swapping'
+    upgrade_module.atomic_json(updater.journal, transaction)
+    for name in ('server', 'scripts'):
+        os.rename(i.app / name, updater.work / ('old-'+name))
+        os.rename(updater.work / ('new-'+name), i.app / name)
+    os.rename(updater.template, updater.work / 'old-template')
+    before = private_snapshot(i)
+    i.make().apply(NEW, DIGEST)
+    assert private_snapshot(i) == before
+    assert i.operations == ['stop', 'start', 'probe:old code', 'stop', 'start', 'probe:new code']
+    assert json.loads(i.record.read_text())['revision'] == NEW
+
+
+def test_unfinished_preparation_is_discarded_without_restarting_old_service(installation):
+    i = installation
+    work = i.root / '.code-upgrade'
+    (work / 'new-server').mkdir(parents=True)
+    (work / 'new-server/partial').write_text('unfinished copied source')
+    i.make().apply(NEW, DIGEST)
+    assert i.operations == ['stop', 'start', 'probe:new code']
+
+
+def test_private_state_inside_replaced_code_tree_refuses_upgrade(installation):
+    i = installation
+    settings = json.loads(i.policy.read_text())
+    settings['state_dir'] = str(i.app / 'server/legacy-private-state')
+    i.policy.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match='Private custody state'):
+        i.make().apply(NEW, DIGEST)
+    assert i.operations == []
+
+
+def workspace(i, tmp_path):
+    target = tmp_path / 'agent-workspace'
+    shutil.copytree(i.old, target)
+    marker = write(target, '.custody-workspace.json', json.dumps({'revision': OLD}))
+    write(target, 'server/src/config/local-config.json', '{"wallet":"synthetic-existing-wallet"}')
+    write(target, 'agent-data/agent.db', 'synthetic signed ledger and pending requests')
+    write(target, '.venv/bin/python', 'agent virtualenv')
+    write(target, 'notes.txt', 'user notes')
+    return target, marker
+
+
+def test_workspace_update_preserves_local_state_and_untracked_files(installation, upgrade_module, tmp_path):
+    i = installation
+    target, marker = workspace(i, tmp_path)
+    i.make().apply(NEW, DIGEST)
+    preserved = {name: (target / name).read_bytes() for name in ('server/src/config/local-config.json', 'agent-data/agent.db', '.venv/bin/python', 'notes.txt')}
+    upgrade_module.update_workspace(target, i.root / 'client-template', i.root / 'source-history', NEW, marker, i.owned)
+    assert {name: (target / name).read_bytes() for name in preserved} == preserved
+    assert (target / 'server/src/version.py').read_text() == 'new code'
+    assert (target / 'scripts/new.py').exists() and not (target / 'scripts/old.py').exists()
+    assert json.loads(marker.read_text()) == {'revision': NEW}
+
+
+def test_workspace_edited_code_refuses_before_overwrite(installation, upgrade_module, tmp_path):
+    i = installation
+    target, marker = workspace(i, tmp_path)
+    (target / 'server/src/version.py').write_text('user-edited source')
+    before = marker.read_bytes()
+    i.make().apply(NEW, DIGEST)
+    with pytest.raises(ValueError, match='edited'):
+        upgrade_module.update_workspace(target, i.root / 'client-template', i.root / 'source-history', NEW, marker, i.owned)
+    assert (target / 'server/src/version.py').read_text() == 'user-edited source'
+    assert marker.read_bytes() == before and not (target / 'scripts/new.py').exists()
+
+
+def test_workspace_partial_update_resumes_without_restarting_period(installation, upgrade_module, tmp_path):
+    i = installation
+    target, marker = workspace(i, tmp_path)
+    i.make().apply(NEW, DIGEST)
+    marker.write_text(json.dumps({'revision': OLD, 'updating_to': NEW}))
+    (target / 'server/src/version.py').write_text('new code')
+    upgrade_module.update_workspace(target, i.root / 'client-template', i.root / 'source-history', NEW, marker, i.owned)
+    assert json.loads(marker.read_text()) == {'revision': NEW}
+    assert (target / 'agent-data/agent.db').read_text() == 'synthetic signed ledger and pending requests'
+
+
+def test_workspace_symlink_and_untracked_collision_are_not_overwritten(installation, upgrade_module, tmp_path):
+    i = installation
+    target, marker = workspace(i, tmp_path)
+    i.make().apply(NEW, DIGEST)
+    outside = write(tmp_path, 'outside.py', 'keep me')
+    (target / 'scripts/new.py').symlink_to(outside)
+    with pytest.raises(ValueError, match='symlink'):
+        upgrade_module.update_workspace(target, i.root / 'client-template', i.root / 'source-history', NEW, marker, i.owned)
+    assert outside.read_text() == 'keep me'
+    (target / 'scripts/new.py').unlink()
+    (target / 'scripts/new.py').write_text('local untracked work')
+    with pytest.raises(ValueError, match='conflicting'):
+        upgrade_module.update_workspace(target, i.root / 'client-template', i.root / 'source-history', NEW, marker, i.owned)
+    assert (target / 'scripts/new.py').read_text() == 'local untracked work'
+
+
+def test_service_restart_requires_exact_protected_definition(installation, upgrade_module, monkeypatch, tmp_path):
+    import plistlib
+    i = installation
+    updater = upgrade_module.ProtectedUpgrade(i.root, i.source, i.owned, Mock())
+    updater._inspect()
+    updater.plist = tmp_path / 'service.plist'
+    monkeypatch.setattr(upgrade_module.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name='custody'))
+    definition = {'Label': 'io.mangrove.custody', 'UserName': 'custody',
+                  'ProgramArguments': [str(i.app / '.venv/bin/python'), '-I',
+                                       str(i.app / 'scripts/custody-service.py'), 'daemon', '--config', str(i.policy)],
+                  'EnvironmentVariables': {'PATH': '/usr/bin:/bin'}}
+    updater.plist.write_bytes(plistlib.dumps(definition))
+    updater.start()
+    updater.run.assert_called_once()
+    updater.run.reset_mock()
+    definition['ProgramArguments'].append('--unexpected')
+    updater.plist.write_bytes(plistlib.dumps(definition))
+    with pytest.raises(ValueError, match='service definition differs'):
+        updater.start()
+    updater.run.assert_not_called()

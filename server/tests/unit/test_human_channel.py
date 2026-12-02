@@ -152,11 +152,21 @@ def test_escrow_queue_approval_binds_reviewed_revision_before_mutation(monkeypat
     queue = Mock()
     queue.get_escrow.return_value = {'state': 'pending', 'revision': 'old', 'request': {'exact': 'terms'}}
     monkeypatch.setattr(broker, '_escrow', lambda: queue)
+    guide = Mock()
+    monkeypatch.setattr(broker, '_guide', lambda: guide)
     with pytest.raises(ValueError, match='changed'):
         broker.approve_escrow_request('request-id', 'changed')
     controller.approve_escrow.assert_not_called()
     queue.mark_escrow.assert_not_called()
+    guide.check_funding_approval.assert_not_called()
+    guide.check_funding_approval.side_effect = ValueError('Insufficient verified balance')
+    with pytest.raises(ValueError, match='balance'):
+        broker.approve_escrow_request('request-id', 'old')
+    controller.approve_escrow.assert_not_called()
+    queue.mark_escrow.assert_not_called()
+    guide.check_funding_approval.side_effect = None
     broker.approve_escrow_request('request-id', 'old')
+    guide.check_funding_approval.assert_called_with('request-id', 'old')
     reviewed = controller.approve_escrow.call_args.args[0]
     assert reviewed.request_json == '{"exact":"terms"}' and reviewed.revision == 'old'
     queue.mark_escrow.assert_called_once_with('request-id', 'old', 'approved')

@@ -229,9 +229,16 @@ def approve_installation():
         print('No approval recorded. Type INSTALL exactly to approve, or CANCEL to stop.')
 
 
-def protected_record():
-    for path in (INSTALL, RECORD, POLICY, TEMPLATE):
+def protected_record(*, allow_pending=False):
+    pending = INSTALL / '.code-upgrade'
+    for path in (INSTALL, RECORD, POLICY):
         owned(path, 0)
+    if pending.exists() or pending.is_symlink():
+        owned(pending, 0, private=True)
+        if not allow_pending:
+            raise ValueError('A protected code update needs recovery before desktop startup')
+    if TEMPLATE.exists() or TEMPLATE.is_symlink() or not pending.exists():
+        owned(TEMPLATE, 0)
     record = json.loads(RECORD.read_text())
     if record.get('version') != 1 or record.get('agent_user') != AGENT:
         raise ValueError('This installation was not provisioned by this guided setup; administrator inspection is required.')
@@ -245,7 +252,9 @@ ROOT_STAGE = r"""set -eu
 [ "$(/usr/bin/id -u)" -eq 0 ] || { echo 'Protected staging requires administrator authorization.' >&2; exit 1; }
 umask 077
 snapshot=$1; expected=$2; package=$3; package_hash=$4; revision=$5; public=$6
-extractor=$7; verifier=$8; receipt_key=$9
+extractor=$7; verifier=$8; receipt_key=$9; operation=${10}
+case "$operation" in provision|upgrade) ;; *) echo 'Unknown reviewed setup action.' >&2; exit 1;; esac
+[ "$operation" != upgrade ] || [ "$package" = '-' ] || { echo 'Code update cannot replace its runtime.' >&2; exit 1; }
 python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
 runtime=/Library/Frameworks/Python.framework/Versions/3.13
 stage=$(/usr/bin/mktemp -d /private/tmp/mangrove-stage.XXXXXXXX)
@@ -267,7 +276,7 @@ else
 fi
 "$python" -I -S -c "$extractor" "$stage/source.tar" "$expected" "$stage/source"
 cd "$stage/source"
-"$python" -I -S "$stage/source/scripts/custody_bootstrap.py" provision \
+"$python" -I -S "$stage/source/scripts/custody_bootstrap.py" "$operation" \
   --snapshot "$stage/source.tar" --snapshot-sha256 "$expected" --revision "$revision" \
   --routing "$public" --approval-receipt-public-key "$receipt_key"
 """
@@ -347,13 +356,13 @@ def prepare_runtime(temporary):
     return package
 
 
-def stage_and_provision(snapshot, expected, package, revision, public, receipt_key):
+def stage_and_provision(snapshot, expected, package, revision, public, receipt_key, *, operation='provision'):
     # Clean environment, literal programs, and separate positional data arguments.
     # No sudo command executes any checkout or user-temporary Python script.
     run('/usr/bin/sudo', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
         'SUDO_USER=' + pwd.getpwuid(os.getuid()).pw_name, '/bin/sh', '-c', ROOT_STAGE,
         'mangrove-custody-stage', snapshot, expected, package or '-', PACKAGE_SHA256,
-        revision, json.dumps(public), EXTRACT_APPROVED, RUNTIME_VERIFY, receipt_key)
+        revision, json.dumps(public), EXTRACT_APPROVED, RUNTIME_VERIFY, receipt_key, operation)
 
 
 def receipt_public_key(public):
@@ -520,6 +529,40 @@ def launch_human_approval(record):
         run('/bin/launchctl', 'kill', 'SIGUSR1', target)
 
 
+def review_code_update(record):
+    """Normal setup offers a reviewed code update without changing wallet policy."""
+    current = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
+    if current == record['revision'] and not (INSTALL / '.code-upgrade').exists():
+        return record
+    source_revision = clean_revision()
+    with tempfile.TemporaryDirectory(prefix='mangrove-custody-update-') as temporary:
+        snapshot = Path(temporary) / 'source.tar'
+        run('/usr/bin/git', '-C', ROOT, 'archive', '--format=tar', '--output', snapshot, source_revision)
+        with snapshot.open('rb') as stream:
+            expected = hashlib.file_digest(stream, 'sha256').hexdigest()
+        print('Protected wallet software update available.')
+        print('Installed revision:', record['revision'])
+        print('Reviewed revision:', source_revision)
+        print('Approved source SHA-256:', expected)
+        print('Custody and approval windows will restart. Wallets, keys, accounts, configuration,')
+        print('spending history and pending approvals stay in place. No payment is authorized.')
+        print('Changed custody dependencies require a separate reviewed runtime upgrade.')
+        if input('Type UPDATE to authorize this code update, or press Enter to keep the installed version: ').strip() != 'UPDATE':
+            if (INSTALL / '.code-upgrade').exists():
+                raise ValueError('The interrupted update remains pending independent recovery')
+            return record
+        try:
+            stage_and_provision(snapshot, expected, None, source_revision, record.get('routing', {}), '', operation='upgrade')
+        except Exception:
+            # Recovery restores old code, never private state. Reopen only if the
+            # root updater finished recovery and no partial journal remains.
+            run('/usr/bin/sudo', '-k')
+            if not (INSTALL / '.code-upgrade').exists():
+                launch_human_approval(protected_record())
+            raise
+    return protected_record()
+
+
 def human():
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Open guided setup in the independent human macOS Terminal, without sudo.')
@@ -527,7 +570,7 @@ def human():
     print('Continue only in your independent Terminal, never an AI-controlled/integrated terminal.')
     print('Installation does not restrict an already-open desktop coding client.')
     if INSTALL.exists() or INSTALL.is_symlink():
-        record = protected_record()
+        record = review_code_update(protected_record(allow_pending=True))
         print('Reusing the protected installation. Wallets, policy and usage are unchanged.')
     else:
         revision = clean_revision()
@@ -629,6 +672,24 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         RECORD.chmod(0o644)
 
 
+def upgrade(snapshot, source_revision, snapshot_sha256):
+    """Execute only from a hash-verified root-private staged source tree."""
+    if sys.platform != 'darwin' or os.geteuid() != 0 or not sys.stdin.isatty():
+        raise ValueError('Code update requires the independent human administrator terminal')
+    for path in (ROOT, Path(snapshot).parent):
+        owned(path, 0, private=True)
+    owned(snapshot, 0, private=True)
+    with Path(snapshot).open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != snapshot_sha256:
+            raise ValueError('Approved update source changed; no installed code was replaced')
+    record = protected_record(allow_pending=True)
+    operator = account(os.environ.get('SUDO_USER', ''))
+    if operator is None or operator.pw_uid != record.get('human_uid'):
+        raise ValueError('Code updates require the enrolled human administrator')
+    helper = module('custody_code_upgrade', ROOT / 'scripts/custody_upgrade.py')
+    helper.ProtectedUpgrade(INSTALL, ROOT, owned, run).apply(source_revision, snapshot_sha256)
+
+
 def resume():
     record = protected_record()
     connector = module('bootstrap_connector', TEMPLATE / 'scripts/connect-custody.py')
@@ -643,7 +704,8 @@ def resume():
         owned(workspace, agent.pw_uid, private=True)
         owned(marker, agent.pw_uid, private=True)
         if json.loads(marker.read_text()) != {'revision': record['revision']}:
-            raise ValueError('Workspace source differs; stop for an explicit upgrade. Existing data was preserved.')
+            helper = module('custody_workspace_upgrade', TEMPLATE / 'scripts/custody_upgrade.py')
+            helper.update_workspace(workspace, TEMPLATE, INSTALL / 'source-history', record['revision'], marker, owned)
     else:
         os.umask(0o077)
         shutil.copytree(TEMPLATE, workspace)
@@ -673,7 +735,7 @@ def resume():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['offer', 'human', 'provision', 'resume'])
+    parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'resume'])
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--snapshot-sha256')
@@ -687,6 +749,8 @@ def main():
             human()
         elif args.action == 'provision':
             provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key)
+        elif args.action == 'upgrade':
+            upgrade(args.snapshot, args.revision, args.snapshot_sha256)
         else:
             resume()
     except KeyboardInterrupt:

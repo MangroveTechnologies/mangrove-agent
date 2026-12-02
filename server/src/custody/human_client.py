@@ -95,6 +95,24 @@ class RemoteApprovals:
     def require_role(self):
         self.client.require_role()
 
+    def guided_status(self):
+        return self.client.call('guided_status', {})
+
+    def guided_select(self, wallet_address):
+        return self.client.call('guided_select', {'wallet_address': wallet_address})
+
+    def guided_balance(self):
+        return self.client.call('guided_balance', {})
+
+    def guided_plan(self, total_limit_micro_usd, funding_micro_usd):
+        return self.client.call('guided_plan', {'total_limit_micro_usd': total_limit_micro_usd, 'funding_micro_usd': funding_micro_usd})
+
+    def guided_approve(self, plan_id, review_digest):
+        return self.client.call('guided_approve', {'plan_id': plan_id, 'review_digest': review_digest})
+
+    def guided_retry(self, plan_id):
+        return self.client.call('guided_retry', {'plan_id': plan_id})
+
     def list_wallets(self):
         return [SimpleNamespace(**item) for item in self.client.call('list_wallets', {})]
 

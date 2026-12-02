@@ -34,6 +34,14 @@ class Broker:
         if operation == 'escrow_review_status':
             from src.custody.action_requests import ActionRequests
             return ActionRequests(self.policy).get_escrow(**arguments)
+        if operation in {'guided_setup_status', 'guided_setup_report'}:
+            from src.custody.guided_setup import GuidedSetup
+            guide = GuidedSetup(self.policy)
+            if operation == 'guided_setup_status' and not arguments:
+                return guide.status(agent=True)
+            if operation == 'guided_setup_report':
+                return guide.report(**arguments)
+            raise ValueError('Invalid guided setup inspection')
         if operation in {"propose_spending_limit", "spending_limit_status", "spending_request_status"}:
             from src.custody.spending_approvals import SpendingApprovals
             approvals = SpendingApprovals(self.policy)

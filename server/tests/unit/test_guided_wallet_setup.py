@@ -1,0 +1,207 @@
+"""Synthetic public plans; no wallets, custody private storage, or chain calls."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.services import batch_payment_service as batch
+from src.services import guided_wallet_setup as bridge
+
+ADDRESS = '0x' + '11' * 20
+
+
+@pytest.fixture
+def guided(monkeypatch, tmp_path):
+    snapshot = {'supported': True, 'selected_wallet': ADDRESS, 'chain_id': 84532,
+                'service_origin': 'https://example.com', 'plan': {
+                    'id': 'plan-1', 'state': 'funding_requested', 'deposit_id': None,
+                    'summary': {'wallet_address': ADDRESS, 'chain_id': 84532, 'service_origin': 'https://example.com',
+                                'total_limit_micro_usd': 25_000_000, 'funding_micro_usd': 5_123_456}}}
+    readiness = {'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved', 'network': 'eip155:84532',
+                 'payment_policy': 'configured', 'payment_schemes': ['batch'], 'limits': {'lifetime_micro_usd': 25_000_000}}
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'API_KEYS': ['synthetic'], 'unrelated_usage': 7, 'X402_SPEND_CAP_USD': 10}))
+    monkeypatch.setattr(bridge, '_config_path', lambda: config)
+    monkeypatch.setattr(bridge, 'status', lambda: copy.deepcopy(snapshot))
+    monkeypatch.setattr(bridge.wallet_setup, 'status', lambda _: readiness)
+    for key in ('X402_PAYER_WALLET', 'X402_SPEND_CAP_USD', 'X402_BATCH_ENABLED'):
+        monkeypatch.setattr(bridge.app_config, key, None)
+    report = Mock()
+    monkeypatch.setattr(bridge.client, 'call', report)
+    prepare = Mock(return_value={'state': 'approval_required', 'depositId': 'deposit-original'})
+    submit = Mock(return_value={'state': 'confirmed', 'transaction': '0x' + '22' * 32})
+    monkeypatch.setattr(batch, 'prepare_deposit', prepare)
+    monkeypatch.setattr(batch, 'submit_deposit', submit)
+    return snapshot, readiness, config, report, prepare, submit
+
+
+def test_exact_human_funding_prepares_but_does_not_submit(guided):
+    _, _, config, report, prepare, submit = guided
+    bridge.progress()
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456')
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared', 'deposit_id': 'deposit-original'})
+    submit.assert_not_called()
+    saved = json.loads(config.read_text())
+    assert saved['unrelated_usage'] == 7 and saved['API_KEYS'] == ['synthetic']
+    assert saved['X402_SPEND_CAP_USD'] == 25 and saved['X402_PAYER_WALLET'] == ADDRESS
+    assert config.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('state', ['draft', 'permissions_pending'])
+def test_unapproved_plan_never_prepares_or_mirrors_spending(guided, state):
+    snapshot, _, config, _, prepare, submit = guided
+    snapshot['plan']['state'] = state
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+    assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == 10
+
+
+@pytest.mark.parametrize('field,value', [('identity', 'policy_required'), ('wallet', 'backup_required'), ('payment_policy', 'policy_required')])
+def test_missing_protected_readiness_never_funds(guided, field, value):
+    _, readiness, _, _, prepare, submit = guided
+    readiness[field] = value
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_mismatched_approved_cap_refuses_mirroring_and_funding(guided):
+    _, readiness, config, _, prepare, _ = guided
+    readiness['limits']['lifetime_micro_usd'] += 1
+    bridge.progress()
+    prepare.assert_not_called()
+    assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == 10
+
+
+def test_zero_funding_never_prepares_a_default_deposit(guided):
+    snapshot, _, _, _, prepare, submit = guided
+    snapshot['plan']['summary']['funding_micro_usd'] = 0
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_only_exact_approved_original_deposit_is_submitted(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan'].update(state='funding_review', deposit_id='deposit-original',
+                            funding_request={'identifier': 'deposit-original', 'state': 'pending'})
+    bridge.progress()
+    submit.assert_not_called()
+    snapshot['plan']['funding_request']['state'] = 'approved'
+    bridge.progress()
+    submit.assert_called_once_with('deposit-original')
+    prepare.assert_not_called()
+    assert report.call_args.args[1]['phase'] == 'confirmed'
+    assert report.call_args.args[1]['deposit_id'] == 'deposit-original'
+
+
+def test_failed_submission_retains_original_id_and_public_uncertainty(guided):
+    snapshot, _, _, _, prepare, submit = guided
+    snapshot['plan'].update(state='funding_submitting', deposit_id='deposit-original',
+                            funding_request={'identifier': 'deposit-original', 'state': 'expired'})
+    submit.side_effect = RuntimeError('private upstream detail')
+    result = bridge.progress()
+    assert result['bridge_error'] == 'funding_recovery_pending'
+    assert result['plan']['deposit_id'] == 'deposit-original'
+    assert 'private upstream detail' not in str(result)
+    prepare.assert_not_called()
+
+
+def test_concurrent_poll_does_not_repeat_operations(guided):
+    with bridge._LOCK:
+        assert bridge.progress()['bridge_state'] == 'busy'
+    guided[4].assert_not_called()
+
+
+@pytest.mark.parametrize('mode', ['api-key', 'oauth'])
+def test_non_wallet_mode_never_contacts_custody(monkeypatch, mode):
+    monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', mode)
+    monkeypatch.setattr(bridge.client, 'call', lambda *_: pytest.fail('API key flow must not call custody'))
+    assert bridge.status() == {'supported': False}
+
+
+def test_guided_routes_keep_existing_api_key_dependency(monkeypatch):
+    from src.api.routes.wallet import router
+    from src.config import app_config
+    monkeypatch.setattr(app_config, 'AUTH_ENABLED', True)
+    monkeypatch.setattr(app_config, 'API_KEYS', 'synthetic-local-key')
+    monkeypatch.setattr(bridge, 'status', lambda: {'supported': True})
+    monkeypatch.setattr(bridge, 'progress', lambda: {'supported': True})
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        for method, path in [('get', '/wallet/guided-setup'), ('post', '/wallet/guided-setup/progress')]:
+            from src.shared.errors import AuthMissingApiKey
+            with pytest.raises(AuthMissingApiKey):
+                getattr(client, method)(path)
+            assert getattr(client, method)(path, headers={'X-API-Key': 'synthetic-local-key'}).status_code == 200
+
+
+def test_cli_guided_path_polls_without_wallet_or_escrow_prompts(monkeypatch):
+    spec = importlib.util.spec_from_file_location('guided_setup_cli', Path(__file__).resolve().parents[3] / 'scripts/setup_support.py')
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    config = {'MANGROVE_ACCESS_MODE': 'x402', 'CUSTODY_SOCKET': '/synthetic/socket'}
+    calls = []
+    progress_states = iter(['needs_review', 'ready'])
+    def request(cfg, path, payload=None, **kwargs):
+        calls.append(path)
+        state = next(progress_states) if path.endswith('/progress') else 'ready'
+        return {'supported': True, 'settings_synced': True, 'plan': {'state': state}}
+    monkeypatch.setattr(setup.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(setup, 'request', request)
+    monkeypatch.setattr(setup, 'read_config', lambda: config)
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'choose', lambda *_: pytest.fail('Guided setup must not prompt twice'))
+    setup.onboard(config)
+    setup.finish_onboarding(config)
+    setup.setup_escrow({**config, 'X402_BATCH_ENABLED': True})
+    assert '/api/v1/agent/wallet/guided-setup/progress' in calls
+    assert all('guided-setup' in path for path in calls)
+
+
+def test_unsupported_custody_preserves_legacy_flow(monkeypatch):
+    monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', 'x402')
+    monkeypatch.setattr(bridge.client, 'configured', lambda: True)
+    monkeypatch.setattr(bridge.client, 'call', Mock(side_effect=bridge.client.CustodyRefused('unsupported')))
+    assert bridge.status() == {'supported': False}
+
+
+def test_config_symlink_never_replaced(guided, tmp_path, monkeypatch):
+    target = tmp_path / 'target.json'
+    target.write_text('{}')
+    link = tmp_path / 'symlink.json'
+    link.symlink_to(target)
+    monkeypatch.setattr(bridge, '_config_path', lambda: link)
+    with pytest.raises(bridge.SigningError):
+        bridge.progress()
+    assert target.read_text() == '{}'
+    guided[4].assert_not_called()
+
+
+def test_reapproved_renewal_must_keep_original_deposit(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['deposit_id'] = 'deposit-original'
+    bridge.progress()
+    assert report.call_args.args[1]['deposit_id'] == 'deposit-original'
+    report.reset_mock()
+    prepare.return_value = {'depositId': 'replacement-not-authorized'}
+    result = bridge.progress()
+    assert result['bridge_error'] == 'funding_prepare_unavailable'
+    report.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_submission_phase_must_be_durable_before_signing(guided):
+    snapshot, _, _, report, _, submit = guided
+    snapshot['plan'].update(state='funding_review', deposit_id='deposit-original',
+                            funding_request={'identifier': 'deposit-original', 'state': 'approved'})
+    report.side_effect = bridge.SigningError('unavailable')
+    assert bridge.progress()['bridge_error'] == 'funding_recovery_pending'
+    submit.assert_not_called()

@@ -25,6 +25,68 @@ from src.custody.transport import MAX_FRAME, _unique_object
 NETWORKS = {'Base Sepolia (test funds)': ('testnet', 84532), 'Base Mainnet (real funds)': ('mainnet', 8453)}
 
 
+def optional_amount(value):
+    """Unavailable balances are never presented as zero."""
+    return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
+
+
+def allowance_summary(snapshot):
+    limits = snapshot.get('limits') or {}
+    return '\n'.join([
+        'Current total allowance: ' + optional_amount(limits.get('total_micro_usd')),
+        'Already used: ' + optional_amount(limits.get('used_micro_usd')),
+        'Remaining allowance: ' + optional_amount(limits.get('remaining_micro_usd')),
+        'Per-payment safety limit: ' + optional_amount(limits.get('max_payment_micro_usd')) + ' (kept unchanged)',
+        '', 'Your new total includes previous spending. Increasing it does not move any funds.',
+    ])
+
+
+def funding_summary(snapshot):
+    balance = snapshot.get('balance') or {}
+    verified = balance.get('state') == 'verified'
+    return '\n'.join([
+        'Selected wallet balance: ' + optional_amount(balance.get('wallet_micro_usd') if verified else None),
+        'Unclaimed escrow on chain: ' + optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None),
+        '', 'On-chain escrow is not a promise of available tool credit; reserved or unsettled payments may still use it.',
+        'Funding transfers USDC from this wallet into its payment escrow.',
+        'It needs a separate approval of the exact amount, network and recipient.',
+        'Minimum new deposit: 5 USDC. Enter 0 to skip funding.',
+    ])
+
+
+def guided_review_summary(plan, *, include_next_steps=True):
+    terms = plan['summary']
+    lines = [
+        'Wallet: ' + terms['wallet_address'],
+        'Network: ' + ('Base Sepolia (test funds)' if terms['chain_id'] == 84532 else 'Base Mainnet (real funds)'),
+        'Service: ' + terms['service_origin'],
+        'Allowed recipient: ' + terms['payee'],
+        '', '1. Spending permission',
+        'New total allowance: ' + amount(terms['total_limit_micro_usd']),
+        'Already used: ' + amount(terms['used_micro_usd']),
+        'Remaining under this allowance: ' + amount(terms['remaining_micro_usd']),
+        'Per-payment safety limit: ' + amount(terms['max_payment_micro_usd']) + ' (unchanged)',
+        '', '2. Separate escrow funding',
+        'Requested deposit: ' + amount(terms['funding_micro_usd']),
+        'Withdrawal waiting period: ' + str(terms['withdraw_delay_seconds']) + ' seconds',
+    ]
+    if include_next_steps:
+        lines += ['', 'Approve the allowance first. This does not transfer funds.',
+        'If funding is requested, review and approve the exact deposit separately before submission.',
+        ]
+    lines += ['Previous spending and existing payment checks remain in force.']
+    return '\n'.join(lines)
+
+
+def guided_context_actions(record):
+    """Only actionable states get decision controls; displaying never approves."""
+    if record.get('state') == 'pending':
+        return ('approve', 'reject')
+    if record.get('state') == 'approved_pending_sync' and record.get('delivery_status') == 'needs_review':
+        return ('retry',)
+    return ()
+
+
 class DesktopVisibility:
     """Hide on close; reveal only new pending work, never approve it."""
     def __init__(self, window, clear_private):
@@ -272,7 +334,7 @@ def open_screen(controller):
     controller.require_role()
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import messagebox, ttk
         root = tk.Tk()
     except (ImportError, RuntimeError) as error:
         raise RuntimeError('A supported independent native desktop session is required.') from error
@@ -335,7 +397,7 @@ def open_screen(controller):
             result = action()
         except Exception:
             # Neither wallet secrets nor arbitrary network error bodies reach UI/logs.
-            status.set('Wallet action did not return a confirmed result. Refresh the wallet list before trying again; it may already have completed. No automatic retry was made.'
+            status.set('Wallet action did not return a confirmed result. Check the wallet list after it reloads before trying again; it may already have completed. No automatic retry was made.'
                        if uncertain_wallet else 'Action refused or incomplete. Refresh its original request before retrying; no automatic retry was made.')
             messagebox.showerror('Action not completed', status.get(), parent=root)
             return None
@@ -391,12 +453,21 @@ def open_screen(controller):
     wallet_list.heading('backup', text='Backup')
     wallet_list.column('#0', width=440)
 
-    def refresh_wallets():
-        entries = controller.list_wallets()
+    wallet_cache = []
+    wallet_refresh_hooks = []
+    def refresh_wallets(entries=None):
+        if entries is None:
+            entries = controller.list_wallets()
+        selected = wallet_list.selection()
+        wallet_cache[:] = entries
         wallet_list.delete(*wallet_list.get_children())
         for item in entries:
             wallet_list.insert('', 'end', iid=item.address, text=item.address,
                                values=(item.network, 'Confirmed' if item.backup_confirmed_at else 'Required'))
+        if selected and wallet_list.exists(selected[0]):
+            wallet_list.selection_set(selected[0])
+        for hook in wallet_refresh_hooks:
+            hook()
 
     def selected_wallet():
         selected = wallet_list.selection()
@@ -409,6 +480,8 @@ def open_screen(controller):
             address = perform(lambda: controller.create_wallet(network.get()), 'Wallet created. Save and confirm its backup separately.', uncertain_wallet=True)
             if address:
                 perform(refresh_wallets, 'Wallet created. Save and confirm its backup separately.')
+                if wallet_list.exists(address):
+                    wallet_list.selection_set(address)
 
     def import_wallet():
         dialog = tk.Toplevel(root)
@@ -438,6 +511,8 @@ def open_screen(controller):
                 del secret
             if address:
                 perform(refresh_wallets, 'Wallet imported; spending approval remains separate.')
+                if wallet_list.exists(address):
+                    wallet_list.selection_set(address)
         ttk.Button(dialog, text='Import wallet', command=submit).pack(pady=12)
         entry.focus_set()
 
@@ -460,7 +535,7 @@ def open_screen(controller):
         for event in ('<<Copy>>', '<Control-c>', '<Command-c>'):
             box.bind(event, lambda _event: 'break')
         del secret
-        ttk.Label(dialog, text='Save this outside the agent. Closing this window does not confirm backup.', padding=12).pack()
+        ttk.Label(dialog, text='Clipboard copying is disabled. Save this outside the agent, then confirm backup separately.', padding=12).pack()
         def close():
             box.configure(state='normal')
             box.delete('1.0', 'end')
@@ -481,6 +556,7 @@ def open_screen(controller):
     wallet_actions.grid(row=2, column=0, sticky='ew')
     wallet_mutation_busy = [False]
     mutation_buttons = []
+    wallet_action_buttons = {}
     def wallet_mutation(action):
         if wallet_mutation_busy[0]:
             return
@@ -493,237 +569,478 @@ def open_screen(controller):
             wallet_mutation_busy[0] = False
             for button in mutation_buttons:
                 button.configure(state='normal')
-    for index, (label, action) in enumerate([('Refresh', lambda: perform(refresh_wallets)), ('Create wallet', create_wallet), ('Import wallet', import_wallet),
+    for index, (label, action) in enumerate([('Create wallet', create_wallet), ('Import wallet', import_wallet),
                           ('Show backup', backup_wallet), ('Confirm backup', confirm_backup)]):
         mutation = label in {'Create wallet', 'Import wallet'}
         command = (lambda target=action: wallet_mutation(target)) if mutation else action
         button = action_button(wallet_actions, index, text=label, command=command)
+        wallet_action_buttons[label] = button
         if mutation:
             mutation_buttons.append(button)
-
-    spending_tab = ttk.Frame(tabs, padding=12)
-    tabs.add(spending_tab, text='Spending permissions')
-    spending_tab.columnconfigure(0, weight=1)
-    spending_tab.rowconfigure(2, weight=1)
-    spending_tab.rowconfigure(3, weight=2)
-    note(spending_tab, text='Chat can request a change. Only your independent approval can authorize it.\n'
-              'For a new wallet, select it in Wallets and backups, then review its initial permissions below.').grid(row=0, column=0, sticky='ew')
-    enrollment = ttk.Frame(spending_tab)
-    enrollment.grid(row=1, column=0, sticky='ew', pady=6)
-    enrollment.columnconfigure(2, weight=1)
-    per_payment = tk.StringVar(value='1')
-    lifetime = tk.StringVar(value='10')
-    ttk.Label(enrollment, text='Maximum per payment (USDC)').grid(row=0, column=0, sticky='w')
-    ttk.Entry(enrollment, textvariable=per_payment, width=10).grid(row=0, column=1, padx=4, pady=2)
-    ttk.Label(enrollment, text='Total allowance (USDC)').grid(row=1, column=0, sticky='w')
-    ttk.Entry(enrollment, textvariable=lifetime, width=10).grid(row=1, column=1, padx=4, pady=2)
-
-    def enroll():
-        def review():
-            address = selected_wallet()
-            single, total = parse_amount(per_payment.get()), parse_amount(lifetime.get())
-            return address, single, total, controller.enrollment_review(address, single, total)
-        result = perform(review, 'Review the initial wallet permissions. No spending is enabled yet.')
-        if not result:
-            return
-        address, single, total, terms = result
-        explanation = 'Enable payments only within these exact terms?\n\n' + enrollment_summary(terms)
-        if messagebox.askyesno('Approve initial wallet permissions', explanation, parent=root):
-            approved = perform(lambda: controller.enrollment_approve(terms['review_digest'], address, single, total),
-                               'Initial permission approval recorded. Check synchronization before paying.')
-            if approved:
-                perform(refresh_requests, 'Review the approval state below. No escrow was funded.')
-    ttk.Button(enrollment, text='Review initial permissions', command=enroll).grid(row=0, column=2, rowspan=2, sticky='e', padx=4)
-    requests = request_list(spending_tab, 2, columns=('state',), show='tree headings', height=3)
-    requests.heading('#0', text='Approval request')
-    requests.heading('state', text='State')
-    requests.column('#0', width=600)
-    details = text_panel(spending_tab, 3)
-    reviewed = {}
-
-    def refresh_requests(entries=None):
-        if entries is None:
-            entries = controller.spending.list_requests()
-        requests.delete(*requests.get_children())
-        reviewed.clear()
-        show_text(details, 'Select a request to review exact terms.' if entries else 'No spending requests yet. Review initial permissions above, or request a limit change in chat.')
-        for item in entries:
-            requests.insert('', 'end', iid=item['approval_id'], text=item['approval_id'], values=(item['state'],))
-
-    def select_request(_event=None):
-        selected = requests.selection()
-        if len(selected) != 1:
-            return
-        record = perform(lambda: controller.spending.review(selected[0]), 'Review the exact request. No permission has changed.')
-        if record:
-            reviewed.clear()
-            reviewed.update(record)
-            show_text(details, spending_summary(record))
-    requests.bind('<<TreeviewSelect>>', select_request)
-
-    def decide(approved):
-        if not reviewed or reviewed['state'] != 'pending':
-            status.set('Select a pending request and review it first.')
-            return
-        request_id, revision = reviewed['approval_id'], reviewed['revision']
-        verb = 'Approve' if approved else 'Reject'
-        if messagebox.askyesno(verb + ' exact request', verb + ' this exact spending request?\n\n' + spending_summary(reviewed), parent=root):
-            operation = controller.spending.approve if approved else controller.spending.reject
-            result = perform(lambda: operation(request_id, revision), 'Request recorded. Check its state before using the new allowance.')
-            if result:
-                perform(refresh_requests, 'Approval state: ' + result['state'] + '. No escrow deposit was requested.')
-
-    def synchronize():
-        if not reviewed or reviewed['state'] != 'approved_pending_sync':
-            status.set('Select an approved request waiting for synchronization.')
-            return
-        request_id = reviewed['approval_id']
-        result = perform(lambda: controller.spending.sync(request_id), 'Original approval synchronization attempted.')
-        if result:
-            perform(refresh_requests, 'Approval state: ' + result['state'] + '. No budget or operation identity was reset.')
-    buttons = ttk.Frame(spending_tab)
-    buttons.grid(row=4, column=0, sticky='ew')
-    for index, (label, action) in enumerate([('Refresh', lambda: perform(refresh_requests)), ('Approve exact change', lambda: decide(True)),
-                          ('Reject', lambda: decide(False)), ('Retry original synchronization', synchronize)]):
-        action_button(buttons, index, text=label, command=action)
-
-    escrow_tab = ttk.Frame(tabs, padding=12)
-    tabs.add(escrow_tab, text='Escrow funding')
-    escrow_tab.columnconfigure(0, weight=1)
-    escrow_tab.rowconfigure(1, weight=1)
-    escrow_tab.rowconfigure(2, weight=2)
-    note(escrow_tab, text='Funding moves funds and needs its own approval. Increasing a spending limit never approves a deposit.').grid(row=0, column=0, sticky='ew')
-    escrow_queue = request_list(escrow_tab, 1, columns=('state',), show='tree headings', height=3)
-    escrow_queue.heading('#0', text='Prepared escrow request')
-    escrow_queue.heading('state', text='State')
-    escrow_queue.column('#0', width=600)
-    queued_escrow = {}
-    selected_escrow = []
-    escrow_details = text_panel(escrow_tab, 2)
-    escrow_review = []
-    def refresh_escrow(entries):
-        escrow_queue.delete(*escrow_queue.get_children())
-        queued_escrow.clear()
-        selected_escrow.clear()
-        show_text(escrow_details, 'Select a deposit request to review it.' if entries else 'No funding requests yet. Prepared deposits from setup appear here for separate approval.')
-        for item in entries:
-            queued_escrow[item['identifier']] = item
-            escrow_queue.insert('', 'end', iid=item['identifier'], text=item['identifier'], values=(item['state'],))
-    def select_escrow(_event=None):
-        selection = escrow_queue.selection()
-        if len(selection) != 1:
-            return
-        record = queued_escrow[selection[0]]
-        selected_escrow[:] = [record]
-        escrow_review.clear()
-        show_text(escrow_details, 'State: ' + record['state'] + '\nRequest digest: ' + record['revision']
-                  + '\n\n' + escrow_summary(record['request']))
-    escrow_queue.bind('<<TreeviewSelect>>', select_escrow)
-    def load_escrow():
-        name = filedialog.askopenfilename(parent=root, title='Select the original prepared escrow request', filetypes=[('JSON requests', '*.json')])
-        if not name:
-            return
-        escrow_review.clear()
-        selected_escrow.clear()
-        show_text(escrow_details, '')
-        result = perform(lambda: controller.load_escrow(Path(name)), 'Review the exact escrow request below.')
-        if result:
-            escrow_review.append(result)
-            show_text(escrow_details, 'Request digest: ' + result.revision + '\n\n' + json.dumps(json.loads(result.request_json), indent=2, sort_keys=True, ensure_ascii=True)
-                      + '\n\nApproval lasts ten minutes. This screen does not sign, submit or repeat a deposit.')
-    def approve_escrow():
-        if selected_escrow:
-            record = selected_escrow[0]
-            if record['state'] != 'pending':
-                status.set('Select a pending escrow request first.')
-                return
-            if messagebox.askyesno('Approve exact escrow deposit', 'Approve the exact deposit currently displayed?\n\nRequest: '
-                                   + record['revision'] + '\nThis is separate from spending permission.', parent=root):
-                result = perform(lambda: controller.approve_escrow_request(record['identifier'], record['revision']),
-                                 'Exact deposit approved. The agent can resume this original request; no duplicate deposit is needed.')
-                if result:
-                    selected_escrow.clear()
-                    show_text(escrow_details, 'Exact deposit approval recorded. No transaction was sent by this screen.')
-            return
-        if not escrow_review:
-            status.set('Load and review the original deposit request first.')
-            return
-        reviewed_escrow = escrow_review[0]
-        if messagebox.askyesno('Approve exact escrow deposit', 'Approve the exact deposit currently displayed?\n\nRequest: ' + reviewed_escrow.revision + '\nNo spending-limit change is included.', parent=root):
-            approved = perform(lambda: controller.approve_escrow(reviewed_escrow), 'Exact escrow deposit approved for ten minutes. No funds were signed or sent by this screen.')
-            if approved:
-                escrow_review.clear()
-                show_text(escrow_details, 'Approval recorded. Resume the original deposit operation; do not prepare another deposit.')
-    escrow_buttons = ttk.Frame(escrow_tab)
-    escrow_buttons.grid(row=3, column=0, sticky='ew')
-    action_button(escrow_buttons, 0, text='Review prepared deposit', command=load_escrow)
-    action_button(escrow_buttons, 1, text='Approve exact deposit', command=approve_escrow)
-    if getattr(controller, 'desktop_remote', False):
-        def reject_escrow():
-            if not selected_escrow or selected_escrow[0]['state'] != 'pending':
-                status.set('Select a pending escrow request first.')
-                return
-            record = selected_escrow[0]
-            if messagebox.askyesno('Reject escrow deposit', 'Reject this exact prepared deposit?\n\n' + record['revision'], parent=root):
-                result = perform(lambda: controller.reject_escrow_request(record['identifier'], record['revision']),
-                                 'Escrow request rejected. No funds were moved.')
-                if result:
-                    selected_escrow.clear()
-                    show_text(escrow_details, 'Escrow request rejected. No funds were moved.')
-        action_button(escrow_buttons, 2, text='Reject deposit', command=reject_escrow)
-        action_button(escrow_buttons, 3, text='Retry audit synchronization',
-                      command=lambda: perform(controller.audit_retry, 'Retrying original local audit records; no wallet action was repeated.'))
-    perform(refresh_wallets)
-    perform(refresh_requests, 'Ready for independent human review. No payments have been authorized by opening this screen.')
-    if getattr(controller, 'desktop_remote', False):
-        # Network/IPC work stays off the Tk thread. Custody owns durable receipt
-        # retries; displaying or reopening this window grants no permission.
-        outcomes = queue.Queue(maxsize=1)
-        in_progress = [False]
-        last_snapshot = [None]
-        last_escrow_snapshot = [None]
-        def poll_worker():
-            try:
-                entries = controller.spending.list_requests()
-                try:
-                    audit_status = controller.audit_poll()
-                except Exception:
-                    audit_status = None
-                escrow_entries = controller.list_escrow_requests()
-                outcomes.put((entries, escrow_entries, audit_status))
-            except Exception:
-                outcomes.put((None, None, None))
-        def poll():
-            if not in_progress[0]:
-                in_progress[0] = True
-                threading.Thread(target=poll_worker, daemon=True).start()
-            try:
-                entries, escrow_entries, audit_state = outcomes.get_nowait()
-            except queue.Empty:
-                root.after(200, poll)
-                return
-            in_progress[0] = False
-            if entries is None:
-                status.set('Custody connection unavailable. Existing approvals remain unchanged; reconnecting automatically.')
+    def contextual_wallet_actions(_event=None):
+        selected = wallet_list.selection()
+        wallet = next((item for item in wallet_cache if selected and item.address == selected[0]), None)
+        for label, visible in [('Show backup', wallet is not None),
+                               ('Confirm backup', wallet is not None and not wallet.backup_confirmed_at)]:
+            if visible:
+                wallet_action_buttons[label].grid()
             else:
-                snapshot = [(item['approval_id'], item['state'], item['revision'], item.get('delivery_status')) for item in entries]
-                if snapshot != last_snapshot[0]:
-                    refresh_requests(entries)
-                    last_snapshot[0] = snapshot
-                    status.set('Approval requests refreshed automatically. Select a pending request to review it.')
-                escrow_snapshot = [(item['identifier'], item['state'], item['revision']) for item in escrow_entries]
-                if escrow_snapshot != last_escrow_snapshot[0]:
-                    refresh_escrow(escrow_entries)
-                    last_escrow_snapshot[0] = escrow_snapshot
-                visibility.observe(entries, escrow_entries)
-                if any(item.get('delivery_status') == 'needs_review' for item in entries):
-                    status.set('An approved change still needs synchronization. Its previous limit remains active; use Retry original synchronization.')
-                elif audit_state and audit_state.get('counts', {}).get('needs_review', 0):
-                    status.set('Local approval history is saved. Some audit deliveries need review; use Retry audit synchronization.')
-                elif audit_state is None or audit_state.get('counts', {}).get('pending', 0):
-                    status.set('Local approval history is saved. Server audit synchronization is pending; retrying automatically.')
-            root.after(5000, poll)
-        root.after(1000, poll)
+                wallet_action_buttons[label].grid_remove()
+    wallet_list.bind('<<TreeviewSelect>>', contextual_wallet_actions)
+    wallet_refresh_hooks.append(contextual_wallet_actions)
+
+    payments_tab = ttk.Frame(tabs, padding=12)
+    tabs.add(payments_tab, text='Payments')
+    payments_tab.columnconfigure(0, weight=1)
+    payments_tab.rowconfigure(2, weight=1)
+    tabs.select(payments_tab)
+    step_title = tk.StringVar(value='1 of 5 - Choose a payment wallet')
+    note(payments_tab, textvariable=step_title, font=('TkDefaultFont', 14, 'bold')).grid(row=0, column=0, sticky='ew', pady=(0, 8))
+    form = ttk.Frame(payments_tab)
+    form.grid(row=1, column=0, sticky='ew')
+    form.columnconfigure(1, weight=1)
+    wallet_choice = tk.StringVar()
+    total_choice = tk.StringVar(value='10')
+    funding_choice = tk.StringVar(value='0')
+    wallet_picker = ttk.Combobox(form, textvariable=wallet_choice, state='readonly', width=48)
+    input_label = ttk.Label(form)
+    amount_entry = ttk.Entry(form, width=18)
+    manage_button = ttk.Button(form, text='Create, import or back up a wallet', command=lambda: tabs.select(wallet_tab))
+    guide_details = text_panel(payments_tab, 2)
+    notice = ttk.Frame(payments_tab)
+    notice.grid(row=3, column=0, sticky='ew')
+    notice.columnconfigure(0, weight=1)
+    notice_text = tk.StringVar()
+    note(notice, textvariable=notice_text).grid(row=0, column=0, sticky='ew')
+    footer = ttk.Frame(payments_tab)
+    footer.grid(row=4, column=0, sticky='ew')
+    footer.columnconfigure(0, weight=1)
+    footer.columnconfigure(1, weight=1)
+    back_button = ttk.Button(footer)
+    primary_button = ttk.Button(footer)
+    alternate_button = ttk.Button(footer)
+    back_button.grid(row=0, column=0, sticky='ew', padx=3, pady=3)
+    primary_button.grid(row=0, column=1, sticky='ew', padx=3, pady=3)
+    alternate_button.grid(row=1, column=1, sticky='ew', padx=3, pady=3)
+    pending_button = ttk.Button(notice, text='Review pending request')
+    audit_retry_button = ttk.Button(notice, text='Retry audit delivery')
+    guide = {'stage': 'wallet', 'snapshot': None, 'pending': None, 'busy': False,
+             'generation': 0, 'pending_spending': [], 'pending_escrow': []}
+    jobs = queue.Queue()
+    guided_available = callable(getattr(controller, 'guided_status', None))
+
+    def wallet_options():
+        chain = (guide['snapshot'] or {}).get('chain_id')
+        labels = [item.address + ' - ' + item.network + (' - backup required' if not item.backup_confirmed_at else '')
+                  for item in wallet_cache if getattr(item, 'chain', 'evm') == 'evm'
+                  and (chain is None or getattr(item, 'chain_id', chain) == chain)]
+        wallet_picker.configure(values=labels)
+        selected = (guide['snapshot'] or {}).get('selected_wallet')
+        current = wallet_choice.get().split(' - ', 1)[0]
+        address = current if any(label.startswith(current + ' - ') for label in labels) else selected
+        match = next((label for label in labels if label.startswith(str(address) + ' - ')), None)
+        wallet_choice.set(match or (labels[0] if len(labels) == 1 else ''))
+    wallet_refresh_hooks.append(wallet_options)
+
+    def action(label, callback, enabled=True):
+        primary_button.configure(text=label, command=callback, state='normal' if enabled and not guide['busy'] else 'disabled')
+        primary_button.grid()
+
+    def back(label, callback):
+        back_button.configure(text=label, command=callback, state='disabled' if guide['busy'] else 'normal')
+        back_button.grid()
+
+    def set_stage(stage):
+        guide['stage'] = stage
+        guide['pending'] = None
+        render_guide()
+
+    def task(function, completed, label):
+        if guide['busy']:
+            return
+        guide['busy'] = True
+        guide['generation'] += 1
+        status.set(label)
+        render_guide()
+        def run():
+            try:
+                jobs.put((completed, function(), None))
+            except Exception:
+                # Never reflect secret-bearing exceptions or provider payloads.
+                jobs.put((completed, None, 'The action did not return a confirmed result. Its original request is preserved; check the updated status before trying again.'))
+        threading.Thread(target=run, daemon=True).start()
+
+    def apply_snapshot(snapshot, stage=None):
+        old_wallet = (guide['snapshot'] or {}).get('selected_wallet')
+        first = guide['snapshot'] is None
+        guide['snapshot'] = snapshot
+        selected = snapshot.get('selected_wallet')
+        if first or selected != old_wallet:
+            current = (snapshot.get('limits') or {}).get('total_micro_usd')
+            total_choice.set(amount(current).split(' ')[0] if type(current) is int and current > 0 else '10')
+            funding_choice.set('0')
+        wallet_options()
+        plan = snapshot.get('plan')
+        if stage:
+            guide['stage'] = stage
+            guide['pending'] = None
+        elif guide['pending'] is None and plan and (first or guide['stage'] in {'review', 'ready'}):
+            guide['stage'] = 'ready' if plan['state'] == 'ready' else 'review'
+        render_guide()
+
+    def choose_wallet():
+        address = wallet_choice.get().split(' - ', 1)[0]
+        item = next((item for item in wallet_cache if item.address == address), None)
+        if not item:
+            status.set('Choose a wallet, or create/import one first.')
+            return
+        if not item.backup_confirmed_at:
+            status.set('Save and confirm this wallet backup before enabling payments.')
+            wallet_list.selection_set(item.address)
+            tabs.select(wallet_tab)
+            return
+        task(lambda: controller.guided_select(address), lambda result: apply_snapshot(result, 'allowance'),
+             'Selecting this wallet for the payment guide. No payment is authorized.')
+
+    def choose_allowance():
+        try:
+            proposed = parse_amount(total_choice.get())
+            used = ((guide['snapshot'] or {}).get('limits') or {}).get('used_micro_usd')
+            if type(used) is int and proposed < used:
+                raise ValueError
+        except ValueError:
+            status.set('Enter an exact total allowance that includes the amount already used.')
+            return
+        task(controller.guided_balance, lambda result: apply_snapshot(result, 'funding'),
+             'Checking this wallet and its on-chain escrow balance. No funds are moved.')
+
+    def prepare_review():
+        try:
+            total, funding = parse_amount(total_choice.get()), parse_amount(funding_choice.get())
+        except ValueError:
+            status.set('Enter exact nonnegative USDC amounts with at most six decimal places.')
+            return
+        balance = ((guide['snapshot'] or {}).get('balance') or {})
+        if funding and funding < 5_000_000:
+            status.set('Enter at least 5 USDC to fund escrow, or 0 to skip funding.')
+            return
+        if funding and (balance.get('state') != 'verified' or type(balance.get('wallet_micro_usd')) is not int):
+            status.set('Wallet balance is unavailable. Go back to allowance and continue to check it again, or enter 0 to skip funding.')
+            return
+        if funding > (balance.get('wallet_micro_usd') or 0):
+            status.set('The deposit exceeds this wallet balance. Enter a smaller amount, or 0 to skip funding.')
+            return
+        task(lambda: controller.guided_plan(total, funding), lambda result: apply_snapshot(result, 'review'),
+             'Preparing your review. This does not approve spending or transfer funds.')
+
+    def approve_plan():
+        plan = (guide['snapshot'] or {}).get('plan')
+        if not plan or plan['state'] != 'draft':
+            return
+        current = ((guide['snapshot'] or {}).get('limits') or {}).get('total_micro_usd')
+        unchanged = current == plan['summary']['total_limit_micro_usd']
+        title = 'Continue with this allowance' if unchanged else 'Approve spending permission'
+        explanation = ('The allowance is unchanged. Continue to prepare funding for separate review?\n\n' if unchanged else '') + guided_review_summary(plan)
+        if messagebox.askyesno(title, explanation, parent=root):
+            identifier, revision = plan['id'], plan['review_digest']
+            task(lambda: controller.guided_approve(identifier, revision), apply_snapshot,
+                 'Recording your spending approval. Any deposit still needs its own separate approval.')
+
+    def approve_plan_funding():
+        plan = (guide['snapshot'] or {}).get('plan')
+        request = plan.get('funding_request') if plan else None
+        if not request or request['state'] != 'pending':
+            return
+        exact = escrow_summary(request['request'])
+        if messagebox.askyesno('Approve this exact deposit', exact, parent=root):
+            identifier, revision = request['identifier'], request['revision']
+            def approve_and_status():
+                controller.approve_escrow_request(identifier, revision)
+                return controller.guided_status()
+            task(approve_and_status, apply_snapshot,
+                 'Exact funding approval recorded. Waiting for submission and independent chain confirmation.')
+
+    def decline_plan_funding():
+        plan = (guide['snapshot'] or {}).get('plan')
+        request = plan.get('funding_request') if plan else None
+        if not request or request['state'] != 'pending':
+            return
+        if messagebox.askyesno('Decline funding', 'Decline this exact deposit? No funds will be submitted through this request.', parent=root):
+            identifier, revision = request['identifier'], request['revision']
+            def decline_and_status():
+                controller.reject_escrow_request(identifier, revision)
+                return controller.guided_status()
+            task(decline_and_status, apply_snapshot, 'Recording the funding decision. The allowance approval remains separate.')
+
+    def show_pending(kind, record):
+        guide['pending'] = (kind, record)
+        guide['stage'] = 'request'
+        tabs.select(payments_tab)
+        if kind == 'spending':
+            task(lambda: controller.spending.review(record['approval_id']),
+                 lambda full: finish_pending(kind, full), 'Loading the exact spending request for your review.')
+        else:
+            render_guide()
+
+    def finish_pending(kind, record):
+        guide['pending'] = (kind, record)
+        guide['stage'] = 'request'
+        render_guide()
+
+    def review_next():
+        spending = guide['pending_spending']
+        escrow = guide['pending_escrow']
+        if spending:
+            show_pending('spending', spending[0])
+        elif escrow:
+            show_pending('escrow', escrow[0])
+
+    pending_button.configure(command=review_next)
+
+    def decide_pending(approved):
+        current = guide['pending']
+        if not current:
+            return
+        kind, record = current
+        if record['state'] != 'pending':
+            return
+        summary = spending_summary(record) if kind == 'spending' else escrow_summary(record['request'])
+        verb = 'Approve' if approved else 'Decline'
+        if not messagebox.askyesno(verb + ' exact request', verb + ' this exact request?\n\n' + summary, parent=root):
+            return
+        if kind == 'spending':
+            operation = controller.spending.approve if approved else controller.spending.reject
+            identifier = record['approval_id']
+        else:
+            operation = controller.approve_escrow_request if approved else controller.reject_escrow_request
+            identifier = record['identifier']
+        task(lambda: operation(identifier, record['revision']), lambda result: finish_pending(kind, result),
+             'Recording this exact decision. No unrelated approval is included.')
+
+    def retry_pending():
+        current = guide['pending']
+        if current and current[0] == 'spending' and current[1].get('delivery_status') == 'needs_review':
+            identifier = current[1]['approval_id']
+            task(lambda: controller.spending.sync(identifier), lambda result: finish_pending('spending', result),
+                 'Retrying the original approved receipt; previous spending is preserved.')
+
+    def retry_plan():
+        snapshot = guide['snapshot'] or {}
+        identifier = (snapshot.get('plan') or {}).get('id')
+        if identifier:
+            task(lambda: controller.guided_retry(identifier), apply_snapshot,
+                 'Resuming the original setup with its existing approval and deposit identities.')
+
+    def render_guide():
+        stage, snapshot = guide['stage'], guide['snapshot'] or {}
+        for widget in (wallet_picker, input_label, amount_entry, manage_button):
+            widget.grid_remove()
+        for button in (back_button, primary_button, alternate_button):
+            button.grid_remove()
+        pending = guide['pending']
+        if pending:
+            kind, record = pending
+            step_title.set('Review a requested change' if kind == 'spending' else 'Review exact escrow funding')
+            show_text(guide_details, spending_summary(record) if kind == 'spending' else escrow_summary(record['request']))
+            back('Back to payment guide', lambda: set_stage('wallet'))
+            actions = guided_context_actions(record)
+            if 'approve' in actions:
+                action('Approve exact change' if kind == 'spending' else 'Approve exact deposit', lambda: decide_pending(True))
+                alternate_button.configure(text='Decline request', command=lambda: decide_pending(False),
+                                           state='disabled' if guide['busy'] else 'normal')
+                alternate_button.grid()
+            elif 'retry' in actions:
+                action('Retry original approval', retry_pending)
+            elif record['state'] in {'active', 'approved', 'rejected', 'expired', 'superseded'}:
+                action('Return to payment guide', lambda: set_stage('wallet'))
+            return
+        if stage == 'wallet':
+            step_title.set('1 of 5 - Choose a payment wallet')
+            input_label.configure(text='Wallet')
+            input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            wallet_picker.grid(row=0, column=1, sticky='ew', pady=4)
+            manage_button.grid(row=1, column=0, columnspan=2, sticky='w', pady=4)
+            selected = snapshot.get('selected_wallet')
+            show_text(guide_details, ('Currently selected: ' + selected + '\n\n' if selected else '')
+                      + 'Choose the wallet that will pay for MangroveAI tools.\n\n'
+                      + 'You will review the total spending allowance, then choose whether to fund escrow. '
+                      + 'Those are separate approvals. Selecting a wallet does not authorize a payment.\n\n'
+                      + ('No wallets are available yet. Create or import one, save its backup, and return here.' if not wallet_cache else 'Only independently backed-up wallets can be enabled.'))
+            action('Continue to allowance', choose_wallet, enabled=guided_available and bool(wallet_choice.get()))
+        elif stage == 'allowance':
+            step_title.set('2 of 5 - Set the total allowance')
+            input_label.configure(text='New total allowance (USDC)')
+            input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            amount_entry.configure(textvariable=total_choice)
+            amount_entry.grid(row=0, column=1, sticky='w', pady=4)
+            show_text(guide_details, allowance_summary(snapshot))
+            back('Back to wallet', lambda: set_stage('wallet'))
+            action('Continue to funding', choose_allowance)
+        elif stage == 'funding':
+            step_title.set('3 of 5 - Choose escrow funding')
+            input_label.configure(text='Deposit from this wallet (USDC)')
+            input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            amount_entry.configure(textvariable=funding_choice)
+            amount_entry.grid(row=0, column=1, sticky='w', pady=4)
+            show_text(guide_details, funding_summary(snapshot))
+            back('Back to allowance', lambda: set_stage('allowance'))
+            action('Review both steps', prepare_review)
+        elif stage in {'review', 'ready'}:
+            plan = snapshot.get('plan')
+            if not plan:
+                guide['stage'] = 'wallet'
+                render_guide()
+                return
+            state = plan['state']
+            skipped = plan['summary']['funding_micro_usd'] == 0
+            step_title.set(('5 of 5 - Permissions ready; funding skipped' if skipped else '5 of 5 - Funding confirmed')
+                           if state == 'ready' else '4 of 5 - Review and approve')
+            lines = guided_review_summary(plan)
+            if state == 'draft':
+                show_text(guide_details, lines)
+                back('Back to funding', lambda: set_stage('funding'))
+                current = (snapshot.get('limits') or {}).get('total_micro_usd')
+                label = ('Finish without funding' if skipped else 'Continue to funding') if current == plan['summary']['total_limit_micro_usd'] else 'Approve allowance and continue'
+                action(label, approve_plan)
+            elif state == 'funding_review' and plan.get('funding_request'):
+                show_text(guide_details, 'Spending permission is active. Funding still needs your separate approval.\n\n'
+                          + escrow_summary(plan['funding_request']['request']))
+                if plan['funding_request']['state'] == 'pending':
+                    action('Approve exact funding', approve_plan_funding)
+                    alternate_button.configure(text='Decline funding', command=decline_plan_funding,
+                                               state='disabled' if guide['busy'] else 'normal')
+                    alternate_button.grid()
+                back('Back to payment guide', lambda: set_stage('wallet'))
+            elif state == 'ready':
+                text = ('Your spending permission is active. You chose not to add escrow funds.\n'
+                        'Paid tools still require sufficient wallet or available escrow funds; this screen does not promise available tool credit.'
+                        if skipped else 'The exact approved deposit has been independently confirmed on chain.\n'
+                        'Paid tools remain subject to the approved allowance and server payment checks.')
+                show_text(guide_details, text + '\n\n' + guided_review_summary(plan, include_next_steps=False)
+                          + '\n\nYou can change wallets or request a new allowance later.')
+                action('Done', visibility.hide if visibility else lambda: tabs.select(wallet_tab))
+                back('Manage payment settings', lambda: set_stage('wallet'))
+            elif state == 'needs_review':
+                show_text(guide_details, 'This setup needs attention before it can continue. No replacement deposit was created.\n\n' + lines)
+                back('Back to payment guide', lambda: set_stage('wallet'))
+                action('Resume original setup', retry_plan)
+            else:
+                progress = {'permissions_pending': 'Your spending approval is waiting for a verified server acknowledgment.',
+                            'funding_requested': 'The agent is preparing this funding request. No deposit is approved yet.',
+                            'funding_submitting': 'Your exact funding approval is being submitted or confirmed. Do not create a replacement deposit.'}
+                show_text(guide_details, progress.get(state, 'Checking the original payment setup.') + '\n\n' + lines)
+                if not snapshot.get('agent_connected', False) and state in {'funding_requested', 'funding_submitting'}:
+                    status.set('Waiting for the restricted agent to connect. This original setup will continue when it returns.')
+                back('Back to payment guide', lambda: set_stage('wallet'))
+        if guide['busy']:
+            for widget in (wallet_picker, amount_entry):
+                widget.configure(state='disabled')
+        else:
+            wallet_picker.configure(state='readonly')
+            amount_entry.configure(state='normal')
+
+    wallet_picker.bind('<<ComboboxSelected>>', lambda _event: render_guide())
+    perform(refresh_wallets)
+    render_guide()
+    if not guided_available:
+        status.set('Guided payments require the updated installed desktop connection. Wallet backup controls remain available.')
+    poll_outcomes = queue.Queue(maxsize=1)
+    poll_running = [False]
+    last_wallet_snapshot = [None]
+
+    def poll_worker(generation, current_pending):
+        try:
+            snapshot = controller.guided_status() if guided_available else None
+            wallets = controller.list_wallets()
+            spending = snapshot.get('pending_requests', []) if snapshot is not None else controller.spending.list_requests()
+            if current_pending and current_pending[0] == 'spending':
+                identifier = current_pending[1]['approval_id']
+                if not any(item['approval_id'] == identifier for item in spending):
+                    # A verified receipt leaves the pending queue. Refresh the
+                    # displayed original request so it does not look stuck.
+                    spending = [*spending, controller.spending.review(identifier)]
+            try:
+                escrow = controller.list_escrow_requests() if getattr(controller, 'desktop_remote', False) else []
+            except Exception:
+                escrow = None
+            try:
+                audit = controller.audit_poll() if getattr(controller, 'desktop_remote', False) else None
+            except Exception:
+                audit = None  # Optional audit delivery never hides the payment workflow.
+            poll_outcomes.put((generation, snapshot, wallets, spending, escrow, audit, False))
+        except Exception:
+            poll_outcomes.put((generation, None, None, [], [], None, True))
+
+    def poll():
+        if not poll_running[0]:
+            poll_running[0] = True
+            threading.Thread(target=poll_worker, args=(guide['generation'], guide['pending']), daemon=True).start()
+        try:
+            generation, snapshot, wallets, spending, escrow, audit, failed = poll_outcomes.get_nowait()
+        except queue.Empty:
+            root.after(200, poll)
+            return
+        poll_running[0] = False
+        if failed:
+            status.set('Custody connection unavailable. Existing approvals remain unchanged; reconnecting automatically.')
+        elif generation == guide['generation'] and not guide['busy']:
+            wallet_state = [(item.address, item.backup_confirmed_at, item.network) for item in wallets]
+            if wallet_state != last_wallet_snapshot[0]:
+                refresh_wallets(wallets)
+                last_wallet_snapshot[0] = wallet_state
+            if snapshot is not None:
+                apply_snapshot(snapshot)
+            guide['pending_spending'] = [item for item in spending if guided_context_actions(item)]
+            if escrow is not None:
+                guide['pending_escrow'] = [item for item in escrow if item['state'] == 'pending']
+            else:
+                escrow = guide['pending_escrow']
+            count = len(guide['pending_spending']) + len(guide['pending_escrow'])
+            notice_text.set(str(count) + ' request(s) need your review.' if count else '')
+            if count:
+                pending_button.grid(row=1, column=0, sticky='w', pady=3)
+            else:
+                pending_button.grid_remove()
+            current = guide['pending']
+            if current:
+                kind, record = current
+                entries = spending if kind == 'spending' else escrow
+                key = 'approval_id' if kind == 'spending' else 'identifier'
+                latest = next((entry for entry in entries if entry[key] == record[key]), None)
+                if latest and (latest['state'], latest.get('delivery_status')) != (record['state'], record.get('delivery_status')):
+                    finish_pending(kind, latest)
+            if visibility:
+                newly_pending = visibility.observe(spending, escrow)
+                if newly_pending and guide['stage'] in {'wallet', 'ready'}:
+                    review_next()
+            if audit and audit.get('counts', {}).get('needs_review', 0):
+                audit_retry_button.configure(command=lambda: task(controller.audit_retry, lambda _result: None, 'Retrying original audit records.'))
+                audit_retry_button.grid(row=2, column=0, sticky='w', pady=3)
+            else:
+                audit_retry_button.grid_remove()
+        root.after(5000, poll)
+
+    def complete_jobs():
+        try:
+            completed, result, error = jobs.get_nowait()
+        except queue.Empty:
+            root.after(100, complete_jobs)
+            return
+        guide['busy'] = False
+        if error:
+            status.set(error)
+            render_guide()
+        else:
+            try:
+                completed(result)
+                status.set('Your latest status is shown below. Approvals and funding remain separate.')
+            except Exception:
+                status.set('The latest response could not be displayed. The original request is preserved; reconnecting will reload its status.')
+                render_guide()
+        root.after(100, complete_jobs)
+    root.after(100, complete_jobs)
+    if getattr(controller, 'desktop_remote', False):
+        root.after(200, poll)
     try:
         root.mainloop()
     finally:

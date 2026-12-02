@@ -123,13 +123,14 @@ def channel_chain_state(channel_id, network):
         rpc.close()
 
 
-def confirm_deposit_transaction(transaction, args, channel_id, network):
+def confirm_deposit_transaction(transaction, args, channel_id, network, *, rpc=None):
     """Require this nonce and channel deposit in one finalized canonical receipt."""
     transaction = bytes32(transaction)
-    urls = configured_urls()
-    if network not in urls:
-        raise ChannelUnavailable('Configure the network reconciliation RPC before using escrow.')
-    rpc = ReadOnlyRPC(urls[network])
+    if rpc is None:
+        urls = configured_urls()
+        if network not in urls:
+            raise ChannelUnavailable('Configure the network reconciliation RPC before using escrow.')
+        rpc = ReadOnlyRPC(urls[network])
     try:
         if int(rpc('eth_chainId', []), 16) != args['domain']['chainId']:
             raise ChannelUnavailable('Escrow RPC returned the wrong chain.')
@@ -326,9 +327,7 @@ def submit_deposit(deposit_id):
         raise ChannelUnavailable('Select the original wallet and network to recover this deposit.')
     if row['state'] == 'expired':
         return {'depositId': deposit_id, 'state': 'expired'}
-    if row['state'] == 'confirmed':
-        return {'depositId': deposit_id, 'state': 'confirmed'}
-    if row['state'] in {'submitted', 'review'}:
+    if row['state'] in {'submitted', 'review', 'confirmed'}:
         code, recovered = request('GET', 'operation-status', params={'operation_id': deposit_id},
                                   headers={'X-Payment-Recovery-Token': record['recoveryToken']})
         if code == 200 and recovered.get('state') == 'complete':
@@ -339,6 +338,8 @@ def submit_deposit(deposit_id):
             with spend_service._budget_transaction() as conn:
                 conn.execute("UPDATE x402_batch_deposits SET state='confirmed',updated_at=? WHERE id=?", (spend_service._now(), deposit_id))
             return {'depositId': deposit_id, 'state': 'confirmed', 'transaction': transaction}
+        if row['state'] == 'confirmed':
+            raise ChannelUnavailable('Confirmed deposit receipt is temporarily unavailable. Recover the original operation; do not deposit again.')
         if args['message']['validBefore'] <= int(time.time()):
             with spend_service._budget_transaction() as conn:
                 conn.execute("UPDATE x402_batch_deposits SET state='review',updated_at=? WHERE id=?", (spend_service._now(), deposit_id))
