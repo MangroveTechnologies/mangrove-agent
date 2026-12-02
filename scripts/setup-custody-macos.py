@@ -44,7 +44,7 @@ def installer_module():
 def runtime_plan(python, *, protect=False):
     """Only explicitly protect a version of the standard Python.org framework.
 
-    Reject external/dangling links and ACLs before any ownership changes. Never
+    Reject external links and ACLs before any ownership changes. Never
     turn an arbitrary user-supplied directory into a root-owned runtime.
     """
     sys.path.insert(0, str(ROOT / 'server'))
@@ -80,7 +80,10 @@ def inspect_runtime_tree(runtime):
         info = entry.lstat()
         check_no_extended_acl(entry)
         if stat.S_ISLNK(info.st_mode):
-            if not entry.resolve(strict=True).is_relative_to(runtime):
+            # Python.org's Tk framework has internal links to optional absent
+            # development headers. They cannot grant access outside this tree;
+            # hardening never follows links, and its ancestors become immutable.
+            if not entry.resolve(strict=False).is_relative_to(runtime):
                 raise ValueError('Python runtime link escapes its version directory: ' + str(entry))
             continue
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):

@@ -46,6 +46,17 @@ def test_runtime_tree_allows_internal_links_and_reports_needed_protection(setup,
     assert target.stat().st_mode & 0o022  # inspection never hardens implicitly
 
 
+def test_optional_absent_headers_must_still_resolve_inside_runtime(setup, tmp_path):
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    (runtime / 'PrivateHeaders').symlink_to(runtime / 'absent')
+    setup.inspect_runtime_tree(runtime)
+    assert not (runtime / 'absent').exists()
+    (runtime / 'outside').symlink_to(tmp_path / 'absent-outside')
+    with pytest.raises(ValueError, match='escapes'):
+        setup.inspect_runtime_tree(runtime)
+
+
 def test_arbitrary_python_path_is_not_eligible_for_root_protection(setup, tmp_path):
     target = tmp_path / 'python'
     target.touch()
