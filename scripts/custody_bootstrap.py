@@ -209,20 +209,12 @@ def clean_revision():
 
 
 def choose_routing(cfg):
+    # Ordinary setup defaults to the reviewed production service. An explicit
+    # developer configuration is preserved; branch names never grant authority.
     public = routing(cfg)
-    environment = public.get('X402_MANGROVE_ENVIRONMENT', 'prod')
-    destination = public.get('X402_MANGROVE_BASE_URL') or environment + ' service default'
-    print('Current MangroveAI connection:', destination)
-    while True:
-        choice = input('Keep this connection [Enter], or type LOCAL to use localhost:5013 (CANCEL to stop): ').strip()
-        if choice.upper() == 'LOCAL':
-            public.update(X402_MANGROVE_ENVIRONMENT='local', X402_MANGROVE_BASE_URL='http://127.0.0.1:5013/api/v1')
-            break
-        if not choice:
-            break
-        if choice.upper() == 'CANCEL':
-            raise ValueError('Setup cancelled; no installation was started.')
-        print('Choose the connection explicitly: press Enter to keep it, or type LOCAL. Yes/no does not select a server.')
+    public.setdefault('X402_MANGROVE_ENVIRONMENT', 'prod')
+    destination = public.get('X402_MANGROVE_BASE_URL') or public['X402_MANGROVE_ENVIRONMENT'] + ' service default'
+    print('MangroveAI connection:', destination)
     return public
 
 

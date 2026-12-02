@@ -67,6 +67,7 @@ ROBINHOOD_ACTION=""
 CONFIG_ARGS=(--url "$BASE_URL")
 MARKETS_URL_DEFAULT="https://mangrovemarkets-pcqgpciucq-uc.a.run.app"
 MARKETS_URL_ARG=""
+LOCAL_BACKEND="no"
 
 GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; DIM="\033[2m"; CLR="\033[0m"
 step() { printf "${YELLOW}==>${CLR} %s\n" "$1"; }
@@ -105,6 +106,7 @@ Options:
                         .claude/.onboarded marker before Claude Code launches.
                         Replay it later by asking or 'rm .claude/.onboarded'.
   --auth MODE           api-key, oauth or x402. Existing mode is preserved by default.
+  --local-backend       Developer opt-in: use MangroveAI at http://127.0.0.1:5013.
   --oauth ACTION        login, status or disconnect. Login runs within setup.
   --oauth-scope SCOPE   Request a specific permission with browser approval (repeatable).
   --api-key-stdin       Read upstream key from stdin (use a private pipe).
@@ -130,6 +132,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --docker) MODE="docker"; shift ;;
+    --local-backend) LOCAL_BACKEND="yes"; shift ;;
     --foreground) FOREGROUND="yes"; shift ;;
     --no-mcp) DO_MCP="no"; shift ;;
     --no-verify) DO_VERIFY="no"; shift ;;
@@ -286,6 +289,7 @@ step "1. Configure access"
 [ -z "$AUTH_MODE" ] || CONFIG_ARGS+=(--auth "$AUTH_MODE")
 [ "$ASSUME_YES" = "no" ] || CONFIG_ARGS+=(--yes)
 [ -z "$MARKETS_URL_ARG" ] || CONFIG_ARGS+=(--markets-url "$MARKETS_URL_ARG")
+[ "$LOCAL_BACKEND" = "no" ] || CONFIG_ARGS+=(--local-backend)
 if [ -n "$API_KEY_STDIN" ]; then
   "$PY" "$SUPPORT" configure "${CONFIG_ARGS[@]}" --api-key-stdin
 else

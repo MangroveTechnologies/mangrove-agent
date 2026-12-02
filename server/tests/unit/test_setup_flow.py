@@ -2730,3 +2730,23 @@ def test_guided_deposit_resumes_only_exact_human_approved_id(monkeypatch, tmp_pa
     setup.escrow_command({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True}, 'prepare', auto_submit=True)
     assert sum(path.endswith('/prepare') for path, _ in calls) == 1
     assert sum(path.endswith('/submit') for path, _ in calls) == (1 if decision == 'approved' else 0)
+
+
+def test_local_backend_is_explicit_and_survives_normal_rerun(config):
+    setup.configure(arguments(local_backend=True))
+    saved = json.loads(config.read_text())
+    assert saved['X402_MANGROVE_ENVIRONMENT'] == 'local'
+    assert saved['X402_MANGROVE_BASE_URL'] == 'http://127.0.0.1:5013/api/v1'
+    setup.configure(arguments())
+    assert json.loads(config.read_text())['X402_MANGROVE_BASE_URL'] == saved['X402_MANGROVE_BASE_URL']
+
+
+def test_local_backend_refuses_repointing_existing_custody(config):
+    saved = setup.read_config(setup.EXAMPLE)
+    saved['CUSTODY_SOCKET'] = '/existing/agent.sock'
+    saved['X402_MANGROVE_BASE_URL'] = 'https://existing.example/api/v1'
+    setup.atomic_config(saved)
+    original = config.read_bytes()
+    with pytest.raises(setup.SetupError, match='pins its service'):
+        setup.configure(arguments(local_backend=True))
+    assert config.read_bytes() == original

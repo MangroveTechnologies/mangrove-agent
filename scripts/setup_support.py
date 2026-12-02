@@ -685,6 +685,14 @@ def configure(args):
     exists = CONFIG.exists()
     cfg = read_config(CONFIG if exists else EXAMPLE)
     old = dict(cfg)
+    if getattr(args, 'local_backend', False):
+        destination = 'http://127.0.0.1:5013/api/v1'
+        if cfg.get('CUSTODY_SOCKET') and cfg.get('X402_MANGROVE_BASE_URL') != destination:
+            raise SetupError('Existing custody pins its service. Use a separate developer checkout for local setup.')
+        if cfg.get('X402_MANGROVE_BASE_URL') != destination:
+            cfg.pop('CUSTODY_SERVICE_METADATA', None)
+        cfg['X402_MANGROVE_ENVIRONMENT'] = 'local'
+        cfg['X402_MANGROVE_BASE_URL'] = destination
     key = upstream_key(cfg, include_saved=True)
     mode = args.auth
     if args.api_key_stdin and mode not in {None, 'api-key'}:
@@ -1647,6 +1655,7 @@ def main():
     parser.add_argument('--robinhood', choices=['connect', 'skip'])
     parser.add_argument('--url', default='http://127.0.0.1:9080')
     parser.add_argument('--markets-url')
+    parser.add_argument('--local-backend', action='store_true')
     parser.add_argument('--action', choices=['create', 'import', 'list', 'select'])
     parser.add_argument('--escrow-action', choices=['status', 'prepare', 'top-up', 'submit', 'escape-prepare', 'withdraw', 'expire'], default='status')
     parser.add_argument('--deposit-id')

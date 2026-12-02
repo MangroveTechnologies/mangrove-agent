@@ -334,26 +334,15 @@ def test_existing_runtime_is_never_mutated_or_loaded_before_consent(guide, monke
 
 
 
-@pytest.mark.parametrize('choice', ['', 'LOCAL'])
-def test_human_can_select_local_backend_without_config_editing(guide, monkeypatch, choice):
-    monkeypatch.setattr('builtins.input', lambda _: choice)
-    cfg = {'X402_MANGROVE_ENVIRONMENT': 'dev'}
+@pytest.mark.parametrize('cfg,environment', [({}, 'prod'), ({'X402_MANGROVE_ENVIRONMENT': 'dev'}, 'dev'),
+    ({'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}, 'local')])
+def test_connection_defaults_to_production_without_prompt_and_preserves_explicit_override(guide, monkeypatch, cfg, environment):
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No environment prompt')))
+    before = dict(cfg)
     result = guide.choose_routing(cfg)
+    assert result['X402_MANGROVE_ENVIRONMENT'] == environment
     assert result['X402_NETWORK'] == 'eip155:84532'
-    assert result['X402_BATCH_ENABLED'] is False
-    if choice:
-        assert result['X402_MANGROVE_BASE_URL'] == 'http://127.0.0.1:5013/api/v1'
-        assert result['X402_MANGROVE_ENVIRONMENT'] == 'local'
-    else:
-        assert result['X402_MANGROVE_ENVIRONMENT'] == 'dev'
-    assert cfg == {'X402_MANGROVE_ENVIRONMENT': 'dev'}
-
-
-def test_unrecognized_connection_choice_can_cancel_before_installation(guide, monkeypatch):
-    answers = iter(['yes', 'CANCEL'])
-    monkeypatch.setattr('builtins.input', lambda _: next(answers))
-    with pytest.raises(ValueError, match='no installation'):
-        guide.choose_routing({})
+    assert cfg == before
     guide.run.assert_not_called()
 
 
@@ -764,13 +753,6 @@ def test_installation_consent_reprompts_without_treating_yes_as_authority(guide,
         assert 'No approval recorded' in output
     if not approved:
         assert 'Installation cancelled' in output
-    guide.run.assert_not_called()
-
-
-def test_connection_typo_reprompts_without_selecting_default(guide, monkeypatch):
-    responses = iter(['yes', 'local'])
-    monkeypatch.setattr('builtins.input', lambda _: next(responses))
-    assert guide.choose_routing({})['X402_MANGROVE_ENVIRONMENT'] == 'local'
     guide.run.assert_not_called()
 
 

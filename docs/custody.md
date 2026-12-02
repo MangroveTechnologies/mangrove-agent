@@ -92,14 +92,16 @@ administrator installation and migration requirements below still apply.
 
 Run `./scripts/setup.sh` interactively and select wallet/x402 access. When the
 default custody installation is missing, setup offers to open its guided
-installer in a separate macOS Terminal window. The original setup exits and
-releases its lock; it never requests administrator credentials or elevates.
+installer in a separate macOS Terminal window. The original setup stays open
+with a read-only installation verification loop; it never requests administrator
+credentials or elevates. Wallet setup continues in the restricted Terminal.
 `--yes`, non-interactive setup, Docker, API-key and OAuth access do not provision
 custody or open an administrator window.
 
 In that independent human window, review the source revision and public service
-destination (or choose `LOCAL` for `http://127.0.0.1:5013/api/v1`), then type
-`INSTALL`. The guided installer:
+destination, then type `INSTALL`. Production is the default with no environment
+selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
+--local-backend`, which selects `http://127.0.0.1:5013/api/v1`. The guided installer:
 
 1. Downloads the checksum-pinned Python.org 3.13 runtime if missing, checks its
    package signature, and protects that framework before running Python as root.

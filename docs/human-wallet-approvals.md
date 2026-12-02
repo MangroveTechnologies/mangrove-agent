@@ -19,7 +19,10 @@ chat Boolean, bearer token or agent-writable policy grants human authority.
 ## Guided macOS setup
 
 Run the interactive `scripts/setup.sh` in the reviewed committed checkout and
-choose wallet access. Accept opening the separate administrator Terminal. That
+choose wallet access. Production is the default service, with no environment
+selection prompt. Developers testing a fresh local installation explicitly run
+`scripts/setup.sh --auth x402 --local-backend`; saved explicit connections are
+preserved on reruns. Accept opening the separate administrator Terminal. That
 window shows the service/network, source revision and hash, server public-key
 pin, accounts and storage being installed before asking for INSTALL and OS
 credentials. Installation alone grants no wallet/spending authority.
