@@ -244,3 +244,50 @@ def test_service_restart_requires_exact_protected_definition(installation, upgra
     with pytest.raises(ValueError, match='service definition differs'):
         updater.start()
     updater.run.assert_not_called()
+
+
+def test_bootout_accepts_disappeared_job_only_after_absence_check(installation, upgrade_module, monkeypatch):
+    import subprocess
+    updater = upgrade_module.ProtectedUpgrade(installation.root, installation.source, installation.owned,
+        Mock(side_effect=subprocess.CalledProcessError(3, 'bootout')))
+    target = 'system/io.mangrove.custody'
+    monkeypatch.setattr(updater, '_loaded', Mock(return_value=None))
+    updater._bootout(target)
+    updater._loaded.assert_called_with(target)
+    monkeypatch.setattr(updater, '_loaded', Mock(return_value='still registered'))
+    with pytest.raises(subprocess.CalledProcessError):
+        updater._bootout(target)
+
+
+def test_bootout_waits_until_job_registration_disappears(installation, upgrade_module, monkeypatch):
+    updater = upgrade_module.ProtectedUpgrade(installation.root, installation.source, installation.owned, Mock())
+    monkeypatch.setattr(updater, '_loaded', Mock(side_effect=['exiting', 'exiting', None]))
+    sleep = Mock()
+    monkeypatch.setattr(upgrade_module.time, 'sleep', sleep)
+    updater._bootout('system/io.mangrove.custody')
+    assert sleep.call_count == 2
+
+
+@pytest.mark.parametrize('failure', ['transient', 'persistent', 'other_service'])
+def test_bootstrap_io_error_has_bounded_verified_recovery(installation, upgrade_module, monkeypatch, tmp_path, failure):
+    import plistlib
+    import subprocess
+    i = installation
+    runner = Mock(side_effect=[subprocess.CalledProcessError(5, 'bootstrap'), None] if failure == 'transient'
+                  else subprocess.CalledProcessError(5, 'bootstrap'))
+    updater = upgrade_module.ProtectedUpgrade(i.root, i.source, i.owned, runner)
+    updater._inspect()
+    updater.plist = tmp_path / 'service.plist'
+    monkeypatch.setattr(upgrade_module.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name='custody'))
+    updater.plist.write_bytes(plistlib.dumps({'Label': 'io.mangrove.custody', 'UserName': 'custody',
+        'ProgramArguments': [str(i.app / '.venv/bin/python'), '-I', str(i.app / 'scripts/custody-service.py'),
+                             'daemon', '--config', str(i.policy)], 'EnvironmentVariables': {'PATH': '/usr/bin:/bin'}}))
+    monkeypatch.setattr(updater, '_loaded', lambda _: 'different service' if failure == 'other_service' else None)
+    monkeypatch.setattr(upgrade_module.time, 'sleep', Mock())
+    monkeypatch.setattr(upgrade_module.time, 'monotonic', Mock(side_effect=[0, 11] if failure == 'persistent' else [0, 1]))
+    if failure == 'transient':
+        updater.start()
+        assert runner.call_count == 2
+    else:
+        with pytest.raises(ValueError, match='retained|different service'):
+            updater.start()

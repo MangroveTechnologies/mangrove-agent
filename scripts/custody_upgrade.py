@@ -135,14 +135,28 @@ class ProtectedUpgrade:
             expected = str(self.app / 'scripts/custody-approval.py')
             if expected not in [line.strip() for line in loaded.splitlines()]:
                 raise ValueError('Existing human service does not match this custody installation')
-            self.run('/bin/launchctl', 'bootout', human_target)
+            self._bootout(human_target)
         target = 'system/io.mangrove.custody'
         loaded = self._loaded(target)
         if loaded is not None:
             expected = str(self.app / 'scripts/custody-service.py')
             if expected not in [line.strip() for line in loaded.splitlines()]:
                 raise ValueError('Existing custody service does not match this installation')
+            self._bootout(target)
+
+    def _bootout(self, target):
+        try:
             self.run('/bin/launchctl', 'bootout', target)
+        except subprocess.CalledProcessError as error:
+            # The job can disappear between print and bootout. Only accept
+            # ESRCH after independently confirming that exact target is absent.
+            if error.returncode != 3 or self._loaded(target) is not None:
+                raise
+        deadline = time.monotonic() + 10
+        while self._loaded(target) is not None:
+            if time.monotonic() >= deadline:
+                raise ValueError('Waiting for macOS to unload the old custody service; rerun setup to recover')
+            time.sleep(0.1)
 
     def start(self):
         self.owned(self.plist, 0)
@@ -154,7 +168,30 @@ class ProtectedUpgrade:
                 or definition.get('UserName') != pwd.getpwuid(self.settings['custody_uid']).pw_name
                 or definition.get('EnvironmentVariables') != {'PATH': '/usr/bin:/bin'}):
             raise ValueError('Installed service definition differs; independent administrator review required')
-        self.run('/bin/launchctl', 'bootstrap', 'system', self.plist)
+        target = 'system/io.mangrove.custody'
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.run('/bin/launchctl', 'bootstrap', 'system', self.plist)
+                return
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 5:
+                    raise
+                loaded = self._loaded(target)
+                if loaded is not None:
+                    lines = [line.strip() for line in loaded.splitlines()]
+                    block = re.search(r'^\s*arguments = \{\s*\n(.*?)^\s*\}', loaded, re.MULTILINE | re.DOTALL)
+                    if ('path = ' + str(self.plist) not in lines
+                            or 'program = ' + expected[0] not in lines
+                            or block is None
+                            or [line.strip() for line in block[1].splitlines() if line.strip()] != expected):
+                        raise ValueError('A different service occupies the custody label') from None
+                    # launchd accepted the job despite the uncertain result.
+                    # The kernel-authenticated readiness probe still must pass.
+                    return
+                if time.monotonic() >= deadline:
+                    raise ValueError('macOS could not restart custody; the code recovery journal was retained') from None
+                time.sleep(0.25)
 
     def quiesce(self):
         path = Path(self.settings['state_dir']) / 'daemon.lock'
