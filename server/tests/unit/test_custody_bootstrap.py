@@ -165,14 +165,13 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
     monkeypatch.setattr(guide, 'review_code_update', lambda record: record)
     monkeypatch.setattr(guide, 'launch_human_approval', Mock())
     guide.run.side_effect = None
-    execute = Mock(side_effect=RuntimeError('exec intercepted'))
-    monkeypatch.setattr(guide.os, 'execv', execute)
-    with pytest.raises(RuntimeError, match='exec intercepted'):
-        guide.human()
-    guide.run.assert_called_once_with('/usr/bin/sudo', '-k')
-    args = execute.call_args.args
-    assert args[0] == '/usr/bin/su' and args[1][:3] == ['su', '-', guide.AGENT]
-    assert 'resume' in args[1][-1] and 'sudo' not in args[1][-1]
+    guide.human()
+    assert guide.run.call_args_list[0].args == ('/usr/bin/sudo', '-k')
+    args = guide.run.call_args_list[1].args
+    assert args[:4] == ('/usr/bin/su', '-', guide.AGENT, '-c')
+    assert 'resume' in args[-1] and 'sudo' not in args[-1]
+    guide.launch_human_approval.assert_called_once()
+
 
 
 def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path):
@@ -262,8 +261,7 @@ def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(
     execute = Mock(side_effect=RuntimeError('exec intercepted'))
     monkeypatch.setattr(guide.os, 'execve', execute)
     guide.run.side_effect = None
-    with pytest.raises(RuntimeError, match='exec intercepted'):
-        guide.resume()
+    guide.resume()
     assert config.read_bytes() == before
     connector.verify_socket.assert_called_once()
     connector.connect.assert_called_once_with(guide.POLICY, config)
@@ -271,7 +269,8 @@ def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(
     assert args[:2] == ('/bin/bash', workspace / 'scripts/setup.sh')
     assert 'SUDO_USER' not in kwargs['env'] and 'API_KEYS' not in kwargs['env']
     assert kwargs['env']['USER'] == guide.AGENT
-    assert execute.call_args.args[:2] == ('/bin/zsh', ['zsh', '-l'])
+    assert '--yes' in args
+    execute.assert_not_called()
 
 
 def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path):
@@ -780,7 +779,7 @@ def test_handoff_waits_and_rechecks_without_treating_yes_as_completion(guide, mo
     output = capsys.readouterr().out
     assert 'not verified yet' in output
     assert 'running custody service verified' in output
-    assert 'restricted Terminal' in output
+    assert 'independent approval window' in output
     guide.run.assert_not_called()
 
 
@@ -873,3 +872,30 @@ def test_reviewed_update_requires_consent_and_stages_exact_digest(guide, monkeyp
     else:
         assert result is record
         staged.assert_not_called()
+
+
+def test_restricted_start_failure_keeps_ui_handoff_incomplete(guide, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
+    guide.INSTALL.mkdir()
+    monkeypatch.setattr(guide, 'protected_record', lambda **kw: {'agent_user': guide.AGENT})
+    monkeypatch.setattr(guide, 'review_code_update', lambda record: record)
+    launch = Mock()
+    monkeypatch.setattr(guide, 'launch_human_approval', launch)
+    guide.run.side_effect = [None, subprocess.CalledProcessError(1, 'synthetic restricted setup')]
+    with pytest.raises(subprocess.CalledProcessError):
+        guide.human()
+    launch.assert_not_called()
+
+
+def test_terminal_launcher_exits_cleanly_without_return_prompt_on_success(tmp_path):
+    import subprocess
+    interpreter = tmp_path / 'python3.13'
+    interpreter.write_text('#!/bin/bash\nexit 0\n')
+    interpreter.chmod(0o700)
+    result = subprocess.run(['/bin/bash', str(ROOT / 'scripts/custody-setup.command')],
+        env={'PATH': str(tmp_path)+':/usr/bin:/bin'}, input='', capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0
+    assert 'Press Return' not in result.stdout + result.stderr

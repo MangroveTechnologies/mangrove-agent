@@ -205,3 +205,28 @@ def test_submission_phase_must_be_durable_before_signing(guided):
     report.side_effect = bridge.SigningError('unavailable')
     assert bridge.progress()['bridge_error'] == 'funding_recovery_pending'
     submit.assert_not_called()
+
+
+def test_background_worker_is_x402_only_and_serialized(monkeypatch):
+    from apscheduler.schedulers import background
+    scheduler = Mock()
+    factory = Mock(return_value=scheduler)
+    monkeypatch.setattr(background, 'BackgroundScheduler', factory)
+    monkeypatch.setattr(bridge.client, 'configured', lambda: True)
+    monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', 'oauth')
+    assert bridge.start_background() is None
+    factory.assert_not_called()
+    monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', 'x402')
+    assert bridge.start_background() is scheduler
+    scheduler.start.assert_called_once()
+    assert scheduler.add_job.call_args.kwargs['max_instances'] == 1
+    assert scheduler.add_job.call_args.kwargs['coalesce'] is True
+
+
+def test_background_tick_keeps_original_setup_after_connection_failure(monkeypatch, caplog):
+    progress = Mock(side_effect=ValueError('synthetic private provider payload'))
+    monkeypatch.setattr(bridge, 'progress', progress)
+    bridge._background_tick()
+    assert 'original setup retained' in caplog.text
+    assert 'synthetic private provider payload' not in caplog.text
+    progress.assert_called_once()

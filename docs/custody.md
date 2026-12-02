@@ -148,7 +148,8 @@ Run `./scripts/setup.sh` interactively and select wallet/x402 access. When the
 default custody installation is missing, setup offers to open its guided
 installer in a separate macOS Terminal window. The original setup stays open
 with a read-only installation verification loop; it never requests administrator
-credentials or elevates. Wallet setup continues in the restricted Terminal.
+credentials or elevates. Wallet decisions continue in the independent approval
+window after the restricted agent starts.
 `--yes`, non-interactive setup, Docker, API-key and OAuth access do not provision
 custody or open an administrator window.
 
@@ -169,8 +170,13 @@ selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
 4. Revokes the administrator terminal's sudo ticket and switches with `su` to
    the restricted account, asking for that account's password. The restricted
    process prepares `~/MangroveAgent`, generates its own local API credentials,
-   connects custody, and runs the ordinary setup script on port 9083.
-5. Leaves a restricted login shell open for the coding client after setup.
+   connects custody, and starts the ordinary agent on port 9083 without wallet
+   prompts. It does not approve a wallet action or a payment.
+5. Opens the independent approval app after restricted startup succeeds, then
+   exits the administrator setup. Its dedicated idle single-tab Terminal window
+   closes automatically. Errors remain visible; other tabs/windows are not closed.
+   The agent processes independently approved setup requests in the background,
+   so the installer Terminal is not needed for allowance or funding completion.
 
 Fresh guided installation defaults to Base Sepolia and keeps payments disabled
 until the human reviews initial permissions in the separate approval window.
@@ -193,6 +199,9 @@ The separate Terminal must be controlled by the human, outside the coding
 client. Opening a window or checking a TTY cannot prove human independence, and
 this does not remove privileges from an already-running desktop coding client.
 Run the coding client under the restricted account using its own sign-in.
+The installer no longer leaves a coding shell open. Open a separate restricted
+login when you want to run a coding client; closing the installer does not
+change the privileges of an existing desktop client.
 
 ### Guided fresh installation on macOS
 

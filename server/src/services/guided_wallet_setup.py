@@ -22,6 +22,25 @@ _LOCK = threading.Lock()
 _ACTIVE = {'funding_requested', 'funding_review', 'funding_submitting', 'ready'}
 
 
+def _background_tick():
+    try:
+        progress()
+    except Exception:  # noqa: BLE001 -- preserve original requests; never log private provider errors
+        logging.getLogger(__name__).warning('Guided wallet connection unavailable; original setup retained')
+
+
+def start_background():
+    """Memory-only worker: approved setup survives closing its installer terminal."""
+    if getattr(app_config, 'MANGROVE_ACCESS_MODE', None) != 'x402' or not client.configured():
+        return None
+    from apscheduler.executors.pool import ThreadPoolExecutor
+    from apscheduler.schedulers.background import BackgroundScheduler
+    scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(max_workers=1)})
+    scheduler.add_job(_background_tick, 'interval', seconds=3, max_instances=1, coalesce=True)
+    scheduler.start()
+    return scheduler
+
+
 def status():
     if getattr(app_config, 'MANGROVE_ACCESS_MODE', None) != 'x402' or not client.configured():
         return {'supported': False}

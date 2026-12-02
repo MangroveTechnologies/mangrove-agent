@@ -194,7 +194,7 @@ def wait_for_installation():
             print('Installation is not verified yet. Check the other Terminal for progress or an error, then try again.')
             continue
         print('Protected installation and running custody service verified.')
-        print('Next: continue wallet setup in the restricted Terminal on port 9083.')
+        print('Next: continue wallet setup in the independent approval window. The restricted agent uses port 9083.')
         print('Wallet creation, backup and spending still need their separate approvals there.')
         return
 
@@ -601,11 +601,12 @@ def human():
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
-    launch_human_approval(record)
-    print('Enter the restricted account password next. Setup continues under that account.')
+    print('Enter the restricted account password next. Starting the agent before opening wallet setup.')
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
-    os.execv('/usr/bin/su', ['su', '-', record['agent_user'], '-c',
-                           shlex.join([str(PYTHON), '-I', str(launcher), 'resume'])])
+    run('/usr/bin/su', '-', record['agent_user'], '-c',
+        shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
+    launch_human_approval(record)
+    print('Installation complete. Continue wallet approvals in the app; this setup window can close.')
 
 
 def extract_source(snapshot, destination):
@@ -727,10 +728,8 @@ def resume():
     env = {'HOME': agent.pw_dir, 'USER': agent.pw_name, 'LOGNAME': agent.pw_name, 'SHELL': '/bin/zsh',
            'PATH': str(PYTHON.parent) + ':/usr/bin:/bin:/usr/sbin:/sbin', 'TERM': os.environ.get('TERM', 'xterm-256color')}
     # No privileged or inherited credential environment reaches the agent.
-    run('/bin/bash', workspace / 'scripts/setup.sh', '--auth', 'x402', '--no-mcp', '--skip-tour', env=env)
-    print('Setup finished. This shell remains the restricted agent account.')
-    print('Start your coding client here using its own sign-in.')
-    os.execve('/bin/zsh', ['zsh', '-l'], env)
+    run('/bin/bash', workspace / 'scripts/setup.sh', '--auth', 'x402', '--no-mcp', '--skip-tour', '--yes', env=env)
+    print('Restricted agent started. Wallet approvals continue in the independent app.')
 
 
 def main():
