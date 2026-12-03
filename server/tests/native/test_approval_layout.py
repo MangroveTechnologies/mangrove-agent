@@ -25,10 +25,14 @@ class SyntheticGuide:
                          'balance': {'state': 'verified', 'wallet_micro_usd': 50_000_000,
                                      'escrow_onchain_micro_usd': 2_000_000, 'checked_at': 1},
                          'plan': None, 'pending_requests': [], 'agent_connected': True}
-        self.spending = SimpleNamespace(list_requests=lambda: [])
+        self.spending = SimpleNamespace(list_requests=lambda: [
+            {'approval_id': 'history-permission', 'state': 'active',
+             'request': {'wallet_address': self.wallet.address, 'total_limit_micro_usd': 10_000_000}}])
     def require_role(self): pass
     def list_wallets(self): return [self.wallet]
-    def list_escrow_requests(self): return []
+    def list_escrow_requests(self):
+        return [{'identifier': 'history-funding', 'state': 'approved', 'request': {'arguments': {
+            'wallet_address': self.wallet.address, 'message': {'value': 5_000_000}}}}]
     def audit_poll(self): return {'counts': {}}
     def guided_status(self):
         self.status_reads += 1
@@ -99,17 +103,22 @@ class ApprovalLayoutTests(unittest.TestCase):
         def pump(predicate, timeout=3):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
+                # Keep this synthetic fixture visible if macOS hides/minimizes
+                # its window while the desktop user switches applications.
+                if root.state() != 'normal':
+                    root.deiconify()
                 root.update()
                 if predicate():
                     return
                 time.sleep(0.01)
-            raise AssertionError('Native guided state did not arrive')
+            raise AssertionError('Native guided state did not arrive: ' + str((root.state(), root.winfo_width(), root.winfo_height(), [w.cget('text') for w in visible_buttons()])))
 
         def click(label):
             pump(lambda: button(label) is not None and 'disabled' not in button(label).state())
             button(label).invoke()
 
         def fill(value):
+            pump(lambda: any(isinstance(w, ttk.Entry) and w.winfo_class() == 'TEntry' and w.winfo_ismapped() for w in children(root)))
             entry = next(w for w in children(root) if isinstance(w, ttk.Entry) and w.winfo_class() == 'TEntry' and w.winfo_ismapped())
             entry.delete(0, 'end')
             entry.insert(0, value)
@@ -124,7 +133,11 @@ class ApprovalLayoutTests(unittest.TestCase):
                     box.configure(state='disabled')
                     root.update_idletasks()
                     box.yview_moveto(1)
-                    self.assertAlmostEqual(box.yview()[1], 1.0)
+                    root.update_idletasks()
+                    box.yview_moveto(1)
+                    box.see('end-1c')
+                    root.update_idletasks()
+                    self.assertIsNotNone(box.bbox('end-2c'), 'Final review text must be reachable')
                 for control in visible_buttons():
                     x, y = control.winfo_rootx(), control.winfo_rooty()
                     assert control.winfo_height() >= control.winfo_reqheight(), (stage, size, control.cget('text'), 'height')
@@ -141,6 +154,9 @@ class ApprovalLayoutTests(unittest.TestCase):
             pump(lambda: button('Continue to funding') is not None)
             geometry('allowance')
             fill('25')
+            root.update()
+            self.assertTrue(any(isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable')
+                and root.getvar(w.cget('textvariable')) == '18 USDC' for w in children(root)))
             click('Continue to funding')
             pump(lambda: button('Review setup') is not None)
             geometry('funding')
@@ -151,12 +167,16 @@ class ApprovalLayoutTests(unittest.TestCase):
             balance_calls = controller.calls.count(('balance',))
             reads = controller.status_reads
             details = next(w for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
-            before_text, before_scroll = details.get('1.0', 'end'), details.yview()
+            settle_until = time.monotonic() + 0.5
+            while time.monotonic() < settle_until:
+                root.update()
+                time.sleep(0.01)
+            before_text, before_scroll = details.get('1.0', 'end'), details.index('@0,0')
             controller.chain_balance = 20_000_000
             pump(lambda: controller.status_reads > reads, timeout=8)
             self.assertEqual(controller.calls.count(('balance',)), balance_calls)
             self.assertEqual(details.get('1.0', 'end'), before_text)
-            self.assertEqual(details.yview(), before_scroll)
+            self.assertEqual(details.index('@0,0'), before_scroll, str((root.state(), details.winfo_ismapped(), details.winfo_width(), details.winfo_height())))
             fill('5')
             click('Refresh balance')
             pump(lambda: any(isinstance(w, ttk.Label) and w.winfo_ismapped()
@@ -180,15 +200,36 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertEqual([call[0] for call in controller.calls if call[0].startswith('approve')], ['approve_permission'])
                 click('Approve exact funding')
                 pump(lambda: controller.snapshot['plan']['state'] == 'funding_submitting')
-                self.assertIsNone(button('Done'))
+                self.assertIsNone(button('Go to wallet overview'))
+                plans_before = len([call for call in controller.calls if call[0] == 'plan'])
+                click('Back')
+                click('Continue to allowance')
+                click('Continue to funding')
+                click('Review setup')
+                root.update()
+                self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
+                self.assertTrue(any(isinstance(w, ttk.Label) and w.cget('textvariable')
+                    and 'earlier setup is still in progress' in str(root.getvar(w.cget('textvariable'))) for w in children(root)))
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
-                pump(lambda: button('Done') is not None, timeout=7)
+                pump(lambda: button('Go to wallet overview') is not None, timeout=7)
             else:
-                pump(lambda: button('Done') is not None)
+                pump(lambda: button('Go to wallet overview') is not None)
                 self.assertFalse(any(call[0] == 'approve_funding' for call in controller.calls))
                 visible_text = '\n'.join(w.get('1.0', 'end') for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
                 self.assertIn('chose not to add escrow funds', visible_text)
             geometry('ready')
+            click('Go to wallet overview')
+            pump(lambda: button('Manage wallet & limits') is not None)
+            geometry('dashboard')
+            click('History')
+            pump(lambda: button('Close ×') is not None)
+            pump(lambda: any(isinstance(w, ttk.Treeview) and w.winfo_ismapped() and len(w.get_children()) == 2
+                             for w in children(root)))
+            tree = next(w for w in children(root) if isinstance(w, ttk.Treeview) and w.winfo_ismapped())
+            self.assertTrue(any('confirmation not verified' in str(tree.item(item, 'values')) for item in tree.get_children()))
+            click('Close ×')
+            pump(lambda: button('Close ×') is None)
+
             notebook = next(w for w in children(root) if isinstance(w, ttk.Notebook))
             notebook.select(notebook.tabs()[0])
             root.update()

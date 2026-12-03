@@ -10,7 +10,7 @@ def test_allowance_preserves_used_amount_and_does_not_offer_per_payment_edit():
     assert 'Current total allowance: 10 USDC' in text
     assert 'Already used: 7 USDC' in text
     assert 'Remaining allowance: 3 USDC' in text
-    assert '0.1 USDC (kept unchanged)' in text
+    assert '0.1 USDC · protected policy setting' in text
     assert 'does not move any funds' in text
 
 
