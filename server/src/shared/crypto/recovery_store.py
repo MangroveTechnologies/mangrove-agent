@@ -37,10 +37,19 @@ def _empty_store(conn, database, keyfile):
             if conn.execute(f'SELECT 1 FROM {table} WHERE {field} IS NOT NULL LIMIT 1').fetchone():
                 raise SigningError(ERROR)
     # OAuth and exchange credentials can live outside the main database.
-    # Do not initialize around any unknown adjacent file, directory or symlink.
-    allowed = {database.name, database.name + '-wal', database.name + '-shm'}
+    # setup.sh writes these non-encrypted lifecycle artifacts before uvicorn.
+    # Only these exact regular files and the pid-only lock directory are exempt;
+    # credential files, unknown state and symlinks still require recovery.
+    allowed = {database.name, database.name + '-wal', database.name + '-shm',
+               'bare.log', 'bare.pid', 'bare.fingerprint'}
     for item in database.parent.iterdir():
-        if item.name not in allowed or item.is_symlink() or not item.is_file():
+        if item.is_symlink():
+            raise SigningError(ERROR)
+        if item.name == '.setup.lock' and item.is_dir():
+            for child in item.iterdir():
+                if child.name != 'pid' or child.is_symlink() or not child.is_file():
+                    raise SigningError(ERROR)
+        elif item.name not in allowed or not item.is_file():
             raise SigningError(ERROR)
     if keyfile.parent != database.parent:
         raise SigningError('New recovery keys must use the private database directory.')

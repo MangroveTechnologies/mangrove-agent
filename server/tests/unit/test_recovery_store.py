@@ -117,7 +117,24 @@ def test_parallel_startups_publish_one_persistent_key(store):
     assert sqlite.get_connection().execute('SELECT count(*) FROM recovery_key_lifecycle').fetchone()[0] == 1
 
 
-def test_real_remote_app_startup_initializes_before_workers(store, monkeypatch):
+@pytest.fixture
+def setup_files(store):
+    # setup.sh creates these before uvicorn startup, in the SAME directory as
+    # the database. A bare empty temporary directory misses the installed flow.
+    for name, content in {'bare.log': 'Starting uvicorn\n', 'bare.pid': '1234\n',
+                          'bare.fingerprint': 'synthetic-source-fingerprint\n'}.items():
+        (store / name).write_text(content)
+    lock = store / '.setup.lock'
+    lock.mkdir()
+    (lock / 'pid').write_text('1233\n')
+    return store
+
+
+def test_real_remote_app_startup_initializes_before_workers(store, setup_files, monkeypatch):
+    # Match setup.sh's checkout-root cwd and relative configured state paths.
+    monkeypatch.chdir(store.parent)
+    monkeypatch.setattr(app_config, 'DB_PATH', './agent-data/agent.db')
+    monkeypatch.setattr(app_config, 'MASTER_KEY_PATH', './agent-data/master.key')
     from src import app
     from src.custody import client, runtime
     from src.services import guided_wallet_setup, scheduler_service
@@ -128,3 +145,31 @@ def test_real_remote_app_startup_initializes_before_workers(store, monkeypatch):
     monkeypatch.setattr(guided_wallet_setup, 'start_background', lambda: None)
     with TestClient(app.create_app()):
         assert (store / 'master.key').is_file()
+
+
+@pytest.mark.parametrize('artifact', ['bare.log', 'bare.pid', 'bare.fingerprint', '.setup.lock'])
+def test_setup_artifact_symlinks_cannot_hide_existing_state(store, tmp_path, artifact):
+    target = tmp_path / 'external-state'
+    target.write_bytes(b'preserve')
+    (store / artifact).symlink_to(target)
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert target.read_bytes() == b'preserve'
+    assert not (store / 'master.key').exists()
+
+
+def test_setup_lock_with_unknown_contents_blocks_initialization(store, setup_files):
+    (store / '.setup.lock' / 'credentials.enc').write_bytes(b'preserve')
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert not (store / 'master.key').exists()
+
+
+def test_setup_artifacts_do_not_bypass_existing_ciphertext(store, setup_files):
+    conn = sqlite.get_connection()
+    conn.execute('CREATE TABLE preserved(secret BLOB)')
+    conn.execute('INSERT INTO preserved VALUES(?)', (b'preserve',))
+    conn.commit()
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert not (store / 'master.key').exists()

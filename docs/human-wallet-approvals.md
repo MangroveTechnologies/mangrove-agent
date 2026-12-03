@@ -61,7 +61,10 @@ The restricted client needs a separate local encryption key for prepared
 requests, signatures and recovery tokens. Creating a wallet in custody does not
 create that client key. After normal schema migration, remote-client startup
 initializes the local key only for a provably empty, never-initialized store,
-before any payment worker starts. The key is published atomically with private
+before any payment worker starts. The launcher's exact log, PID, fingerprint and
+PID-only setup lock are allowed; unknown files and encrypted state still block
+initialization. State paths resolve from the checkout root, as in `setup.sh`;
+manual diagnostics must use that same working directory. The key is published atomically with private
 permissions and is never a wallet signing key.
 
 Existing keys are preserved. Missing keys with prior initialization, encrypted
