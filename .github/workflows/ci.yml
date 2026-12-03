@@ -85,6 +85,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The restricted UID reads public source; it must not need the
+          # runner's private checkout credential include file.
+          persist-credentials: false
       - name: Install checksum-pinned Python.org framework on disposable runner
         shell: bash
         run: |
@@ -102,7 +106,15 @@ jobs:
           set -euo pipefail
           custody_python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
           agent_uid=$("$custody_python" -I -c 'import pwd; used={p.pw_uid for p in pwd.getpwall()}; print(next(i for i in range(450,500) if i not in used))')
-          sudo sysadminctl -addUser _mangrove_agent -UID "$agent_uid" -GID 20 -home /var/empty -shell /usr/bin/false -roleAccount
+          client_home=/Users/Shared/mangrove-client-home
+          sudo sysadminctl -addUser _mangrove_agent -UID "$agent_uid" -GID 20 -home "$client_home" -shell /usr/bin/false -roleAccount
+          # sysadminctl ignores -home for role accounts. Give this disposable
+          # client fixture an owned home while retaining its non-login shell.
+          sudo dscl . -create /Users/_mangrove_agent NFSHomeDirectory "$client_home"
+          sudo install -d -o "$agent_uid" -m 0700 "$client_home"
+          # Match a real macOS login home, including its default deny-only ACL.
+          sudo chmod 0750 "$client_home"
+          sudo chmod +a 'everyone deny delete' "$client_home"
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
           sudo "$custody_python" -I scripts/setup-custody-macos.py install \
@@ -133,9 +145,45 @@ jobs:
             echo 'Unexpectedly accepted the administrator desktop identity'
             exit 1
           fi
+          # Full guided setup runs as the actual restricted UID, with the real
+          # launchd custody service and authenticated HTTP agent. No wallet or
+          # signing/payment operation is authorized by this acceptance check.
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/setup-payment-wallet.py --prepare-only
+          sudo -H -u _mangrove_agent "$custody_python" -I -c '
+          import json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); cfg=root/"server/src/config/local-config.json"
+          settings=json.loads(cfg.read_text())
+          assert settings["X402_NETWORK"] == "eip155:84532"
+          assert not settings["X402_PAYER_WALLET"]
+          assert settings["CUSTODY_UID"] != __import__("os").getuid()
+          (root/"config-before-rerun").write_bytes(cfg.read_bytes())
+          ' "$client_home/mangrove-agent"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/payment_setup_acceptance.py
+          sudo -H -u _mangrove_agent "$custody_python" -I -c '
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          assert (root/"config-before-rerun").read_bytes() == (root/"server/src/config/local-config.json").read_bytes()
+          sys.path.insert(0, str(root/"scripts"))
+          import setup_support
+          assert setup_support.saved_wallets(setup_support.read_config(root/"server/src/config/local-config.json")) == []
+          assert not (root/"agent-data/wallet-setup.json").exists()
+          ' "$client_home/mangrove-agent"
+          sudo -H -u _mangrove_agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json \
+            --config "$client_home/mangrove-agent/server/src/config/local-config.json" --check
+          if "$custody_python" -I scripts/setup-payment-wallet.py --prepare-only; then
+            echo 'Guided setup unexpectedly accepted the administrator identity'
+            exit 1
+          fi
       - name: Stop native service on disposable runner
         if: always()
-        run: sudo launchctl bootout system/io.mangrove.custody || true
+        run: |
+          if sudo test -f /Users/Shared/mangrove-client-home/mangrove-agent/agent-data/bare.pid; then
+            sudo -H -u _mangrove_agent /bin/sh -c 'kill "$(cat /Users/Shared/mangrove-client-home/mangrove-agent/agent-data/bare.pid)"' || true
+          fi
+          sudo launchctl bootout system/io.mangrove.custody || true
 
   lint-and-test:
     runs-on: ubuntu-latest
@@ -180,6 +228,8 @@ jobs:
           scripts/install-custody.py scripts/custody_security_e2e.py scripts/hash_custody_lock.py
           scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
           scripts/connect-custody.py server/tests/unit/test_connect_custody.py
+          scripts/setup-payment-wallet.py server/tests/unit/test_payment_wallet_setup.py
+          scripts/payment_setup_acceptance.py
           server/tests/unit/test_custody.py server/tests/unit/test_transaction_intent.py
 
       - name: Verify shared agent instructions and client launchers
