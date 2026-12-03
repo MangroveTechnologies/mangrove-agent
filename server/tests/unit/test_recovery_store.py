@@ -130,7 +130,8 @@ def setup_files(store):
     return store
 
 
-def test_real_remote_app_startup_initializes_before_workers(store, setup_files, monkeypatch):
+@pytest.mark.parametrize('upgrade', [False, True])
+def test_real_remote_app_startup_initializes_before_workers(store, setup_files, monkeypatch, upgrade):
     # Match setup.sh's checkout-root cwd and relative configured state paths.
     monkeypatch.chdir(store.parent)
     monkeypatch.setattr(app_config, 'DB_PATH', './agent-data/agent.db')
@@ -140,11 +141,30 @@ def test_real_remote_app_startup_initializes_before_workers(store, setup_files, 
     from src.services import guided_wallet_setup, scheduler_service
     monkeypatch.setattr(runtime, '_active', False)
     monkeypatch.setattr(client, 'configured', lambda: True)
-    monkeypatch.setattr(scheduler_service, 'start', lambda: fernet.require_existing_master_key())
-    monkeypatch.setattr(scheduler_service, 'shutdown', lambda **_: None)
+    from apscheduler.schedulers.background import BackgroundScheduler
+    scheduler_service.reset_scheduler_cache()
+    original_start = BackgroundScheduler.start
+    monkeypatch.setattr(BackgroundScheduler, 'start', lambda self, **_: original_start(self, paused=True))
+    monkeypatch.setattr(app_config, 'X402_RECONCILIATION_RPC_URLS', {'eip155:84532': 'https://sepolia.base.org'})
+    # Persist the real default scheduler jobs as an older successful run did.
+    # Paused schedulers never execute a trade, payment, or network callback.
+    if upgrade:
+        scheduler_service.start()
+        scheduler_service.reset_scheduler_cache()
+        assert sqlite.get_connection().execute('SELECT count(*) FROM apscheduler_jobs').fetchone()[0] == 4
+        assert not (store / 'master.key').exists()
+    start = scheduler_service.start
+    def start_after_key():
+        fernet.require_existing_master_key()
+        start()
+    monkeypatch.setattr(scheduler_service, 'start', start_after_key)
     monkeypatch.setattr(guided_wallet_setup, 'start_background', lambda: None)
-    with TestClient(app.create_app()):
-        assert (store / 'master.key').is_file()
+    try:
+        with TestClient(app.create_app()):
+            assert (store / 'master.key').is_file()
+            assert sqlite.get_connection().execute('SELECT count(*) FROM apscheduler_jobs').fetchone()[0] == 4
+    finally:
+        scheduler_service.reset_scheduler_cache()
 
 
 @pytest.mark.parametrize('artifact', ['bare.log', 'bare.pid', 'bare.fingerprint', '.setup.lock'])
@@ -169,6 +189,32 @@ def test_setup_artifacts_do_not_bypass_existing_ciphertext(store, setup_files):
     conn = sqlite.get_connection()
     conn.execute('CREATE TABLE preserved(secret BLOB)')
     conn.execute('INSERT INTO preserved VALUES(?)', (b'preserve',))
+    conn.commit()
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert not (store / 'master.key').exists()
+
+
+def test_existing_scheduler_state_does_not_require_an_encryption_key(store, setup_files):
+    # An upgrade has the scheduler records written by earlier successful runs.
+    # These are serialized job definitions, not Fernet-encrypted payment data.
+    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    from apscheduler.schedulers.background import BackgroundScheduler
+    scheduler = BackgroundScheduler(jobstores={'default': SQLAlchemyJobStore(url='sqlite:///' + str(store / 'agent.db'))})
+    scheduler.add_job('builtins:print', 'interval', hours=1, id='synthetic-only', args=['synthetic'])
+    scheduler.start(paused=True)  # Persist only; never execute a job.
+    scheduler.shutdown()
+    conn = sqlite.get_connection()
+    before = conn.execute('SELECT id,next_run_time,job_state FROM apscheduler_jobs').fetchall()
+    recovery_store.initialize()
+    assert (store / 'master.key').is_file()
+    assert conn.execute('SELECT id,next_run_time,job_state FROM apscheduler_jobs').fetchall() == before
+
+
+def test_other_binary_columns_in_scheduler_table_still_block_initialization(store):
+    conn = sqlite.get_connection()
+    conn.execute('CREATE TABLE apscheduler_jobs(id TEXT, job_state BLOB, other_secret BLOB)')
+    conn.execute('INSERT INTO apscheduler_jobs VALUES(?,?,?)', ('synthetic', b'job', b'preserve'))
     conn.commit()
     with pytest.raises(SigningError, match='Restore the original'):
         recovery_store.initialize()

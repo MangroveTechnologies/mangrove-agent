@@ -25,13 +25,15 @@ ERROR = ('Recovery encryption key is unavailable for existing local state. '
 def _empty_store(conn, database, keyfile):
     if conn.execute('SELECT 1 FROM recovery_key_lifecycle LIMIT 1').fetchone():
         raise SigningError(ERROR)
-    # All current encrypted DB fields are BLOBs. Unknown BLOB state is also
-    # retained conservatively, without loading any ciphertext or wallet secret.
+    # Binary storage is not necessarily encryption: APScheduler serializes
+    # ordinary job definitions in its documented job_state column. Preserve
+    # those bytes untouched. All other populated BLOBs still block creation,
+    # without loading or deserializing their contents.
     tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     for (name,) in tables:
         table = '"' + name.replace('"', '""') + '"'
         for column in conn.execute(f'PRAGMA table_info({table})'):
-            if 'BLOB' not in column[2].upper():
+            if 'BLOB' not in column[2].upper() or (name, column[1]) == ('apscheduler_jobs', 'job_state'):
                 continue
             field = '"' + column[1].replace('"', '""') + '"'
             if conn.execute(f'SELECT 1 FROM {table} WHERE {field} IS NOT NULL LIMIT 1').fetchone():
