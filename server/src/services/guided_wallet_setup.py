@@ -9,8 +9,11 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from src.config import app_config
@@ -20,6 +23,7 @@ from src.shared.errors import SigningError
 
 _LOCK = threading.Lock()
 _ACTIVE = {'funding_requested', 'funding_review', 'funding_submitting', 'ready'}
+_ACCOUNTING_RETRY = {'challenge': None, 'attempts': 0, 'after': 0.0}
 
 
 def _background_tick():
@@ -50,7 +54,19 @@ def status():
         return {'supported': False}
     if not isinstance(result, dict) or 'selected_wallet' not in result or 'plan' not in result:
         raise SigningError('Guided custody returned an invalid public status.')
-    return {**result, 'supported': True}
+    return {**result, 'supported': True, 'settings_synced': _settings_match(result)}
+
+
+def _settings_match(snapshot):
+    """Read-only mirror check for CLI observers; never claims payment readiness."""
+    plan = snapshot.get('plan') or {}
+    summary = plan.get('summary') or {}
+    total = (snapshot.get('limits') or {}).get('total_micro_usd')
+    return (plan.get('state') in _ACTIVE and type(total) is int
+            and (plan.get('state') == 'ready' or summary.get('total_limit_micro_usd') == total)
+            and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot.get('selected_wallet')
+            and getattr(app_config, 'X402_SPEND_CAP_USD', None) == total / 1_000_000
+            and getattr(app_config, 'X402_BATCH_ENABLED', False) is True)
 
 
 def _config_path():
@@ -96,12 +112,13 @@ def _mirror(snapshot):
         return False
     updates = {'X402_PAYER_WALLET': wallet}
     plan = snapshot.get('plan') or {}
-    active = plan.get('state') in _ACTIVE and readiness.get('payment_policy') == 'configured'
+    active = plan.get('state') in _ACTIVE and readiness.get('payment_policy') in {'configured', 'limit_reached'}
     if active:
         limits = readiness.get('limits') or {}
         total = limits.get('lifetime_micro_usd')
         summary = plan.get('summary') or {}
-        if (type(total) is not int or total <= 0 or total != summary.get('total_limit_micro_usd')
+        if (type(total) is not int or total <= 0
+                or (plan.get('state') != 'ready' and total != summary.get('total_limit_micro_usd'))
                 or summary.get('wallet_address', '').lower() != wallet.lower()
                 or summary.get('chain_id') != snapshot.get('chain_id')
                 or summary.get('service_origin') != snapshot.get('service_origin')):
@@ -116,6 +133,49 @@ def _mirror(snapshot):
 
 def _report(plan, phase, **details):
     return client.call('guided_setup_report', {'plan_id': plan['id'], 'phase': phase, **details})
+
+
+@contextmanager
+def _process_lock():
+    """Serialize progress across workers; crash release never deletes financial state."""
+    import fcntl
+    path = _config_path().parent / '.guided-progress.lock'
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise SigningError('Guided progress lock has unsafe permissions.')
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _sync_accounting(snapshot, batch):
+    challenge = snapshot.get('accounting_challenge')
+    if not isinstance(challenge, str) or not re.fullmatch(r'[0-9a-f]{64}', challenge):
+        return
+    if time.monotonic() < _ACCOUNTING_RETRY['after']:
+        return
+    try:
+        code, response = batch.request('GET', 'channel-status', params={'challenge': challenge})
+        if code == 200 and isinstance(response.get('accounting_receipt'), dict):
+            client.call('guided_accounting_report', {'receipt': response['accounting_receipt']})
+            _ACCOUNTING_RETRY.update(challenge=challenge, attempts=0, after=0.0)
+            return
+        raise SigningError('Verified accounting is unavailable.')
+    except Exception:  # Optional verified billing cannot hide a confirmed deposit.
+        attempts = min(_ACCOUNTING_RETRY['attempts'] + 1, 6)
+        _ACCOUNTING_RETRY.update(challenge=challenge, attempts=attempts,
+                                 after=time.monotonic() + min(300, 5 * 2 ** attempts))
+        logging.getLogger(__name__).error('Verified allowance accounting unavailable; commitments retained; retry delayed')
 
 
 def _retain_failure(snapshot, code):
@@ -138,45 +198,59 @@ def progress():
         snapshot = status()
         if not snapshot.get('supported'):
             return snapshot
-        plan = snapshot.get('plan') or {}
-        from src.services import batch_payment_service as batch
-        try:
-            if not _mirror(snapshot):
-                if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
-                    return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
-                return snapshot
-            if plan.get('state') == 'funding_requested':
-                funding = (plan.get('summary') or {}).get('funding_micro_usd')
-                if type(funding) is not int or funding <= 0:
-                    return snapshot  # Custody verifies reuse of existing escrow itself.
-                exact = f'{funding // 1_000_000}.{funding % 1_000_000:06d}'
-                prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact)
-                deposit = prepared.get('depositId')
-                if (not isinstance(deposit, str)
-                        or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
-                    return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
-                _report(plan, 'prepared', deposit_id=deposit)
-            elif plan.get('state') in {'funding_review', 'funding_submitting'}:
-                review = plan.get('funding_request') or {}
-                deposit = plan.get('deposit_id')
-                if not deposit:
-                    return snapshot
-                if plan['state'] == 'funding_review':
-                    if review.get('identifier') != deposit or review.get('state') != 'approved':
-                        return snapshot
-                    # Persist the recovery phase before signing/submission, including
-                    # a crash before the service receives this first submission.
-                    _report(plan, 'submitted', deposit_id=deposit)
-                result = batch.submit_deposit(deposit)
-                phase = result.get('state')
-                if phase in {'submitted', 'confirmed'}:
-                    details = {'deposit_id': deposit}
-                    if result.get('transaction') is not None:
-                        details['transaction'] = result['transaction']
-                    _report(plan, phase, **details)
-            return {**status(), 'settings_synced': True}
-        except Exception:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
-            logging.getLogger(__name__).error('Guided wallet funding requires recovery; original operation retained')
-            return _retain_failure(snapshot, 'SUBMISSION_UNCERTAIN' if plan.get('state') in {'funding_review', 'funding_submitting'} else 'PREPARATION_UNAVAILABLE')
+        with _process_lock() as acquired:
+            if not acquired:
+                return {'supported': True, 'bridge_state': 'busy'}
+            return _progress_locked()
     finally:
         _LOCK.release()
+
+
+def _progress_locked():
+    # Reload after lock acquisition; another worker may have completed a phase.
+    snapshot = status()
+    plan = snapshot.get('plan') or {}
+    from src.services import batch_payment_service as batch
+    try:
+        mirrored = _mirror(snapshot)
+        # Billing observation is useful even with exhausted permission or no
+        # current setup plan. The existing SIWX signer still checks its scope.
+        if snapshot.get('selected_wallet') and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot['selected_wallet']:
+            _sync_accounting(snapshot, batch)
+        if not mirrored:
+            if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
+                return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
+            return snapshot
+        if plan.get('state') == 'funding_requested':
+            funding = (plan.get('summary') or {}).get('funding_micro_usd')
+            if type(funding) is not int or funding <= 0:
+                return snapshot  # Custody verifies reuse of existing escrow itself.
+            exact = f'{funding // 1_000_000}.{funding % 1_000_000:06d}'
+            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact)
+            deposit = prepared.get('depositId')
+            if (not isinstance(deposit, str)
+                    or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
+                return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
+            _report(plan, 'prepared', deposit_id=deposit)
+        elif plan.get('state') in {'funding_review', 'funding_submitting'}:
+            review = plan.get('funding_request') or {}
+            deposit = plan.get('deposit_id')
+            if not deposit:
+                return snapshot
+            if plan['state'] == 'funding_review':
+                if review.get('identifier') != deposit or review.get('state') != 'approved':
+                    return snapshot
+                # Persist the recovery phase before signing/submission, including
+                # a crash before the service receives this first submission.
+                _report(plan, 'submitted', deposit_id=deposit)
+            result = batch.submit_deposit(deposit)
+            phase = result.get('state')
+            if phase in {'submitted', 'confirmed', 'expired'}:
+                details = {'deposit_id': deposit}
+                if result.get('transaction') is not None:
+                    details['transaction'] = result['transaction']
+                _report(plan, phase, **details)
+        return status()
+    except Exception:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
+        logging.getLogger(__name__).error('Guided wallet funding requires recovery; original operation retained')
+        return _retain_failure(snapshot, 'SUBMISSION_UNCERTAIN' if plan.get('state') in {'funding_review', 'funding_submitting'} else 'PREPARATION_UNAVAILABLE')

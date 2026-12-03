@@ -1,15 +1,46 @@
 """Presentation must distinguish permission, funding and unavailable evidence."""
 import pytest
-
 from src.custody.approval_ui import allowance_summary, funding_summary, guided_context_actions, guided_review_summary
+
+
+@pytest.mark.parametrize('state', ['permissions_pending', 'funding_requested', 'funding_review', 'funding_submitting', 'needs_review', 'unknown'])
+def test_in_progress_amounts_are_immutable(state):
+    from src.custody.approval_ui import request_locked
+    assert request_locked({'state': state, 'summary': {'funding_micro_usd': 10_000_000}})
+    assert not request_locked({'state': 'draft'})
+    assert not request_locked({'state': 'ready'})
+    assert not request_locked(None)
+
+
+def test_allocation_example_does_not_count_deposit_as_tool_spending():
+    from src.custody.approval_ui import allocation_summary
+    allocation = dict(total_micro_usd=10_000_000, actual_spent_micro_usd=0,
+                      escrow_allocation_micro_usd=6_000_000, pending_deposit_micro_usd=0,
+                      exposure_hold_micro_usd=0, unallocated_micro_usd=4_000_000)
+    text = allocation_summary({'allocation': allocation})
+    assert 'Actually spent on tools: 0 USDC' in text
+    assert 'Remaining allocated escrow: 6 USDC' in text
+    assert 'Allowance not yet allocated: 4 USDC' in text
+    allocation.update(actual_spent_micro_usd=2_000_000, escrow_allocation_micro_usd=4_000_000)
+    text = allocation_summary({'allocation': allocation})
+    assert 'Actually spent on tools: 2 USDC' in text
+    assert 'Remaining allocated escrow: 4 USDC' in text
+    assert 'Allowance not yet allocated: 4 USDC' in text
+
+
+def test_unverified_accounting_never_uses_exposure_as_actual_charges():
+    from src.custody.approval_ui import allocation_summary
+    text = allocation_summary({'allocation': {'actual_spent_micro_usd': None, 'direct_exposure_micro_usd': 7_000_000}})
+    assert 'Actually spent on tools: Unavailable' in text
+    assert 'Actually spent on tools: 7' not in text
 
 
 def test_allowance_preserves_used_amount_and_does_not_offer_per_payment_edit():
     text = allowance_summary({'limits': {'total_micro_usd': 10_000_000, 'used_micro_usd': 7_000_000,
                                         'remaining_micro_usd': 3_000_000, 'max_payment_micro_usd': 100_000}})
     assert 'Current total allowance: 10 USDC' in text
-    assert 'Already used: 7 USDC' in text
-    assert 'Remaining allowance: 3 USDC' in text
+    assert 'Previously authorized exposure: 7 USDC' in text
+    assert 'Remaining signing allowance: 3 USDC' in text
     assert '0.1 USDC · protected policy setting' in text
     assert 'does not move any funds' in text
 

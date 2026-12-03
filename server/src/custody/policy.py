@@ -49,6 +49,10 @@ class Policy:
         self.db.commit()
         from src.custody.spending_approvals import initialize
         initialize(self.db)
+        from src.custody.allocation import initialize as initialize_allocation
+        initialize_allocation(self.db)
+        from src.custody.allocation import Allocation
+        Allocation(self).adopt_existing()
 
     @property
     def approval_base_settings(self):
@@ -328,6 +332,11 @@ class Policy:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             policy_digest = digest(self.settings)
+            from src.custody.allocation import Allocation
+            allocation = Allocation(self)
+            allocation_key = None
+            if operation == "sign_batch_payment" and args["primary_type"] == "ReceiveWithAuthorization":
+                allocation.ensure_not_cancelled(args)
             # Exact retries return the protected stored signature and never sign
             # or reserve twice, whatever policy was active when it was signed.
             previous = self.db.execute("SELECT result, policy_digest FROM signatures WHERE digest=? AND result IS NOT NULL",
@@ -357,7 +366,10 @@ class Policy:
                                     (replay_key, request_digest)).fetchone()
             if other and not replay_key.startswith(("tx:", "batch-voucher:", "batch-deposit:")):
                 raise ValueError("A different request already used this signing nonce")
+            allocation_key = allocation.before_sign(operation, args)
             self._reserve(replay_key, claims)
+            if operation in {"sign_x402_authorization", "sign_batch_payment"}:
+                allocation.require_capacity()
             self.db.execute("INSERT INTO signatures(replay_key,digest,policy_digest,result) VALUES(?,?,?,NULL)",
                             (replay_key, request_digest, policy_digest))
             self._record(operation, request_digest, "replacement_reserved" if other else "reserved")
@@ -380,6 +392,7 @@ class Policy:
         self.db.execute("UPDATE signatures SET result=? WHERE replay_key=? AND digest=?",
                         (canonical(result), replay_key, request_digest))
         self._confirm_released(replay_key, claims)
+        allocation.signed(allocation_key)
         self._record(operation, request_digest, "signed")
         self.db.commit()
         return result

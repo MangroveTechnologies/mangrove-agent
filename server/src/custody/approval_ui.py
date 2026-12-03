@@ -30,16 +30,47 @@ def optional_amount(value):
     return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
 
 
+def request_locked(plan):
+    """Only a draft or completed setup accepts new terms; uncertainty is immutable."""
+    return bool(plan) and plan.get('state') not in {'draft', 'ready'}
+
+
+def allocation_summary(snapshot):
+    """Display custody accounting without inferring bills from signing exposure."""
+    allocation = snapshot.get('allocation') or {}
+    if not allocation:
+        return 'Allocation accounting unavailable. Update the protected service before allocating more funds.'
+    labels = [
+        ('Total approved allowance', 'total_micro_usd'),
+        ('Actually spent on tools', 'actual_spent_micro_usd'),
+        ('Remaining allocated escrow', 'escrow_allocation_micro_usd'),
+        ('Pending deposit allocation', 'pending_deposit_micro_usd'),
+        ('Direct-payment authorization holds', 'direct_exposure_micro_usd'),
+        ('Other authorization holds', 'exposure_hold_micro_usd'),
+        ('Allowance not yet allocated', 'unallocated_micro_usd'),
+    ]
+    lines = [label + ': ' + optional_amount(allocation.get(key)) for label, key in labels]
+    if type(allocation.get('reserved_micro_usd')) is int:
+        lines.append('Pending tools within escrow (already included): ' + amount(allocation['reserved_micro_usd']))
+    if allocation.get('actual_spent_micro_usd') is None:
+        lines.append('Verified billing is unavailable; existing commitments remain held.')
+    if allocation.get('state') == 'overallocated':
+        lines.append('Existing commitments exceed this allowance. New commitments are blocked; recover the original operations or review a higher total.')
+    lines.append('Funding allocates allowance. Tool charges consume that allocation, without counting the deposit twice.')
+    return '\n'.join(lines)
+
+
 def allowance_summary(snapshot, *, include_balances=True):
     limits = snapshot.get('limits') or {}
     numbers = [
         'Current total allowance: ' + optional_amount(limits.get('total_micro_usd')),
-        'Already used: ' + optional_amount(limits.get('used_micro_usd')),
-        'Remaining allowance: ' + optional_amount(limits.get('remaining_micro_usd')),
+        'Previously authorized exposure: ' + optional_amount(limits.get('used_micro_usd')),
+        'Remaining signing allowance: ' + optional_amount(limits.get('remaining_micro_usd')),
     ] if include_balances else []
     return '\n'.join([*numbers,
         'Maximum per payment: ' + optional_amount(limits.get('max_payment_micro_usd')) + ' · protected policy setting',
-        '', 'Your new total includes previous spending. Increasing it does not move any funds.',
+        '', 'Your new total includes previous spending, escrow allocations and pending commitments. Increasing it does not move any funds.',
+        allocation_summary(snapshot) if snapshot.get('allocation') else '',
     ])
 
 
@@ -58,6 +89,7 @@ def funding_summary(snapshot, *, include_balances=True):
         '', 'Use Refresh balance after adding funds. Use USDC on the network shown above.',
         'Unclaimed escrow is not a promise of available tool credit; pending charges may still use it.',
         'Funding moves USDC into escrow only after your separate approval.',
+        'The deposit must fit within your unallocated allowance and all existing custody limits.',
         'Minimum new deposit: 5 USDC. Enter 0 for no new deposit; batch payments require existing escrow credit.',
         '', 'Escrow holds USDC for batch payments. Request unused funds back after outstanding charges settle. '
         'If the service cannot cooperate, initiate and finalize an on-chain withdrawal after the channel waiting period. Returns are not automatic.',
@@ -81,9 +113,15 @@ def guided_review_summary(plan, *, include_next_steps=True):
         'Withdrawal waiting period: ' + str(terms['withdraw_delay_seconds']) + ' seconds',
     ]
     if include_next_steps:
-        lines += ['', 'Approve the allowance first. This does not transfer funds.',
-        'If funding is requested, review and approve the exact deposit separately before submission.',
-        ]
+        state = plan.get('state', 'draft')
+        if state == 'draft':
+            lines += ['', 'Review the allowance first. This does not transfer funds.',
+                      'If funding is requested, review and approve the exact deposit separately before submission.']
+        elif state == 'permissions_pending':
+            lines += ['', 'Your allowance decision is recorded. Waiting for verified server acknowledgment; do not approve it again.']
+        elif state in {'funding_requested', 'funding_review', 'funding_submitting', 'needs_review'}:
+            lines += ['', 'These are the saved terms. Changing an input cannot change this pending request.',
+                      'Recover the original request, or cancel only when custody verifies it has not been approved or signed.']
     lines += ['Previous spending and existing payment checks remain in force.']
     return '\n'.join(lines)
 
@@ -796,8 +834,8 @@ def open_screen(controller):
     dash_values = []
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
-            ('Unclaimed escrow', 'Deposits less claimed payments. Pending charges may reduce available tool credit.'),
-            ('Remaining allowance', 'Active total allowance less previously authorized spending. This is not a balance.')]):
+            ('Allocated to escrow', 'Allowance assigned to escrow, excluding verified billed charges. Pending tools are included here.'),
+            ('Not yet allocated', 'Allowance not already spent, allocated or held. Existing signing limits still apply.')]):
         dash_metrics.columnconfigure(index, weight=1, uniform='dash')
         card = ttk.Frame(dash_metrics, padding=10, relief='groove', borderwidth=1)
         card.grid(row=0, column=index, sticky='nsew', padx=4)
@@ -821,16 +859,16 @@ def open_screen(controller):
         wallet = snapshot.get('selected_wallet') or 'No wallet selected'
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
         dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
-        dash_values[1].set(optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None))
-        dash_values[2].set(optional_amount(limits.get('remaining_micro_usd')))
+        allocation = snapshot.get('allocation') or {}
+        dash_values[1].set(optional_amount(allocation.get('escrow_allocation_micro_usd')))
+        dash_values[2].set(optional_amount(allocation.get('unallocated_micro_usd')))
         lines = ['Wallet: ' + wallet,
                  'Network: ' + ('Base Sepolia · test funds' if snapshot.get('chain_id') == 84532 else 'Base Mainnet'),
                  'Service: ' + str(snapshot.get('service_origin') or 'Unavailable'),
                  'Backup: ' + ('Confirmed' if entry and entry.backup_confirmed_at else 'Needs confirmation'), '',
                  'Available tool credit: checked by MangroveAI before paid requests', '',
-                 'Active allowance: ' + optional_amount(limits.get('total_micro_usd')),
-                 'Used allowance: ' + optional_amount(limits.get('used_micro_usd')),
-                 'Remaining allowance: ' + optional_amount(limits.get('remaining_micro_usd')),
+                 allocation_summary(snapshot), '',
+                 'Previously authorized signing exposure: ' + optional_amount(limits.get('used_micro_usd')),
                  'Maximum per payment: ' + optional_amount(limits.get('max_payment_micro_usd')), '',
                  'Setup: ' + str(plan.get('state') or 'Not completed').replace('_', ' ')]
         if plan.get('state') == 'ready':
@@ -869,6 +907,8 @@ def open_screen(controller):
         back_button.grid()
 
     def set_stage(stage):
+        if request_locked((guide['snapshot'] or {}).get('plan')):
+            stage = 'review'
         if stage != guide['stage']:
             guide_details.yview_moveto(0)
         guide['stage'] = stage
@@ -903,6 +943,10 @@ def open_screen(controller):
             funding_choice.set('0')
         wallet_options()
         plan = snapshot.get('plan')
+        if request_locked(plan):
+            # Never leave an editable-looking amount different from durable terms.
+            total_choice.set(amount(plan['summary']['total_limit_micro_usd']).split(' ')[0])
+            funding_choice.set(amount(plan['summary']['funding_micro_usd']).split(' ')[0])
         if stage:
             if stage != guide['stage']:
                 guide_details.yview_moveto(0)
@@ -943,9 +987,10 @@ def open_screen(controller):
 
     def prepare_review():
         existing = (guide['snapshot'] or {}).get('plan') or {}
-        if existing.get('state') not in {None, 'draft', 'ready'}:
+        if request_locked(existing):
             set_stage('review')
-            status.set('An earlier setup is still in progress. Review its original terms before making another change.')
+            status.set('The saved ' + amount(existing['summary']['funding_micro_usd'])
+                       + ' request is still in progress. No edited amount has been saved.')
             return
         try:
             total, funding = parse_amount(total_choice.get()), parse_amount(funding_choice.get())
@@ -977,6 +1022,10 @@ def open_screen(controller):
             identifier, revision = plan['id'], plan['review_digest']
             task(lambda: controller.guided_approve(identifier, revision), apply_snapshot,
                  'Recording your spending approval. Any deposit still needs its own separate approval.')
+
+    def skip_funding():
+        funding_choice.set('0')
+        prepare_review()
 
     def approve_plan_funding():
         plan = (guide['snapshot'] or {}).get('plan')
@@ -1063,6 +1112,19 @@ def open_screen(controller):
             task(lambda: controller.guided_retry(identifier), apply_snapshot,
                  'Resuming the original setup with its existing approval and deposit identities.')
 
+    def cancel_plan():
+        plan = (guide['snapshot'] or {}).get('plan') or {}
+        if not plan.get('can_cancel') or not hasattr(controller, 'guided_cancel'):
+            return
+        if not messagebox.askyesno('Cancel original request',
+                'Cancel the saved ' + amount(plan['summary']['funding_micro_usd'])
+                + ' funding request? Custody will refuse if approval or signing has started. '
+                'Any replacement amount needs a fresh review.', parent=root):
+            return
+        task(lambda: controller.guided_cancel(plan['id'], plan['review_digest']),
+             lambda result: apply_snapshot(result, 'allowance'),
+             'Checking and retiring the original unapproved request. No funds are moved.')
+
     def render_guide():
         stage, snapshot = guide['stage'], guide['snapshot'] or {}
         active = stage if stage in step_pages else 'review'
@@ -1071,7 +1133,7 @@ def open_screen(controller):
         content.lift()
         order = list(step_pages)
         plan = snapshot.get('plan') or {}
-        locked = plan.get('state') not in {None, 'draft', 'ready'}
+        locked = request_locked(plan)
         for key, tab in step_pages.items():
             enabled = key == active or (not guide['busy'] and not locked and order.index(key) <= order.index(active))
             steps.tab(tab, state='normal' if enabled else 'disabled')
@@ -1081,7 +1143,7 @@ def open_screen(controller):
             metrics.grid()
             if stage == 'allowance':
                 limits = snapshot.get('limits') or {}
-                labels = ['Active allowance', 'Already used', 'Remaining after approval']
+                labels = ['Active allowance', 'Signing exposure', 'Remaining signing limit']
                 values = [optional_amount(limits.get(key)) for key in ('total_micro_usd', 'used_micro_usd', 'remaining_micro_usd')]
                 try:
                     values[2] = optional_amount(parse_amount(total_choice.get()) - limits.get('used_micro_usd', 0))
@@ -1153,6 +1215,9 @@ def open_screen(controller):
             show_text(guide_details, funding_summary(snapshot, include_balances=False))
             back('Back to allowance', lambda: set_stage('allowance'))
             action('Review setup', prepare_review)
+            alternate_button.configure(text='Skip funding', command=skip_funding,
+                                       state='disabled' if guide['busy'] else 'normal')
+            alternate_button.grid()
         elif stage in {'review', 'ready'}:
             plan = snapshot.get('plan')
             if not plan:
@@ -1207,7 +1272,11 @@ def open_screen(controller):
                 if not snapshot.get('agent_connected', False) and state in {'funding_requested', 'funding_submitting'}:
                     status.set('Waiting for the restricted agent to connect. This original setup will continue when it returns.')
                 back('Back to payment guide', lambda: set_stage('wallet'))
-        if guide['busy']:
+        if locked and plan.get('can_cancel') and hasattr(controller, 'guided_cancel'):
+            alternate_button.configure(text='Cancel unapproved request', command=cancel_plan,
+                                       state='disabled' if guide['busy'] else 'normal')
+            alternate_button.grid()
+        if guide['busy'] or locked:
             for widget in (wallet_picker, amount_entry):
                 widget.configure(state='disabled')
         else:

@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from src.custody import guided_setup, receipt_transport, service_authority
 from src.custody.policy import canonical, digest
 from src.custody.wallet_enrollment import Enrollment
+
 from tests.unit.test_spending_approvals import approvals  # noqa: F401
 
 
@@ -56,9 +56,15 @@ def correction(approvals, monkeypatch):  # noqa: F811
     enrollment.approve(review['review_digest'], a.wallet, 1_000_000, 10_000_000)
     guide = guided_setup.GuidedSetup(a.policy)
     guide.select(a.wallet)
-    plan = guide.plan(10_000_000, 10_000_000)['plan']
-    guide.approve(plan['id'], plan['review_digest'])
-    guide.report(plan['id'], 'error', error_code='PREPARATION_UNAVAILABLE')
+    # Simulate a persisted pre-allocation plan: old code allowed a 10-USDC
+    # funding intent despite 7-USDC historical use. New preparation must not.
+    plan = guide.plan(10_000_000, 0)['plan']
+    plan['summary']['funding_micro_usd'] = 10_000_000
+    plan['review_digest'] = digest({'summary': plan['summary'], 'base': a.policy.approval_base_settings, 'enrollment': None})
+    plan.update(state='needs_review', error_code='PREPARATION_UNAVAILABLE')
+    state = guide._load()
+    state['plan'] = plan
+    guide._save(state)
     c = service_authority.AuthorityCorrection(a.policy)
     c.begin()
     candidate = signed({**metadata, 'receiver_authorizer': '0x'+'33'*20, 'challenge': c._load()['challenge']})

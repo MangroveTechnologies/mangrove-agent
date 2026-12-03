@@ -360,7 +360,7 @@ from verified current results, never infer control from local row presence.
 
 ## SOURCE: .claude/rules/risk-management.md
 
-<!-- sha256: 8690e3091721c40a6c6988e2cb47cefeeffafd146d1577d542231d00d7e54399 -->
+<!-- sha256: 39223bb1470c0650f394a7c7d929e2aae88bcd32c0d1fb3db30e4fd5fb6cddff -->
 
 # Risk Management -- What Happens Behind the Scenes
 
@@ -508,6 +508,16 @@ Chat may propose a spending change, but independent human approval is required.
 budget or alter configuration to bypass custody. Without human approval, stop
 paid work when the allowance is insufficient. Escrow funding remains a separate
 exact deposit approval; a higher spending limit does not transfer funds.
+
+Escrow allocates capacity within that total; it is not extra spending permission.
+For a 10-USDC allowance, depositing 6 leaves 4 unallocated. After verified tool
+charges of 2, 4 remains allocated to escrow and 4 remains unallocated. Never add
+the deposit and the charges twice. Pending tools occupy their existing escrow
+allocation; pending deposits and uncertain authorizations retain their holds.
+Custody enforces this shared allocation while preserving its independent gross
+deposit and signing-exposure limits. Show actual billed charges only from verified
+accounting, separately from authorized exposure. A refund promise, wall-clock
+expiry or missing transaction is not evidence that capacity is available again.
 
 REST equivalents are `GET /api/v1/agent/x402/spend[/payments]` and
 `GET`/`POST /api/v1/agent/x402/spend/approvals`. Paper trading, local tools and

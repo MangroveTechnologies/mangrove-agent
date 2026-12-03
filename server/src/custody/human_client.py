@@ -113,6 +113,9 @@ class RemoteApprovals:
     def guided_retry(self, plan_id):
         return self.client.call('guided_retry', {'plan_id': plan_id})
 
+    def guided_cancel(self, plan_id, review_digest):
+        return self.client.call('guided_cancel', {'plan_id': plan_id, 'review_digest': review_digest})
+
     def list_wallets(self):
         return [SimpleNamespace(**item) for item in self.client.call('list_wallets', {})]
 

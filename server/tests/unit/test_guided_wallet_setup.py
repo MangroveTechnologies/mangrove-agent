@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from src.services import batch_payment_service as batch
 from src.services import guided_wallet_setup as bridge
 
@@ -28,6 +27,7 @@ def guided(monkeypatch, tmp_path):
     config.write_text(json.dumps({'API_KEYS': ['synthetic'], 'unrelated_usage': 7, 'X402_SPEND_CAP_USD': 10}))
     monkeypatch.setattr(bridge, '_config_path', lambda: config)
     monkeypatch.setattr(bridge, 'status', lambda: copy.deepcopy(snapshot))
+    monkeypatch.setattr(bridge, '_ACCOUNTING_RETRY', {'challenge': None, 'attempts': 0, 'after': 0.0})
     monkeypatch.setattr(bridge.wallet_setup, 'status', lambda _: readiness)
     for key in ('X402_PAYER_WALLET', 'X402_SPEND_CAP_USD', 'X402_BATCH_ENABLED'):
         monkeypatch.setattr(bridge.app_config, key, None)
@@ -79,6 +79,20 @@ def test_mismatched_approved_cap_refuses_mirroring_and_funding(guided):
     assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == 10
 
 
+def test_completed_plan_mirrors_later_independently_approved_cap(guided):
+    snapshot, readiness, config, _, prepare, submit = guided
+    snapshot['plan']['state'] = 'ready'
+    snapshot['limits'] = {'total_micro_usd': 30_000_000}
+    readiness['limits']['lifetime_micro_usd'] = 30_000_000
+    bridge.progress()
+    assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == 30
+    assert bridge._settings_match(snapshot)
+    snapshot['limits']['total_micro_usd'] = 31_000_000
+    assert not bridge._settings_match(snapshot)
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
 def test_zero_funding_never_prepares_a_default_deposit(guided):
     snapshot, _, _, _, prepare, submit = guided
     snapshot['plan']['summary']['funding_micro_usd'] = 0
@@ -119,6 +133,40 @@ def test_concurrent_poll_does_not_repeat_operations(guided):
     guided[4].assert_not_called()
 
 
+def test_other_process_progress_lock_blocks_duplicate_work(guided):
+    import fcntl
+    path = guided[2].parent / '.guided-progress.lock'
+    path.touch(mode=0o600)
+    with path.open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert bridge.progress()['bridge_state'] == 'busy'
+        guided[4].assert_not_called()
+    bridge.progress()
+    guided[4].assert_called_once()
+
+
+def test_progress_lock_rejects_symlink(guided):
+    path = guided[2].parent / '.guided-progress.lock'
+    path.symlink_to(guided[2])
+    with pytest.raises(OSError):
+        bridge.progress()
+    guided[4].assert_not_called()
+
+
+def test_accounting_receipt_relay_cannot_approve_or_block_deposit(guided, monkeypatch):
+    snapshot, _, _, report, prepare, _ = guided
+    snapshot['accounting_challenge'] = 'aa' * 32
+    receipt = {'body': {'synthetic': True}, 'signature': 'untrusted-until-custody-verifies'}
+    request = Mock(return_value=(200, {'accounting_receipt': receipt}))
+    monkeypatch.setattr(batch, 'request', request)
+    bridge.progress()
+    request.assert_called_once_with('GET', 'channel-status', params={'challenge': 'aa' * 32})
+    report.assert_any_call('guided_accounting_report', {'receipt': receipt})
+    prepare.assert_called_once()
+    request.side_effect = OSError('private-error')
+    assert bridge.progress().get('bridge_error') is None
+
+
 @pytest.mark.parametrize('mode', ['api-key', 'oauth'])
 def test_non_wallet_mode_never_contacts_custody(monkeypatch, mode):
     monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', mode)
@@ -143,26 +191,27 @@ def test_guided_routes_keep_existing_api_key_dependency(monkeypatch):
             assert getattr(client, method)(path, headers={'X-API-Key': 'synthetic-local-key'}).status_code == 200
 
 
-def test_cli_guided_path_polls_without_wallet_or_escrow_prompts(monkeypatch):
+def test_cli_guided_path_observes_without_driving_payment_work(monkeypatch):
     spec = importlib.util.spec_from_file_location('guided_setup_cli', Path(__file__).resolve().parents[3] / 'scripts/setup_support.py')
     setup = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(setup)
     config = {'MANGROVE_ACCESS_MODE': 'x402', 'CUSTODY_SOCKET': '/synthetic/socket'}
     calls = []
-    progress_states = iter(['needs_review', 'ready'])
+    progress_states = iter(['needs_review', 'ready', 'ready', 'ready'])
     def request(cfg, path, payload=None, **kwargs):
         calls.append(path)
-        state = next(progress_states) if path.endswith('/progress') else 'ready'
+        assert payload is None
+        state = next(progress_states)
         return {'supported': True, 'settings_synced': True, 'plan': {'state': state}}
     monkeypatch.setattr(setup.time, 'sleep', lambda _: None)
     monkeypatch.setattr(setup, 'request', request)
     monkeypatch.setattr(setup, 'read_config', lambda: config)
     monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
-    monkeypatch.setattr(setup, 'choose', lambda *_: pytest.fail('Guided setup must not prompt twice'))
+    monkeypatch.setattr(setup, 'choose', lambda *_: '1')
     setup.onboard(config)
     setup.finish_onboarding(config)
     setup.setup_escrow({**config, 'X402_BATCH_ENABLED': True})
-    assert '/api/v1/agent/wallet/guided-setup/progress' in calls
+    assert '/api/v1/agent/wallet/guided-setup/progress' not in calls
     assert all('guided-setup' in path for path in calls)
 
 
@@ -262,3 +311,12 @@ def test_submission_uncertainty_is_reported_under_original_plan(guided):
         'error_code': 'SUBMISSION_UNCERTAIN'})
     assert snapshot['plan']['deposit_id'] == 'deposit-original'
     prepare.assert_not_called()
+
+
+def test_cli_finish_later_never_drives_or_waits_for_payments(monkeypatch):
+    spec = importlib.util.spec_from_file_location('defer_setup_cli', Path(__file__).resolve().parents[3] / 'scripts/setup_support.py')
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    monkeypatch.setattr(setup, 'choose', lambda *_: '4')
+    monkeypatch.setattr(setup, 'request', Mock(side_effect=AssertionError('No request after deferral')))
+    setup.guided_onboard({}, {'supported': True, 'plan': None})

@@ -13,6 +13,7 @@ import uuid
 
 from src.custody import receipt_transport, runtime
 from src.custody.action_requests import ActionRequests
+from src.custody.allocation import Allocation
 from src.custody.policy import canonical, digest, integer
 from src.custody.spending_approvals import MAX_LIMIT, SpendingApprovals
 from src.custody.wallet_enrollment import Enrollment
@@ -34,6 +35,7 @@ class PublicChain:
             raise ValueError('Invalid protected chain configuration')
         self.url = urls.get(f'eip155:{chain}') or RPC_DEFAULTS[chain]
         self.deadline = time.monotonic() + 8
+        self.receipt_block = None
 
     def __call__(self, method, params):
         if method not in {'eth_chainId', 'eth_getBlockByNumber', 'eth_call', 'eth_getTransactionReceipt'}:
@@ -47,7 +49,10 @@ class PublicChain:
         body = response.json()
         if not isinstance(body, dict) or body.get('jsonrpc') != '2.0' or body.get('id') != 1 or 'error' in body or 'result' not in body:
             raise ValueError('Chain read did not return a verified result')
-        return body['result']
+        result = body['result']
+        if method == 'eth_getTransactionReceipt' and isinstance(result, dict) and re.fullmatch(r'0x[0-9a-fA-F]+', result.get('blockNumber', '')):
+            self.receipt_block = int(result['blockNumber'], 16)
+        return result
 
     def close(self):
         pass  # Each bounded transport child closes and reaps its own connection.
@@ -201,13 +206,18 @@ class GuidedSetup:
         if plan and plan.get('deposit_id'):
             request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
             plan['funding_request'] = request
-            if request['state'] in {'rejected', 'expired'} and plan['state'] == 'funding_review':
+            if request['state'] in {'rejected', 'expired', 'cancelled'} and plan['state'] == 'funding_review':
                 plan.update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED')
+        if plan:
+            plan['can_cancel'] = self._can_cancel(plan)
+        allocation = Allocation(self.policy)
+        challenge = allocation.challenge() if value['selected_wallet'] else None
         self._save(value)
         balance = value.get('balance') or {'state': 'not_checked', 'wallet_micro_usd': None,
                                          'escrow_onchain_micro_usd': None, 'checked_at': None}
         return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
+                'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 20}
 
     def select(self, wallet_address):
@@ -228,6 +238,7 @@ class GuidedSetup:
         self._wallet(value['selected_wallet'])
         try:
             value['balance'] = self._balances(value['selected_wallet'])
+            Allocation(self.policy).reconcile_returns(value['selected_wallet'])
         except Exception:  # noqa: BLE001 -- RPC payloads/errors are not display data
             value['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
                                 'escrow_onchain_micro_usd': None, 'checked_at': None}
@@ -239,7 +250,7 @@ class GuidedSetup:
         self._wallet(wallet, backup=True)
         total, funding = integer(total, minimum=1), integer(funding)
         limits = self._limits(wallet)
-        if total > MAX_LIMIT or total < limits['used_micro_usd'] or funding > MAX_LIMIT or (funding and funding < 5_000_000):
+        if total > MAX_LIMIT or total < max(limits['used_micro_usd'], Allocation(self.policy).components()['committed']) or funding > MAX_LIMIT or (funding and funding < 5_000_000):
             raise ValueError('Allowance or funding amount is outside supported limits')
         chain, origin = self._context()
         per_payment = limits['max_payment_micro_usd'] or DEFAULT_PAYMENT
@@ -249,6 +260,8 @@ class GuidedSetup:
         if enrollment:
             per_payment = enrollment['per_payment_micro_usd']
         if funding:
+            if funding + Allocation(self.policy).components()['committed'] > total:
+                raise ValueError('Deposit exceeds the unallocated spending allowance')
             balance = self._balances(wallet)
             if balance['wallet_micro_usd'] < funding:
                 raise ValueError('The wallet does not have enough USDC on this network')
@@ -402,6 +415,13 @@ class GuidedSetup:
             if error_code not in ERRORS or plan['state'] == 'ready':
                 raise ValueError('Invalid recovery state')
             plan.update(state='needs_review', error_code=error_code)
+        elif phase == 'expired':
+            if deposit_id != plan.get('deposit_id') or not deposit_id:
+                raise ValueError('Recover the original deposit identity')
+            with self.db:
+                Allocation(self.policy).expire(deposit_id)
+                self.db.execute("UPDATE escrow_review_requests SET state='cancelled' WHERE identifier=?", (deposit_id,))
+            value['plan'] = None
         elif phase in {'prepared', 'submitted', 'confirmed'}:
             deposit_id = str(uuid.UUID(deposit_id))
             if plan['summary']['funding_micro_usd'] <= 0 or (plan.get('deposit_id') and plan['deposit_id'] != deposit_id):
@@ -441,7 +461,9 @@ class GuidedSetup:
                     # approval. Expiry cannot prevent recovering a mined receipt.
                     chain = args['domain']['chainId']
                     channel = compute_channel_id(ChannelConfig.from_dict(args['channel_config']), chain).lower()
-                    confirm_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=PublicChain(chain))
+                    rpc = PublicChain(chain)
+                    confirm_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=rpc)
+                    Allocation(self.policy).confirmed(deposit_id, rpc.receipt_block)
                     plan.update(state='ready', transaction=transaction)
         else:
             raise ValueError('Unsupported setup report')
@@ -467,3 +489,37 @@ class GuidedSetup:
         if plan and plan.get('deposit_id') == identifier:
             if plan['summary']['funding_micro_usd'] != amount or plan['summary']['wallet_address'] != args['wallet_address'].lower():
                 raise ValueError('Funding terms changed')
+
+    def _can_cancel(self, plan):
+        if plan['state'] == 'draft':
+            return True
+        if plan['state'] not in {'funding_review', 'needs_review'} or not plan.get('deposit_id'):
+            return False
+        if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
+            return False
+        return ActionRequests(self.policy).can_cancel(plan['deposit_id'])
+
+    def cancel(self, plan_id, review_digest):
+        runtime.require()
+        value = self._load()
+        plan = value.get('plan')
+        if not plan or plan['id'] != plan_id or plan['review_digest'] != review_digest or not self._can_cancel(plan):
+            raise ValueError('Only a provably unapproved request can be cancelled; recover the original operation')
+        if plan.get('deposit_id'):
+            requests = ActionRequests(self.policy)
+            request = requests.get_escrow(plan['deposit_id'])
+            requests.cancel(plan['deposit_id'], request['revision'])
+        # The deposit tombstone is durable first. A crash here leaves a safely
+        # cancelled request the same operation can finish clearing on retry.
+        value['plan'] = None
+        self._save(value)
+        return self.status()
+
+    def report_accounting(self, receipt):
+        value = self._load()
+        if not value.get('selected_wallet'):
+            raise ValueError('Select a custody wallet before accounting reconciliation')
+        chain, origin = self._context()
+        with self.db:
+            Allocation(self.policy).accept_accounting(receipt, value['selected_wallet'], chain, origin)
+        return self.status()

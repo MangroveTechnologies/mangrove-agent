@@ -70,7 +70,10 @@ def ensure_agent_home(agent):
         AGENT_HOME.mkdir(mode=0o700)
     except FileExistsError:
         # Existing directories are verified, not recursively chowned or reset.
-        owned(AGENT_HOME, agent.pw_uid, private=True)
+        # Reuse the launcher's exact macOS login-home ACL exception. This
+        # accepts no access-granting ACE and never changes home permissions.
+        launcher = module('payment_home_check', ROOT / 'scripts/setup-payment-wallet.py')
+        launcher.check_home(AGENT_HOME, owner=agent.pw_uid)
         if not AGENT_HOME.is_dir():
             raise ValueError('Restricted account home must be a protected directory')
         return
@@ -728,48 +731,11 @@ def upgrade(snapshot, source_revision, snapshot_sha256):
 
 def resume():
     record = protected_record()
-    connector = module('bootstrap_connector', TEMPLATE / 'scripts/connect-custody.py')
-    settings = connector.inspect_policy(POLICY)
-    connector.verify_socket(settings)
-    agent = pwd.getpwuid(os.geteuid())
-    if agent.pw_name != record['agent_user'] or Path.home() != Path(agent.pw_dir):
-        raise ValueError('Restricted login identity/home does not match custody installation.')
-    workspace = Path(agent.pw_dir) / 'MangroveAgent'
-    marker = workspace / '.custody-workspace.json'
-    if workspace.exists() or workspace.is_symlink():
-        owned(workspace, agent.pw_uid, private=True)
-        owned(marker, agent.pw_uid, private=True)
-        if json.loads(marker.read_text()) != {'revision': record['revision']}:
-            helper = module('custody_workspace_upgrade', TEMPLATE / 'scripts/custody_upgrade.py')
-            helper.update_workspace(workspace, TEMPLATE, INSTALL / 'source-history', record['revision'], marker, owned)
-    else:
-        os.umask(0o077)
-        shutil.copytree(TEMPLATE, workspace)
-        workspace.chmod(0o700)
-        marker.write_text(json.dumps({'revision': record['revision']}))
-    support = module('bootstrap_setup', workspace / 'scripts/setup_support.py')
-    config = workspace / 'server/src/config/local-config.json'
-    if not config.exists():
-        # A separate port avoids interfering with the administrator's old agent.
-        run(PYTHON, '-I', workspace / 'scripts/setup_support.py', 'configure', '--auth', 'x402',
-            '--yes', '--url', 'http://127.0.0.1:9083')
-        cfg = support.read_config(config)
-        cfg.update(record['routing'])
-        support.atomic_config(cfg, config)
-    connector.connect(POLICY, config)
-    os.chdir(workspace)
-    env = {'HOME': agent.pw_dir, 'USER': agent.pw_name, 'LOGNAME': agent.pw_name, 'SHELL': '/bin/zsh',
-           'PATH': str(PYTHON.parent) + ':/usr/bin:/bin:/usr/sbin:/sbin', 'TERM': os.environ.get('TERM', 'xterm-256color')}
-    # No privileged or inherited credential environment reaches the agent.
-    try:
-        # This noninteractive startup has no human approvals. Keep routine
-        # installation output quiet, but retain the complete diagnostic on error.
-        run('/bin/bash', workspace / 'scripts/setup.sh', '--auth', 'x402', '--no-mcp', '--skip-tour', '--yes',
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    except subprocess.CalledProcessError as error:
-        if error.stdout:
-            print(error.stdout, file=sys.stderr, end='')
-        raise
+    launcher = module('payment_wallet_setup', TEMPLATE / 'scripts/setup-payment-wallet.py')
+    workspace = launcher.prepare_installed(POLICY, TEMPLATE, record, owned=owned, history=INSTALL / 'source-history')
+    code = launcher.start(workspace, python=PYTHON, quiet=True)
+    if code:
+        raise ValueError('Restricted agent startup failed. Resume setup after resolving the displayed error; existing state was preserved.')
     print('Agent ready. Coding clients must use the mangrove-agent account.')
 
 

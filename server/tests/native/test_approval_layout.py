@@ -203,13 +203,12 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertIsNone(button('Go to wallet overview'))
                 plans_before = len([call for call in controller.calls if call[0] == 'plan'])
                 click('Back')
-                click('Continue to allowance')
-                click('Continue to funding')
-                click('Review setup')
                 root.update()
+                self.assertIsNone(button('Continue to allowance'))
+                self.assertIsNone(button('Review setup'))
+                self.assertFalse(any(isinstance(w, ttk.Entry) and w.winfo_ismapped()
+                                     and str(w.cget('state')) != 'disabled' for w in children(root)))
                 self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
-                self.assertTrue(any(isinstance(w, ttk.Label) and w.cget('textvariable')
-                    and 'earlier setup is still in progress' in str(root.getvar(w.cget('textvariable'))) for w in children(root)))
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
                 pump(lambda: button('Go to wallet overview') is not None, timeout=7)
             else:

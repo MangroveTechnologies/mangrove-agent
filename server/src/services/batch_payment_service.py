@@ -188,7 +188,7 @@ def status():
             ClientChannelStorage().reconcile(network, config, {**item, 'network': network})
     with spend_service._budget_transaction() as conn:
         pending = conn.execute("SELECT d.id,d.state,d.channel_id,c.config_json,c.network FROM x402_batch_deposits d "
-                               "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired')").fetchall()
+                               "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired','cancelled')").fetchall()
     pending = [{'depositId': row['id'], 'state': row['state'], 'channelId': row['channel_id']} for row in pending
                if row['network'] == network and json.loads(row['config_json'])['payer'].lower() == wallet.lower()]
     return {'enabled': True, **body, 'pendingDeposits': pending}
@@ -230,6 +230,33 @@ def deposit_approval_status(identifier):
     return {'depositId': identifier, 'state': reviewed['state']}
 
 
+def reconcile_cancelled_deposits():
+    """Retire only exact unsigned requests tombstoned by authenticated custody.
+
+    Custody rejects cancellation after approval/signing and blocks the old terms
+    permanently. Missing local payload alone is never proof of non-signing.
+    """
+    from src.custody import client, runtime
+    from src.custody.policy import digest
+    if not client.configured() or runtime.active():
+        return
+    with spend_service._budget_transaction() as conn:
+        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' AND payload IS NULL LIMIT 100").fetchall()
+    for row in rows:
+        try:
+            reviewed = client.call('escrow_review_status', {'identifier': row['id']})
+        except client.CustodyRefused:
+            continue  # Older service or undelivered proposal; keep original hold.
+        expected = payment_operations.unseal(row['request'])['approval']
+        if (reviewed.get('state') != 'cancelled' and reviewed.get('cancellation_proven') is not True
+                or reviewed.get('revision') != digest(expected)):
+            continue
+        with spend_service._budget_transaction() as conn:
+            conn.execute("UPDATE x402_batch_deposits SET state='cancelled',updated_at=? "
+                         "WHERE id=? AND request=? AND state='approval_required' AND payload IS NULL",
+                         (spend_service._now(), row['id'], row['request']))
+
+
 def prepare_deposit(*, top_up=False, amount_usdc=None):
     result = _prepare_deposit(top_up=top_up, amount_usdc=amount_usdc)
     if result.get('state') != 'approval_required':
@@ -252,6 +279,7 @@ def prepare_deposit(*, top_up=False, amount_usdc=None):
 def _prepare_deposit(*, top_up=False, amount_usdc=None):
     requested = deposit_amount(amount_usdc)
     wallet, network = _identity()
+    reconcile_cancelled_deposits()
     inventory = status()  # Never convert failure or missing server state into zero funds.
     terms, config, key = _deposit_terms(wallet, network)
     matching = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
@@ -278,7 +306,7 @@ def _prepare_deposit(*, top_up=False, amount_usdc=None):
             raise ChannelUnavailable('Recover the outstanding tool operation before preparing a deposit.')
         if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending refund before depositing.')
-        existing = conn.execute("SELECT id,state,request FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired')", (key,)).fetchone()
+        existing = conn.execute("SELECT id,state,request FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
         if existing:
             saved = payment_operations.unseal(existing['request'])
             approval = saved['approval']
@@ -325,8 +353,8 @@ def submit_deposit(deposit_id):
     args = record['approval']['arguments']
     if args['wallet_address'].lower() != wallet.lower() or args['domain']['chainId'] != int(network.split(':')[1]):
         raise ChannelUnavailable('Select the original wallet and network to recover this deposit.')
-    if row['state'] == 'expired':
-        return {'depositId': deposit_id, 'state': 'expired'}
+    if row['state'] in {'expired', 'cancelled'}:
+        return {'depositId': deposit_id, 'state': row['state']}
     if row['state'] in {'submitted', 'review', 'confirmed'}:
         code, recovered = request('GET', 'operation-status', params={'operation_id': deposit_id},
                                   headers={'X-Payment-Recovery-Token': record['recoveryToken']})
@@ -461,7 +489,7 @@ def prepare_refund(channel_id):
         row = conn.execute('SELECT pending_operation,context FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if not row or row['pending_operation'] or payment_operations.unseal(row['context'])['chargedCumulativeAmount'] != str(cumulative):
             raise ChannelUnavailable('Channel changed while preparing refund; recover or refresh first.')
-        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired')", (key,)).fetchone():
+        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone():
             raise ChannelUnavailable('Resolve the pending deposit before requesting unused funds.')
         conn.execute('INSERT INTO x402_batch_refunds(id,channel_id,request,state,updated_at) VALUES(?,?,?,?,?)',
                      (identifier, key, payment_operations.seal(record), 'prepared', spend_service._now()))
@@ -562,7 +590,7 @@ def expire_deposit(deposit_id):
     wallet, network = get_payer_wallet(), get_network()
     if wallet.lower() != args['wallet_address'].lower() or network != row['network']:
         raise ChannelUnavailable('Select the original deposit wallet and network.')
-    if row['state'] in {'confirmed', 'expired'}:
+    if row['state'] in {'confirmed', 'expired', 'cancelled'}:
         return {'depositId': deposit_id, 'state': row['state']}
     urls = configured_urls()
     if network not in urls:

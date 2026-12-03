@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 
+from src.custody.allocation import Allocation
 from src.custody.policy import canonical, digest
 
 
@@ -28,6 +29,7 @@ class ActionRequests:
         if prior:
             if prior[0] == revision:
                 return self.get_escrow(identifier)
+        Allocation(self.policy).ensure_not_cancelled(request['arguments'])
         # A durable exact retry remains inspectable after expiry. New or
         # renewed terms must pass current validation before entering the queue.
         validate(**request['arguments'])
@@ -44,6 +46,7 @@ class ActionRequests:
                            (int(time.time()),)).fetchone()[0] >= 50:
             raise ValueError('Review existing escrow requests first')
         with self.db:
+            Allocation(self.policy).reserve_deposit(request['arguments'], identifier)
             self.db.execute('INSERT INTO escrow_review_requests VALUES(?,?,?,?)',
                             (identifier, revision, canonical(request), 'pending'))
         return self.get_escrow(identifier)
@@ -55,8 +58,11 @@ class ActionRequests:
         if row is None:
             raise ValueError('Escrow request not found')
         request = json.loads(row[1])
-        state = 'expired' if request['arguments']['message']['validBefore'] <= int(time.time()) else row[2]
-        return dict(identifier=identifier, revision=row[0], request=request, state=state)
+        state = ('expired' if row[2] not in {'cancelled', 'rejected'} and request['arguments']['message']['validBefore'] <= int(time.time()) else row[2])
+        result = dict(identifier=identifier, revision=row[0], request=request, state=state)
+        if state == 'rejected' and self.db.execute("SELECT 1 FROM allowance_deposits WHERE identifier=? AND state='cancelled'", (identifier,)).fetchone():
+            result['cancellation_proven'] = True
+        return result
 
     def list_escrow(self):
         return [self.get_escrow(row[0]) for row in self.db.execute(
@@ -71,6 +77,26 @@ class ActionRequests:
         if record['revision'] != expected_digest or record['state'] != 'pending':
             raise ValueError('Escrow request changed or is no longer pending')
         with self.db:
+            if state == 'rejected':
+                Allocation(self.policy).cancel(record['request']['arguments'], identifier)
             self.db.execute('UPDATE escrow_review_requests SET state=? WHERE identifier=? AND revision=?',
                             (state, identifier, expected_digest))
+        return self.get_escrow(identifier)
+
+    def can_cancel(self, identifier):
+        rows = self.db.execute('SELECT request,state FROM escrow_review_requests WHERE identifier=?', (identifier,)).fetchall()
+        return bool(rows) and all(state != 'approved' and Allocation(self.policy).can_cancel(json.loads(raw)['arguments'])
+                                  for raw, state in rows)
+
+    def cancel(self, identifier, expected_digest):
+        from src.custody import runtime
+        runtime.require()
+        record = self.get_escrow(identifier)
+        if record['revision'] != expected_digest or not self.can_cancel(identifier):
+            raise ValueError('Approved, signed or uncertain deposit cannot be cancelled')
+        # Caller holds daemon dispatch lock; tombstone and decision commit together.
+        with self.db:
+            Allocation(self.policy).cancel(record['request']['arguments'], identifier)
+            self.db.execute("UPDATE escrow_review_requests SET state='cancelled' WHERE identifier=?", (identifier,))
+            self.policy._record('cancel_escrow', expected_digest, 'cancelled')
         return self.get_escrow(identifier)

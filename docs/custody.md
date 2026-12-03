@@ -220,8 +220,8 @@ selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
 4. Revokes the administrator terminal's sudo ticket and switches with `su` to
    the restricted account, asking for that account's password. The restricted
    process prepares `~/MangroveAgent`, generates its own local API credentials,
-   connects custody, and starts the ordinary agent on port 9083 without wallet
-   prompts. It does not approve a wallet action or a payment.
+   connects custody, and starts the ordinary agent on an available loopback port
+   from 9082 through 9102 without wallet prompts. Existing saved ports are preserved. It does not approve a wallet action or a payment.
 5. Opens the independent approval app after restricted startup succeeds, then
    exits the administrator setup. Its dedicated idle single-tab Terminal window
    closes automatically. Errors remain visible; other tabs/windows are not closed.
@@ -242,8 +242,12 @@ reviewed code update described above, preserving configuration and private
 state. A custom custody socket is never silently replaced. Installations
 without this guide's completion record and interrupted initial installations
 still require administrator inspection. The restricted workspace is a source
-snapshot, not a Git checkout. Your original checkout and any legacy wallets
-remain intact.
+snapshot, not a Git checkout. Its protected snapshot adapter shares private
+configuration and startup logic with `setup-payment-wallet.py`; manifest-based
+updates retain the original workspace and journals. Your original checkout and
+any legacy wallets remain intact. The interactive restricted CLI offers Observe
+wallet setup or Finish later. It reads status without driving payment progress;
+the background worker owns execution of already-approved operations.
 
 The separate Terminal must be controlled by the human, outside the coding
 client. Opening a window or checking a TTY cannot prove human independence, and
@@ -252,6 +256,14 @@ Run the coding client under the restricted account using its own sign-in.
 The installer no longer leaves a coding shell open. Open a separate restricted
 login when you want to run a coding client; closing the installer does not
 change the privileges of an existing desktop client.
+The `scripts/client_session.py codex` and `grok` launchers verify the actual
+restricted UID, privileged group exclusions, protected policy and custody peer
+before exporting the local credential to a new x402 client. For a custom
+installation, pass `--custody-policy` with its existing root-owned policy path;
+the configured socket and custody UID must match. This preflight does not switch
+users or replace the full host privilege review. API-key/OAuth launches retain
+their ordinary flow. Use the restricted account's own client sign-in.
+
 
 ### Guided fresh installation on macOS
 
@@ -317,9 +329,46 @@ shell. This does not change an already-open desktop coding client's identity.
 Never use administrator elevation to launch the coding client. Group checks are
 only one part of the host privilege review described above.
 
-In the restricted user's checkout, configure the existing setup flow, connect
-the installed service, and start the ordinary agent. This example reserves 9082
-for the new instance; keep another running instance on its existing port:
+From the reviewed checkout, run the guided payment setup in that restricted
+shell (Python 3.11 or later):
+
+```bash
+python3 scripts/setup-payment-wallet.py
+```
+
+This installs the exact published source commit in the restricted user's
+`~/mangrove-agent`, creates private local authentication, connects the installed
+custody service, starts the ordinary agent on a free port starting at 9082, and
+opens the wallet wizard. It downloads public source only; it does not copy the
+original checkout's credentials, database, master key, or wallet checkpoint.
+The source checkout must be committed and published. The new directory is owned
+by the restricted user. An existing unrelated directory is refused.
+
+Fresh installations default to Base Sepolia. Add `--network mainnet` only when
+real Base USDC payments are intended. Reruns preserve the existing network, port,
+credentials, payer, and budget; a conflicting network argument is refused.
+Use `--directory` to name a different new directory directly inside that user's
+home. Rerun the same launcher to resume an interrupted setup. It does not
+automatically upgrade an existing installation to a different source commit.
+
+The launcher checks the actual process identity and the protected service before
+installing anything. It never invokes `sudo`, switches users, requests macOS
+administrator permission, or changes custody installation/policy. Wallet
+creation, secret import, backup and backup confirmation belong in the independent
+human approval app (or protected human administrator terminal fallback). The
+restricted CLI never performs those human decisions.
+`--prepare-only` starts and verifies the local agent without opening the wallet
+wizard or performing any wallet action. Neither mode makes a paid test call or
+establishes funding/signing-policy readiness.
+
+For an already-owned checkout, the lower-level connector remains available:
+
+The ordinary macOS login home may retain its standard, non-inheriting
+`everyone deny delete` ACL. Setup accepts that exact deny-only rule without
+changing it; other home ACLs are refused. The installation directory, private
+config, and protected custody paths retain their stricter ACL checks. A failed
+setup reports the failed stage without printing credentials or captured command
+output.
 
 ```bash
 python3 scripts/setup_support.py configure --auth x402 --yes --url http://127.0.0.1:9082
@@ -337,7 +386,9 @@ unavailable/refusing service. Add `--check` to inspect without changing config.
 It never runs administrator commands or modifies custody policy, accounts,
 software, wallets, or spending authority.
 
-`--yes` defers wallet onboarding and payments; it does not approve either.
+`--yes` alone defers wallet onboarding and payments; it does not approve either.
+The guided launcher adds `--wallet-setup` to open the interactive wallet wizard
+while skipping unrelated optional setup prompts. It does not approve its actions.
 Inspect the displayed payment network before continuing. For Codex CLI, use
 `.venv/bin/python3 scripts/client_session.py codex` from that same restricted
 shell, with the client's own sign-in. Do not copy another user's client auth

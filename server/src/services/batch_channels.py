@@ -117,7 +117,7 @@ class ClientChannelStorage:
         row = conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if row is None or row['state'] != 'active' or int(time.time()) - row['observed_at'] > 60:
             raise ChannelUnavailable('Refresh channel status before authorizing another payment.')
-        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired')", (key,)).fetchone():
+        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone():
             raise ChannelUnavailable('Finish or reconcile the pending escrow deposit before a paid call.')
         if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending escrow refund before another payment.')

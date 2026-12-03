@@ -85,6 +85,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The restricted UID reads public source; it must not need the
+          # runner's private checkout credential include file.
+          persist-credentials: false
       - name: Install checksum-pinned Python.org framework on disposable runner
         shell: bash
         run: |
@@ -102,15 +106,22 @@ jobs:
           set -euo pipefail
           custody_python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
           agent_uid=$("$custody_python" -I -c 'import pwd; used={p.pw_uid for p in pwd.getpwall()}; print(next(i for i in range(501,1000) if i not in used))')
+          client_home=/Users/mangrove-agent
           # Disposable CI identity only; never a production account/password.
-          sudo sysadminctl -addUser mangrove-agent -UID "$agent_uid" -GID 20 -home /Users/mangrove-agent -shell /bin/zsh -password synthetic-ci-only
+          sudo sysadminctl -addUser mangrove-agent -UID "$agent_uid" -GID 20 -home "$client_home" -shell /bin/zsh -password synthetic-ci-only
+          sudo install -d -o "$agent_uid" -m 0700 "$client_home"
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user mangrove-agent --protect-python-framework
           git archive --format=tar --output="$RUNNER_TEMP/custody-source.tar" HEAD
+          source_digest=$(shasum -a 256 "$RUNNER_TEMP/custody-source.tar" | cut -d ' ' -f1)
+          # Stage only public reviewed source into a root-private directory.
+          stage=$(sudo mktemp -d /private/tmp/mangrove-ci-source.XXXXXXXX)
+          sudo install -o root -g wheel -m 0600 "$RUNNER_TEMP/custody-source.tar" "$stage/source.tar"
           # A PTY is used only on the disposable runner; no wallet operation or
           # administrator credential is entered. The account already exists.
           sudo script -q /dev/null "$custody_python" -I scripts/custody_bootstrap.py provision \
-            --snapshot "$RUNNER_TEMP/custody-source.tar" --revision "$(git rev-parse HEAD)" \
+            --snapshot "$stage/source.tar" --snapshot-sha256 "$source_digest" --revision "$(git rev-parse HEAD)" \
+            --approval-receipt-public-key 0000000000000000000000000000000000000000000000000000000000000000 \
             --routing '{"X402_MANGROVE_ENVIRONMENT":"local"}'
           test -f /Library/MangroveCustody/setup.json
           test -f /Library/MangroveCustody/client-template/scripts/setup.sh
@@ -140,9 +151,45 @@ jobs:
             echo 'Unexpectedly accepted the administrator desktop identity'
             exit 1
           fi
+          # Full guided setup runs as the actual restricted UID, with the real
+          # launchd custody service and authenticated HTTP agent. No wallet or
+          # signing/payment operation is authorized by this acceptance check.
+          sudo -H -u mangrove-agent "$custody_python" -I scripts/setup-payment-wallet.py --prepare-only
+          sudo -H -u mangrove-agent "$custody_python" -I -c '
+          import json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); cfg=root/"server/src/config/local-config.json"
+          settings=json.loads(cfg.read_text())
+          assert settings["X402_NETWORK"] == "eip155:84532"
+          assert not settings["X402_PAYER_WALLET"]
+          assert settings["CUSTODY_UID"] != __import__("os").getuid()
+          (root/"config-before-rerun").write_bytes(cfg.read_bytes())
+          ' "$client_home/mangrove-agent"
+          sudo -H -u mangrove-agent "$custody_python" -I scripts/payment_setup_acceptance.py
+          sudo -H -u mangrove-agent "$custody_python" -I -c '
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          assert (root/"config-before-rerun").read_bytes() == (root/"server/src/config/local-config.json").read_bytes()
+          sys.path.insert(0, str(root/"scripts"))
+          import setup_support
+          assert setup_support.saved_wallets(setup_support.read_config(root/"server/src/config/local-config.json")) == []
+          assert not (root/"agent-data/wallet-setup.json").exists()
+          ' "$client_home/mangrove-agent"
+          sudo -H -u mangrove-agent "$custody_python" -I scripts/connect-custody.py \
+            --policy /Library/MangroveCustody/configuration/policy.json \
+            --config "$client_home/mangrove-agent/server/src/config/local-config.json" --check
+          if "$custody_python" -I scripts/setup-payment-wallet.py --prepare-only; then
+            echo 'Guided setup unexpectedly accepted the administrator identity'
+            exit 1
+          fi
       - name: Stop native service on disposable runner
         if: always()
-        run: sudo launchctl bootout system/io.mangrove.custody || true
+        run: |
+          if sudo test -f /Users/Shared/mangrove-client-home/mangrove-agent/agent-data/bare.pid; then
+            sudo -H -u mangrove-agent /bin/sh -c 'kill "$(cat /Users/Shared/mangrove-client-home/mangrove-agent/agent-data/bare.pid)"' || true
+          fi
+          sudo launchctl bootout system/io.mangrove.custody || true
 
   lint-and-test:
     runs-on: ubuntu-latest
@@ -188,6 +235,8 @@ jobs:
           scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
           scripts/connect-custody.py server/tests/unit/test_connect_custody.py
           scripts/custody_bootstrap.py server/tests/unit/test_custody_bootstrap.py
+          scripts/setup-payment-wallet.py server/tests/unit/test_payment_wallet_setup.py
+          scripts/payment_setup_acceptance.py
           server/tests/unit/test_custody.py server/tests/unit/test_transaction_intent.py
 
       - name: Verify shared agent instructions and client launchers

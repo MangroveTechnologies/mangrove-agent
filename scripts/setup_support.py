@@ -1029,8 +1029,10 @@ def guided_status(cfg):
 def guided_onboard(cfg, snapshot):
     flow_text('Continue in the independent Human Wallet Approvals window.', tone='1;36')
     flow_text('Choose or import your wallet, confirm its backup, and review spending and funding there. '
-              'This terminal connects the approved steps automatically. Ctrl-C safely pauses setup.')
-    snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup/progress', {}, timeout=120)
+              'The restricted agent resumes approved work. This terminal only observes its status.')
+    if choose('Set up your payment wallet:', {'1': 'Observe wallet setup', '4': 'Finish later'}, '1') == '4':
+        flow_text('Wallet configuration is incomplete. Resume in the independent approval window when ready.')
+        return
     previous = None
     deadline = time.monotonic() + 1800
     while time.monotonic() < deadline:
@@ -1044,11 +1046,9 @@ def guided_onboard(cfg, snapshot):
             flow_success('Human-approved wallet settings connected.')
             return
         time.sleep(2)
-        snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup/progress', {}, timeout=120)
+        snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup', timeout=15)
         if not isinstance(snapshot, dict) or snapshot.get('supported') is not True:
             raise SetupError('Guided custody became unavailable. Setup is paused; no approvals were replaced.')
-        if snapshot.get('bridge_state') == 'busy':
-            snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup')
     raise SetupError('Wallet setup paused after waiting for human approval. Rerun setup to resume the same plan.')
 
 

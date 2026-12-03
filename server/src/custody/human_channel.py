@@ -55,13 +55,13 @@ class HumanBroker:
             guide = self._guide()
             methods.update(guided_status=guide.status, guided_select=guide.select,
                            guided_balance=guide.balance, guided_plan=guide.plan,
-                           guided_approve=guide.approve, guided_retry=guide.retry)
+                           guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
         method = methods.get(request['operation']) if isinstance(request['operation'], str) else None
         if method is None:
             raise ValueError('Operation is not available to the human channel')
         result = method(**request['arguments'])
         if request['operation'] in {'create_wallet', 'import_wallet', 'backup_secret', 'confirm_backup',
-                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry', 'authority_approve'}:
+                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry', 'guided_cancel', 'authority_approve'}:
             try:
                 self._audit().capture_events()
             except Exception:

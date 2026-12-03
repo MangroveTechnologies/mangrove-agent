@@ -145,6 +145,16 @@ budget or alter configuration to bypass custody. Without human approval, stop
 paid work when the allowance is insufficient. Escrow funding remains a separate
 exact deposit approval; a higher spending limit does not transfer funds.
 
+Escrow allocates capacity within that total; it is not extra spending permission.
+For a 10-USDC allowance, depositing 6 leaves 4 unallocated. After verified tool
+charges of 2, 4 remains allocated to escrow and 4 remains unallocated. Never add
+the deposit and the charges twice. Pending tools occupy their existing escrow
+allocation; pending deposits and uncertain authorizations retain their holds.
+Custody enforces this shared allocation while preserving its independent gross
+deposit and signing-exposure limits. Show actual billed charges only from verified
+accounting, separately from authorized exposure. A refund promise, wall-clock
+expiry or missing transaction is not evidence that capacity is available again.
+
 REST equivalents are `GET /api/v1/agent/x402/spend[/payments]` and
 `GET`/`POST /api/v1/agent/x402/spend/approvals`. Paper trading, local tools and
 API-key access remain outside the outbound x402 spending budget.

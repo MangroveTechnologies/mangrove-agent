@@ -1,5 +1,67 @@
 # Guided human wallet approvals
 
+## Shared allowance allocation
+
+Escrow funding allocates part of the active total allowance. A confirmed deposit
+is not a tool charge. For example, a 20-USDC wallet with a 10-USDC allowance can
+separately approve a 6-USDC deposit: wallet 14, tool charges 0, escrow allocation
+6, unallocated allowance 4. After verified tool charges of 2, the allocation is
+4 and the unallocated allowance remains 4. Collection does not charge it again.
+
+Custody enforces the shared allocation before signing, including direct payments
+outside escrow. Pending deposits hold capacity. Pending tools are included in
+their escrow allocation, not added a second time. The existing per-payment,
+gross lifetime-deposit, signature high-water, network and recipient checks still
+apply. Unallocated capacity alone does not override a stricter existing guard.
+
+Actual billed charges come from a fresh, challenge-bound MangroveAI accounting
+receipt verified against the enrolled key. Agent reports cannot manufacture
+charges or release capacity. Missing/expired billing evidence displays unavailable;
+authorized exposure remains separately labeled and retained. The accounting
+receipt is not proof that an older signature was revoked. Direct-payment billing
+and late billed-charge refunds are not inferred from a batch-only receipt.
+
+Manual balance refresh also attempts finalized-chain reconciliation of returned
+escrow. It retains capacity covering old voucher exposure and never resets gross
+signature history. A withdrawal request or promised refund is not a return.
+Historical records lacking exact finality evidence remain held for recovery.
+
+An unfinished request displays its saved amount with editing locked. The human
+may cancel only where custody proves the request is unapproved and unsigned;
+custody permanently tombstones its nonce before the client retires its journal
+row. A replacement has a new identity and exact review. Approved, signed,
+submitted or uncertain operations keep their original recovery path. Finalized
+expiry with an unused nonce can release allocation, never wall-clock expiry alone.
+
+If an older unfinished plan has no linked deposit ID, resume preparation of its
+original amount first. Once custody has the exact unsigned request, cancel it in
+the human app and create the replacement amount. Do not clear the plan or edit a
+journal to change 10 to 6. If preparation cannot recover its identity, retain the
+plan for recovery; there is no automatic reset of uncertain financial state.
+
+Previously unknown externally funded escrow creates a durable exposure hold.
+Later deposits cannot erase that hold. Automatic release of such legacy holds
+is not supported without reconciling their original funding evidence. A verified
+batch receipt cannot establish actual direct-payment charges or net billed
+refunds; those totals remain unavailable rather than displaying an invented zero.
+Fresh signed accounting is required before new guided deposits or direct-payment
+authorizations. During a backend outage, existing recovery identities are retained
+and new allocation fails closed.
+
+## Coordinated update and validation
+
+Deploy the compatible backend accounting observation first, then perform the
+human-approved protected custody update and restricted-client update. The normal
+agent startup migration adds a terminal cancelled-deposit state without deleting
+requests or encrypted payloads. Older client versions that do not understand
+this state are not a supported downgrade; retain compatible recovery code.
+
+Native synthetic UI tests and disposable database/socket tests do not establish
+funded production acceptance. Before production enablement verify fresh macOS
+installation, actual restricted-client startup, update interruption, separately
+approved deposit, billed tools, collection, money return and restart recovery.
+No installer action grants wallet, allowance or deposit approval.
+
 ## Security boundary
 
 The restricted agent, custody service and enrolled human desktop use three
@@ -26,11 +88,10 @@ preserved on reruns. Accept opening the separate administrator Terminal. That
 window shows the service/network, source revision and hash, server public-key
 pin, accounts and storage being installed before asking for INSTALL and OS
 credentials. Installation alone grants no wallet/spending authority.
-The original setup window stays open with a check-again prompt. A yes answer
-checks protected installation metadata, enrolled OS identities, custody sockets
-and the running service; it never grants approval or starts wallet operations.
-Failed checks remain in the loop. Quit stops only this observer. After a verified
-installation, wallet setup continues in the separate restricted Terminal.
+The original setup window observes installation completion automatically; it
+checks the requested revision, enrolled identities, sockets and approval-app
+readiness. Ctrl-C stops that observer without canceling the independent human
+installation. No observer input grants wallet or payment approval.
 
 Root copies the reviewed archive and Python package into protected staging and
 verifies the copies before execution. Privileged execution never reopens checkout
@@ -39,14 +100,21 @@ proof of provenance. Only the pinned verified fresh package can be hardened.
 Custom custody connections are preserved. A service/network mismatch stops before
 installation; fresh setup never silently changes from Sepolia to mainnet.
 
-The installed approval app opens as the enrolled human in their normal desktop.
-The setup Terminal then switches to the restricted agent account and prepares
-its clean workspace on port 9083. The human app stays separate. A per-human login job reopens it on future logins;
+The setup Terminal switches to the restricted agent account and prepares its
+workspace through the common restricted payment launcher. Fresh installations
+choose an available loopback port from 9082 through 9102; reruns preserve the saved
+port. The installed approval app then opens as the enrolled human in their normal
+desktop. The human app stays separate. A per-human login job reopens it on future logins;
 closing hides it and clears private dialogs, while a new request brings it back.
 Explicit Quit stops desktop notifications, not custody synchronization. The restricted
-setup polls public wallet/permission status; it never collects a recovery secret
+setup offers Observe wallet setup or Finish later and reads public status only;
+the background worker owns previously approved progress. It never collects a recovery secret
 or creates/imports a wallet. Existing installations without enrolled human
 metadata require an explicit upgrade; setup never overwrites private state.
+The protected snapshot adapter retains existing workspace paths and uses reviewed
+source manifests for updates. It shares configuration/startup with the published
+Git launcher rather than migrating live journals into a new checkout. Guided
+installation is macOS-only; Windows custody remains deferred.
 
 ## Separate human decisions
 

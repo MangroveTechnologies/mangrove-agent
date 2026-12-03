@@ -1,6 +1,8 @@
 """Channel persistence and restart/concurrency safety using real SQLite + encryption."""
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
@@ -46,6 +48,27 @@ def test_existing_balance_survives_restart_and_is_reused(storage, terms):
     assert context.balance == '5000000'
     assert context.charged_cumulative_amount == '330000'
     assert restored.finish(key, 'op1')
+
+
+def test_cancel_schema_upgrade_preserves_every_original_deposit(tmp_path):
+    migrations = Path(__file__).resolve().parents[2] / 'src/shared/db/migrations'
+    conn = sqlite3.connect(tmp_path / 'upgrade.db')
+    conn.executescript((migrations / '023_x402_batch_channels.sql').read_text())
+    for index, state in enumerate(('approval_required', 'signed', 'submitted', 'confirmed', 'review', 'expired')):
+        conn.execute('INSERT INTO x402_batch_deposits VALUES(?,?,?,?,?,?,?)',
+                     (str(index), 'channel-' + str(index), b'original-encrypted-request',
+                      None if state == 'approval_required' else b'original-encrypted-proof', state, 'created', 'updated'))
+    conn.commit()
+    original = conn.execute('SELECT * FROM x402_batch_deposits ORDER BY id').fetchall()
+    migration = (migrations / '025_cancelled_deposits.sql').read_text()
+    conn.executescript(migration)
+    conn.executescript(migration)  # Crash after schema commit, before migration marker.
+    assert conn.execute('SELECT * FROM x402_batch_deposits ORDER BY id').fetchall() == original
+    conn.execute("UPDATE x402_batch_deposits SET state='cancelled' WHERE id='0'")
+    conn.execute("INSERT INTO x402_batch_deposits VALUES('new','channel-0',?,NULL,'approval_required','now','now')", (b'new-review',))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO x402_batch_deposits VALUES('duplicate','channel-0',?,NULL,'approval_required','now','now')", (b'new-review',))
+    conn.close()
 
 
 def test_competing_operations_cannot_use_same_channel(storage, terms):
@@ -144,6 +167,37 @@ def test_failed_status_lookup_never_becomes_deposit_permission(storage, monkeypa
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: pytest.fail('Deposit terms requested after failed status'))
     with pytest.raises(ChannelUnavailable):
         service.prepare_deposit()
+
+
+@pytest.mark.parametrize('custody_state,exact,expected', [
+    ('cancelled', True, 'cancelled'), ('cancelled', False, 'approval_required'),
+    ('pending', True, 'approval_required'), ('approved', True, 'approval_required'),
+])
+def test_cancellation_requires_exact_custody_tombstone(storage, terms, monkeypatch, custody_state, exact, expected):
+    from src.custody import client, runtime
+    from src.custody.policy import digest
+    from src.services import batch_payment_service as service
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    monkeypatch.setattr(service, 'status', lambda: {'channels': []})
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
+    prepared = service.prepare_deposit(amount_usdc='10')
+    monkeypatch.setattr(runtime, '_active', False)
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    monkeypatch.setattr(client, 'call', lambda *_: {'state': custody_state,
+        'revision': digest(prepared['approvalRequest']) if exact else 'other-terms'})
+    service.reconcile_cancelled_deposits()
+    sqlite.reset_connection()
+    row = sqlite.get_connection().execute('SELECT state,request FROM x402_batch_deposits WHERE id=?', (prepared['depositId'],)).fetchone()
+    assert row['state'] == expected
+    assert payment_operations.unseal(row['request'])['approval'] == prepared['approvalRequest']
+    if expected == 'cancelled':
+        # A late submission cannot sign or revive the canceled operation.
+        monkeypatch.setattr(service.wallet_manager, 'sign_batch_payment', lambda **_: pytest.fail('must not sign'))
+        assert service.submit_deposit(prepared['depositId'])['state'] == 'cancelled'
+        replacement = service.prepare_deposit(amount_usdc='6')
+        assert replacement['depositId'] != prepared['depositId']
+        assert replacement['approvalRequest']['arguments']['message']['value'] == 6_000_000
 
 
 @pytest.mark.parametrize('chosen,expected', [(None, 5_000_000), ('5', 5_000_000), ('20', 20_000_000), ('5.123456', 5_123_456)])

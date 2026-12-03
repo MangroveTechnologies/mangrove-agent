@@ -240,47 +240,25 @@ def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize('startup_failure', [False, True])
-def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(guide, monkeypatch, tmp_path, capsys, startup_failure):
-    home = tmp_path / 'agent-home'
-    workspace = home / 'MangroveAgent'
-    workspace.mkdir(parents=True)
-    marker = workspace / '.custody-workspace.json'
-    marker.write_text(json.dumps({'revision': 'revision'}))
-    config = workspace / 'server/src/config/local-config.json'
-    config.parent.mkdir(parents=True)
-    config.write_text('{"API_KEYS":"synthetic", "X402_SPEND_CAP_USD":1}')
-    before = config.read_bytes()
-    monkeypatch.setattr(guide, 'owned', lambda *a, **k: None)
-    monkeypatch.setattr(guide, 'protected_record', lambda: {'agent_user': guide.AGENT, 'revision': 'revision'})
-    monkeypatch.setattr(guide.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name=guide.AGENT, pw_dir=str(home), pw_uid=502))
-    monkeypatch.setattr(Path, 'home', lambda: home)
-    connector = Mock()
-    connector.inspect_policy.return_value = {'agent_uid': 502}
-    support = Mock(side_effect=AssertionError('No config read or overwrite'))
-    monkeypatch.setattr(guide, 'module', lambda name, _: connector if name == 'bootstrap_connector' else support)
-    monkeypatch.setattr(guide.os, 'chdir', lambda _: None)
-    monkeypatch.setenv('SUDO_USER', 'human')
-    monkeypatch.setenv('API_KEYS', 'must-not-inherit')
-    execute = Mock(side_effect=RuntimeError('exec intercepted'))
-    monkeypatch.setattr(guide.os, 'execve', execute)
-    guide.run.side_effect = guide.subprocess.CalledProcessError(1, 'setup', output='Synthetic startup diagnostic\n') if startup_failure else None
+def test_resume_delegates_to_single_restricted_launcher(guide, monkeypatch, tmp_path, startup_failure):
+    record = {'agent_user': guide.AGENT, 'revision': 'revision'}
+    monkeypatch.setattr(guide, 'protected_record', lambda: record)
+    launcher = Mock()
+    workspace = tmp_path / 'existing-workspace'
+    launcher.prepare_installed.return_value = workspace
+    launcher.start.return_value = 1 if startup_failure else 0
+    load = Mock(return_value=launcher)
+    monkeypatch.setattr(guide, 'module', load)
     if startup_failure:
-        with pytest.raises(guide.subprocess.CalledProcessError):
+        with pytest.raises(ValueError, match='startup failed'):
             guide.resume()
-        assert 'Synthetic startup diagnostic' in capsys.readouterr().err
     else:
         guide.resume()
-    assert config.read_bytes() == before
-    connector.verify_socket.assert_called_once()
-    connector.connect.assert_called_once_with(guide.POLICY, config)
-    args, kwargs = guide.run.call_args
-    assert args[:2] == ('/bin/bash', workspace / 'scripts/setup.sh')
-    assert 'SUDO_USER' not in kwargs['env'] and 'API_KEYS' not in kwargs['env']
-    assert kwargs['env']['USER'] == guide.AGENT
-    assert kwargs['stdout'] == guide.subprocess.PIPE
-    assert kwargs['stderr'] == guide.subprocess.STDOUT
-    assert '--yes' in args
-    execute.assert_not_called()
+    load.assert_called_once_with('payment_wallet_setup', guide.TEMPLATE / 'scripts/setup-payment-wallet.py')
+    launcher.prepare_installed.assert_called_once_with(guide.POLICY, guide.TEMPLATE, record,
+        owned=guide.owned, history=guide.INSTALL / 'source-history')
+    launcher.start.assert_called_once_with(workspace, python=guide.PYTHON, quiet=True)
+    guide.run.assert_not_called()
 
 
 def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path):
@@ -933,7 +911,10 @@ def test_missing_restricted_home_is_created_privately_without_password_reset(gui
     assert chown.call_args.args[1:] == (502, 20)
     guide.owned.assert_called_with(home, 502, private=True)
     (home / 'existing-data').write_text('preserve')
+    home_check = Mock()
+    monkeypatch.setattr(guide, 'module', lambda *a: SimpleNamespace(check_home=home_check))
     guide.ensure_agent_home(agent)
+    home_check.assert_called_once_with(home, owner=502)
     assert (home / 'existing-data').read_text() == 'preserve'
     chown.assert_called_once()
     guide.run.assert_not_called()
@@ -956,6 +937,7 @@ def test_existing_home_is_never_adopted_or_replaced(guide, monkeypatch, tmp_path
         if path == home and (home.is_symlink() or kind == 'wrong_owner'):
             raise ValueError('Existing home ownership refused')
     monkeypatch.setattr(guide, 'owned', verify)
+    monkeypatch.setattr(guide, 'module', lambda *a: SimpleNamespace(check_home=verify))
     chown = Mock()
     monkeypatch.setattr(guide.os, 'fchown', chown)
     agent = SimpleNamespace(pw_name=guide.AGENT, pw_uid=502, pw_gid=20, pw_dir=str(home), pw_shell='/bin/zsh')

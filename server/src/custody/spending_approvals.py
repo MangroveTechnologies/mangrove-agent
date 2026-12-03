@@ -155,7 +155,8 @@ class SpendingApprovals:
             status = self.status(wallet_address, chain_id)
             if not 0 < status['max_payment_micro_usd'] <= MAX_LIMIT:
                 raise ValueError('A supported positive per-payment policy is required')
-            if cap < status['usage_micro_usd']:
+            from src.custody.allocation import Allocation
+            if cap < max(status['usage_micro_usd'], Allocation(self.policy).components()['committed']):
                 raise ValueError('New allowance cannot erase already authorized spending')
             if self.db.execute("SELECT count(*) FROM spending_requests WHERE state='pending' AND json_extract(request,'$.expires_at')>?",
                                (int(time.time()),)).fetchone()[0] >= 50:
@@ -219,7 +220,8 @@ class SpendingApprovals:
             base = self.db.execute('SELECT base_revision FROM spending_requests WHERE id=?', (identifier,)).fetchone()[0]
             if current['revision'] != request['previous_revision'] or base != digest(self.policy.approval_base_settings):
                 raise ValueError('Policy changed; request a new review')
-            if request['total_limit_micro_usd'] < current['usage_micro_usd']:
+            from src.custody.allocation import Allocation
+            if request['total_limit_micro_usd'] < max(current['usage_micro_usd'], Allocation(self.policy).components()['committed']):
                 raise ValueError('Spending advanced beyond this allowance; request a new review')
             waiting = self.db.execute("SELECT 1 FROM spending_requests WHERE state='approved_pending_sync'").fetchone()
             if waiting:
@@ -321,6 +323,9 @@ class SpendingApprovals:
             current = self.status(record['request']['wallet_address'], record['request']['chain_id'])
             if (base != digest(self.policy.approval_base_settings) or current['revision'] != record['request']['previous_revision']):
                 raise ValueError('Protected policy changed during synchronization; review required')
+            from src.custody.allocation import Allocation
+            if record['request']['total_limit_micro_usd'] < max(self._used(), Allocation(self.policy).components()['committed']):
+                raise ValueError('Committed allocation advanced beyond this allowance; review required')
             self.db.execute("UPDATE spending_requests SET state='active',receipt=? WHERE id=?", (canonical(receipt), identifier))
             self.db.execute('INSERT INTO spending_active VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET request_id=excluded.request_id',
                             (self._scope(record['request']['wallet_address'], record['request']['chain_id']), identifier))

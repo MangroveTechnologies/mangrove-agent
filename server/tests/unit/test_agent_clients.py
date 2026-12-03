@@ -275,3 +275,61 @@ def test_grok_bot_doc_uses_only_flags_its_scripts_accept():
         assert result.returncode == 0, result.stderr
         for flag in flags:
             assert re.search(rf'(?<![\w-]){re.escape(flag)}(?![\w-])', result.stdout), (script, flag)
+
+
+@pytest.fixture
+def custody_launcher(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    spec = importlib.util.spec_from_file_location('custody_client_session', ROOT / 'scripts/client_session.py')
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    connector = Mock()
+    connector.inspect_policy.return_value = {'socket_path': '/protected/agent.sock', 'custody_uid': 450}
+    monkeypatch.setattr(launcher.importlib.util, 'spec_from_file_location', lambda *a: SimpleNamespace(loader=Mock()))
+    monkeypatch.setattr(launcher.importlib.util, 'module_from_spec', lambda _: connector)
+    return launcher, connector
+
+
+def test_custody_client_launch_rejects_identity_before_credential_export(custody_launcher, monkeypatch):
+    from unittest.mock import Mock
+    launcher, connector = custody_launcher
+    connector.inspect_policy.side_effect = ValueError('wrong actual UID')
+    monkeypatch.setattr(launcher.shutil, 'which', lambda _: '/fake/codex')
+    monkeypatch.setattr(launcher, 'read_config', lambda: {'MANGROVE_ACCESS_MODE': 'x402',
+        'CUSTODY_SOCKET': '/protected/agent.sock', 'CUSTODY_UID': 450})
+    export = Mock(side_effect=AssertionError('Must not export credential'))
+    start = Mock(side_effect=AssertionError('Must not start client'))
+    monkeypatch.setattr(launcher, 'local_key', export)
+    monkeypatch.setattr(launcher.subprocess, 'run', start)
+    with pytest.raises(launcher.SetupError, match='restricted account'):
+        launcher.launch('codex')
+    connector.verify_socket.assert_not_called()
+    export.assert_not_called()
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize('change', [{'CUSTODY_UID': '450'}, {'CUSTODY_UID': 451}, {'CUSTODY_SOCKET': '/unrelated/socket'}])
+def test_client_requires_policy_bound_socket_and_uid(custody_launcher, change):
+    launcher, connector = custody_launcher
+    cfg = {'MANGROVE_ACCESS_MODE': 'x402', 'CUSTODY_SOCKET': '/protected/agent.sock', 'CUSTODY_UID': 450, **change}
+    with pytest.raises(launcher.SetupError, match='matching custody connection'):
+        launcher.require_restricted_custody(cfg, Path('/protected/custom-policy.json'))
+    connector.verify_socket.assert_not_called()
+
+
+def test_client_validates_custom_protected_policy_and_peer(custody_launcher):
+    launcher, connector = custody_launcher
+    policy = Path('/protected/custom-policy.json')
+    launcher.require_restricted_custody({'MANGROVE_ACCESS_MODE': 'x402',
+        'CUSTODY_SOCKET': '/protected/agent.sock', 'CUSTODY_UID': 450}, policy)
+    connector.inspect_policy.assert_called_once_with(policy)
+    connector.verify_socket.assert_called_once_with(connector.inspect_policy.return_value)
+
+
+@pytest.mark.parametrize('mode', ['api-key', 'oauth'])
+def test_non_wallet_client_modes_do_not_require_custody(custody_launcher, mode):
+    launcher, connector = custody_launcher
+    launcher.require_restricted_custody({'MANGROVE_ACCESS_MODE': mode, 'CUSTODY_SOCKET': '/protected/agent.sock'})
+    connector.inspect_policy.assert_not_called()
