@@ -5,6 +5,7 @@ import uuid
 
 from src.custody.allocation import Allocation
 from src.custody.policy import canonical, digest
+from src.custody.review_errors import ReviewRefused
 
 
 class ActionRequests:
@@ -56,7 +57,7 @@ class ActionRequests:
         row = self.db.execute('SELECT revision,request,state FROM escrow_review_requests WHERE identifier=? ORDER BY rowid DESC LIMIT 1',
                               (identifier,)).fetchone()
         if row is None:
-            raise ValueError('Escrow request not found')
+            raise ReviewRefused('DEPOSIT_REVIEW_NOT_FOUND', 'Escrow request not found')
         request = json.loads(row[1])
         state = ('expired' if row[2] not in {'cancelled', 'rejected'} and request['arguments']['message']['validBefore'] <= int(time.time()) else row[2])
         result = dict(identifier=identifier, revision=row[0], request=request, state=state)

@@ -33,6 +33,16 @@ is still blocked, waiting for the agent, awaiting acknowledgment, or ready for
 exact deposit review. Preparation errors distinguish configuration readiness from
 failure to link an already prepared deposit; neither permits a replacement.
 
+Deposit-review failures now display an allowlisted diagnostic code and a fixed
+explanation for the mismatched term, a missing review, a setup-state conflict,
+refused delivery, or an unavailable custody connection. Raw exceptions, request
+values, signatures and credentials are never included. These diagnostics retain
+the original request and existing holds; they do not repair mismatched terms or
+authorize a replacement. Older services and unexpected failures retain the
+generic explanation rather than guessing a cause. After updating both custody
+and the restricted client, Resume original setup refreshes the diagnosis under
+the same saved request.
+
 An unfinished request retains its saved amount. The human
 may cancel only where custody proves the request is unapproved and unsigned;
 custody permanently tombstones its nonce before the client retires its journal

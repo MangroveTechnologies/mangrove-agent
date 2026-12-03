@@ -18,6 +18,7 @@ from pathlib import Path
 
 from src.config import app_config
 from src.custody import client
+from src.custody.review_errors import REVIEW_FAILURES, public_review_code
 from src.services import wallet_setup
 from src.shared.errors import SigningError
 
@@ -187,7 +188,7 @@ def _retain_failure(snapshot, code):
         except Exception:  # noqa: BLE001 -- custody may be disconnected; preserve original intent
             logging.getLogger(__name__).error('Guided funding failure could not be recorded in custody')
     return {**snapshot, 'bridge_state': 'waiting', 'bridge_error':
-            'funding_prepare_unavailable' if code in {'PREPARATION_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} else 'funding_recovery_pending'}
+            'funding_prepare_unavailable' if code in ({'PREPARATION_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} | REVIEW_FAILURES.keys()) else 'funding_recovery_pending'}
 
 
 def progress():
@@ -234,6 +235,9 @@ def _progress_locked():
                     or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
                 return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
             failure_code = 'DEPOSIT_REVIEW_UNAVAILABLE'
+            if prepared.get('approval_delivery') == 'pending_delivery':
+                code = public_review_code(prepared.get('approval_delivery_error')) or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
+                return _retain_failure(snapshot, code)
             _report(plan, 'prepared', deposit_id=deposit)
         elif plan.get('state') in {'funding_review', 'funding_submitting'}:
             failure_code = 'SUBMISSION_UNCERTAIN'
@@ -255,6 +259,11 @@ def _progress_locked():
                     details['transaction'] = result['transaction']
                 _report(plan, phase, **details)
         return status()
-    except Exception:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
+    except Exception as error:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
+        if failure_code == 'DEPOSIT_REVIEW_UNAVAILABLE':
+            if isinstance(error, client.CustodyRefused):
+                failure_code = public_review_code(error.code) or failure_code
+            elif isinstance(error, SigningError):
+                failure_code = 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE'
         logging.getLogger(__name__).error('Guided wallet funding requires recovery; original operation retained')
         return _retain_failure(snapshot, failure_code)

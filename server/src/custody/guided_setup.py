@@ -15,13 +15,14 @@ from src.custody import receipt_transport, runtime
 from src.custody.action_requests import ActionRequests
 from src.custody.allocation import Allocation
 from src.custody.policy import canonical, digest, integer
+from src.custody.review_errors import REVIEW_FAILURES, ReviewRefused
 from src.custody.spending_approvals import MAX_LIMIT, SpendingApprovals
 from src.custody.wallet_enrollment import Enrollment
 
 DEFAULT_PAYMENT = 1_000_000
 RPC_DEFAULTS = {84532: 'https://sepolia.base.org', 8453: 'https://mainnet.base.org'}
 ERRORS = {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE',
-          'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'}
+          'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} | REVIEW_FAILURES.keys()
 
 
 class PublicChain:
@@ -402,7 +403,7 @@ class GuidedSetup:
                 value['plan'] = None
                 self._save(value)
                 return self.status()
-        if plan['state'] == 'needs_review' and plan['error_code'] in {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'}:
+        if plan['state'] == 'needs_review' and plan['error_code'] in ({'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} | REVIEW_FAILURES.keys()):
             next_state = 'funding_requested'
             if plan.get('deposit_id'):
                 request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
@@ -418,6 +419,8 @@ class GuidedSetup:
         self._advance(value)
         plan = value.get('plan')
         if not plan or plan['id'] != plan_id or plan['state'] in {'draft', 'permissions_pending'}:
+            if phase == 'prepared':
+                raise ReviewRefused('DEPOSIT_REVIEW_STATE_CONFLICT', 'The human has not authorized this setup')
             raise ValueError('The human has not authorized this setup')
         if phase == 'error':
             if error_code not in ERRORS or plan['state'] == 'ready':
@@ -433,25 +436,33 @@ class GuidedSetup:
         elif phase in {'prepared', 'submitted', 'confirmed'}:
             deposit_id = str(uuid.UUID(deposit_id))
             if plan['summary']['funding_micro_usd'] <= 0 or (plan.get('deposit_id') and plan['deposit_id'] != deposit_id):
-                raise ValueError('Funding identity changed')
+                raise ReviewRefused('DEPOSIT_REVIEW_IDENTITY_CONFLICT', 'Funding identity changed')
             review = ActionRequests(self.policy).get_escrow(deposit_id)
             args = review['request']['arguments']
             config = args['channel_config']
             summary = plan['summary']
-            if (args['wallet_address'].lower() != plan['summary']['wallet_address'] or args['domain']['chainId'] != plan['summary']['chain_id']
-                    or args['message']['value'] != plan['summary']['funding_micro_usd']
-                    or config['receiver'].lower() != summary['payee']
-                    or config['receiverAuthorizer'].lower() != summary['receiver_authorizer']
-                    or config['withdrawDelay'] != summary['withdraw_delay_seconds']
-                    or config['salt'] != '0x' + '00' * 32):
-                raise ValueError('Prepared funding differs from human intent')
+            try:
+                comparisons = [
+                    ('WALLET', args['wallet_address'].lower(), summary['wallet_address']),
+                    ('NETWORK', args['domain']['chainId'], summary['chain_id']),
+                    ('AMOUNT', args['message']['value'], summary['funding_micro_usd']),
+                    ('RECIPIENT', config['receiver'].lower(), summary['payee']),
+                    ('AUTHORIZER', config['receiverAuthorizer'].lower(), summary['receiver_authorizer']),
+                    ('DELAY', config['withdrawDelay'], summary['withdraw_delay_seconds']),
+                    ('CHANNEL', config['salt'], '0x' + '00' * 32),
+                ]
+            except (KeyError, TypeError, AttributeError):
+                raise ReviewRefused('DEPOSIT_REVIEW_TERMS_INVALID') from None
+            for field, actual, expected in comparisons:
+                if actual != expected:
+                    raise ReviewRefused('DEPOSIT_REVIEW_' + field + '_MISMATCH', 'Prepared funding differs from human intent')
             if plan['state'] == 'ready':
                 if phase == 'confirmed' and transaction == plan.get('transaction'):
                     return self.status()
                 raise ValueError('Setup is already complete')
             if phase == 'prepared':
                 if plan['state'] not in {'funding_requested', 'funding_review'}:
-                    raise ValueError('Funding is already in progress')
+                    raise ReviewRefused('DEPOSIT_REVIEW_STATE_CONFLICT', 'Funding is already in progress')
                 plan.update(state='funding_review', deposit_id=deposit_id, funding_request=review, error_code=None)
             else:
                 # Expiry does not erase a previous approval or a signed deposit.

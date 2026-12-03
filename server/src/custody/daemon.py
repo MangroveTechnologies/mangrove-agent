@@ -14,6 +14,7 @@ from pathlib import Path
 from src.custody.bootstrap import initialize, validate_human_channel
 from src.custody.policy import Policy
 from src.custody.reconciliation import Reconciliation
+from src.custody.review_errors import ReviewRefused, public_review_code
 from src.custody.transport import peer_uid, receive, send
 
 
@@ -116,6 +117,7 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
     try:
         with connection:
             connection.settimeout(READ_DEADLINE_SECONDS)
+            request = None
             try:
                 if peer_uid(connection) != agent_uid:
                     raise ValueError("Unauthorized custody peer")
@@ -123,10 +125,15 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                 with dispatch_lock:
                     result = broker.dispatch(request)
                 send(connection, {"ok": True, "result": result})
-            except Exception:
+            except Exception as error:
                 # Never reflect a request, signature, internal exception or secret.
+                response = {"ok": False, "error": "Custody operation refused"}
+                if (isinstance(error, ReviewRefused) and isinstance(request, dict)
+                        and request.get('operation') in {'guided_setup_report', 'propose_escrow_review', 'escrow_review_status'}
+                        and public_review_code(error.code)):
+                    response['code'] = error.code
                 try:
-                    send(connection, {"ok": False, "error": "Custody operation refused"})
+                    send(connection, response)
                 except (OSError, ValueError):
                     pass  # The client disconnected or stalled; it gets no response.
     finally:

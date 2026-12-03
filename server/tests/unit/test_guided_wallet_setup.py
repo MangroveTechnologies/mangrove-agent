@@ -336,3 +336,30 @@ def test_prepared_deposit_link_failure_is_distinct_and_preserves_identity(guided
     assert prepare.call_count == 1
     submit.assert_not_called()
     assert 'private custody response' not in str(result)
+
+
+@pytest.mark.parametrize('code,expected', [
+    ('DEPOSIT_REVIEW_DELIVERY_REFUSED', 'DEPOSIT_REVIEW_DELIVERY_REFUSED'),
+    ('DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE', 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE'),
+    ('SYNTHETIC_PRIVATE_PROVIDER_ERROR', 'DEPOSIT_REVIEW_DELIVERY_REFUSED'),
+    (None, 'DEPOSIT_REVIEW_DELIVERY_REFUSED'),
+])
+def test_failed_review_delivery_is_not_misreported_as_link_failure(guided, code, expected):
+    _, _, _, report, prepare, submit = guided
+    prepare.return_value.update(approval_delivery='pending_delivery', approval_delivery_error=code)
+    bridge.progress()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error', 'error_code': expected})
+    submit.assert_not_called()
+
+
+def test_review_connection_failure_retains_original_request(guided):
+    _, _, _, report, _, submit = guided
+    def call(method, payload):
+        if payload.get('phase') == 'prepared':
+            raise bridge.SigningError('SYNTHETIC_PRIVATE_TRANSPORT_DETAILS')
+    report.side_effect = call
+    result = bridge.progress()
+    report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+        'error_code': 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE'})
+    assert 'SYNTHETIC_PRIVATE' not in str(result)
+    submit.assert_not_called()

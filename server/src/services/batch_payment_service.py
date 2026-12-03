@@ -268,10 +268,12 @@ def prepare_deposit(*, top_up=False, amount_usdc=None):
             queued = client.call('propose_escrow_review', {'identifier': result['depositId'],
                                                          'request': result['approvalRequest']})
             result['approval_delivery'] = queued['state']
-        except SigningError:
+        except SigningError as error:
             # The prepared deposit already exists. Retain its identity and
             # distinguish delivery failure from a failed/new deposit.
             result['approval_delivery'] = 'pending_delivery'
+            result['approval_delivery_error'] = (error.code or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
+                if isinstance(error, client.CustodyRefused) else 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE')
         result['next_step'] = 'Review the exact deposit in the independent wallet approval window, then submit this same deposit ID.'
     return result
 

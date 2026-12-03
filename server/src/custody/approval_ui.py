@@ -20,6 +20,7 @@ from pathlib import Path
 
 from src.custody import runtime
 from src.custody.policy import canonical, digest
+from src.custody.review_errors import REVIEW_FAILURES
 from src.custody.transport import MAX_FRAME, _unique_object
 
 NETWORKS = {'Base Sepolia (test funds)': ('testnet', 84532), 'Base Mainnet (real funds)': ('mainnet', 8453)}
@@ -44,6 +45,14 @@ def recovery_feedback(snapshot):
     if state == 'funding_review':
         return 'The original deposit is ready for separate review below.'
     return 'Setup status refreshed. Review the current state before continuing.'
+
+
+def review_failure_text(code):
+    reason = REVIEW_FAILURES.get(code)
+    if reason is None:
+        return None
+    return (reason + '\nDiagnostic: ' + code
+            + '\nThe original deposit and existing allowance holds are retained. No replacement or new approval was created.')
 
 
 def request_locked(plan):
@@ -1350,6 +1359,7 @@ def open_screen(controller):
                     'PERMISSION_REVIEW_REQUIRED': 'The spending permission needs review or server synchronization before funding can continue.',
                     'FUNDING_REVIEW_REQUIRED': 'The exact funding request needs review before setup can continue.',
                 }.get(plan.get('error_code'), 'This setup needs attention. The original request is preserved.')
+                reason = review_failure_text(plan.get('error_code')) or reason
                 show_text(guide_details, reason + '\n\n'
                           + ('Restricted agent: connected' if snapshot.get('agent_connected') else 'Restricted agent: disconnected')
                           + '\nSaved request: ' + str(plan.get('id'))
