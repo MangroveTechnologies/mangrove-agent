@@ -47,8 +47,15 @@ It does not sign payments or establish wallet/payment readiness.
 
 ## Guided x402 wallet setup
 
+If custody is already installed under a separate OS account, use the
+[restricted payment setup launcher](custody.md#connect-the-restricted-payment-client-without-elevation).
+It provisions the restricted user's own agent, connects custody, and opens this
+wizard in one run. That launcher defaults new installations to Base Sepolia;
+`--network mainnet` explicitly selects real Base USDC. It preserves existing
+settings and keeps another user's agent installation separate.
+
 Interactive setup keeps one session open through wallet creation/import, backup,
-payer review, and applying settings. Fresh installations use **Base Mainnet**;
+payer review, and applying settings. Direct `setup.sh` fresh installations use **Base Mainnet**;
 x402 payments spend real USDC. Creating/importing a wallet makes no payment.
 
 - **Create:** select Create, review the network and type `CREATE`. Custody creates the wallet and setup displays its public address. The human administrator saves and confirms its backup using the protected installed Python `-I` launcher in an independent terminal. Return to setup and choose **Check backup and continue**. The ordinary agent cannot confirm the backup itself.

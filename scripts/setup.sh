@@ -59,6 +59,7 @@ AUTH_MODE=""
 OAUTH_ACTION=""
 OAUTH_ARGS=()
 WALLET_ACTION=""
+WALLET_SETUP="no"
 ESCROW_ACTION=""
 ESCROW_DEPOSIT_ID=""
 ESCROW_CHANNEL_ID=""
@@ -111,6 +112,8 @@ Options:
                         Interactive users should use --auth api-key instead.
   --wallet ACTION       Run an explicit user-requested create/import/list/select
                         action, then exit. Interactive setup includes a guided wallet flow.
+  --wallet-setup        With --yes, open the interactive wallet wizard after local
+                        startup. Each wallet action still requires confirmation.
   --escrow ACTION       status, prepare, top-up, submit, expire, withdraw, or escape-prepare (human-only withdrawal).
   --channel-id ID       Saved channel for --escrow withdraw or escape-prepare.
   --withdraw-action A   initiate (default) or finalize after the channel delay.
@@ -142,6 +145,7 @@ while [ $# -gt 0 ]; do
       case "$2" in strategies:read|strategies:write|strategies:archive|strategies:evaluate|backtests:read|backtests:run|sweeps:read|sweeps:run|signals:read|signals:evaluate|positions:read|data:read|offline_access) ;; *) fail "Unsupported OAuth scope" ;; esac
       OAUTH_ARGS+=(--scope "$2"); shift 2 ;;
     --wallet) [ $# -ge 2 ] || fail "--wallet needs create/import/list/select"; WALLET_ACTION="$2"; shift 2 ;;
+    --wallet-setup) WALLET_SETUP="yes"; shift ;;
     --escrow) [ $# -ge 2 ] || fail "--escrow needs status/prepare/top-up/submit/expire/withdraw/escape-prepare"; ESCROW_ACTION="$2"; shift 2 ;;
     --channel-id) [ $# -ge 2 ] || fail "--channel-id needs an existing channel ID"; ESCROW_CHANNEL_ID="$2"; shift 2 ;;
     --withdraw-action) [ $# -ge 2 ] || fail "--withdraw-action needs initiate/finalize"; ESCROW_WITHDRAW_ACTION="$2"; shift 2 ;;
@@ -155,6 +159,11 @@ while [ $# -gt 0 ]; do
 done
 
 # -- 0. validate before changing configuration or state -----------------------
+if [ "$WALLET_SETUP" = yes ]; then
+  [ "$ASSUME_YES" = yes ] && [ "$AUTH_MODE" = x402 ] && [ -t 0 ] \
+    && [ -z "$WALLET_ACTION$ESCROW_ACTION$OAUTH_ACTION$ROBINHOOD_ACTION$API_KEY_STDIN" ] \
+    || fail "--wallet-setup requires --yes --auth x402 in an interactive terminal, without other wallet or sign-in actions."
+fi
 case "$ESCROW_ACTION" in ""|status|prepare|top-up|submit|escape-prepare|withdraw|expire) ;; *) fail "--escrow must be status/prepare/top-up/submit/expire/withdraw/escape-prepare" ;; esac
 if [ -n "$ESCROW_ACTION" ]; then
   [ -z "$AUTH_MODE$API_KEY_STDIN$MARKETS_URL_ARG$WALLET_ACTION$OAUTH_ACTION$ROBINHOOD_ACTION" ] \
@@ -466,7 +475,7 @@ apply_runtime
 # The parent owns the setup lock throughout wallet onboarding and application.
 # Do not recursively invoke setup.sh: that would conflict with this lock.
 ONBOARD_ARGS=(onboard)
-[ "$ASSUME_YES" = "no" ] || ONBOARD_ARGS+=(--yes)
+if [ "$ASSUME_YES" = yes ] && [ "$WALLET_SETUP" = no ]; then ONBOARD_ARGS+=(--yes); fi
 BEFORE_WALLET_CONFIG="$("$PY" "$SUPPORT" fingerprint)"
 "$PY" "$SUPPORT" "${ONBOARD_ARGS[@]}"
 if [ "$BEFORE_WALLET_CONFIG" != "$("$PY" "$SUPPORT" fingerprint)" ]; then
