@@ -714,3 +714,25 @@ or client-reported failure alone never restores capacity.
 Previously reconciled `expired_unused` records are recognized on upgrade without
 resetting counters or changing approved limits. Actual completed deposits remain
 counted against the deposit ceiling; this is separate from tool spending.
+
+### Automatic expiry recovery for uncertain guided deposits
+
+Prepared deposit authorizations currently expire 600 seconds after preparation;
+this is a client choice bounded by custody's 600-second validation limit, not a
+chain default. Signing does not extend a prepared authorization's deadline.
+
+For a guided request in `needs_review` with `SUBMISSION_UNCERTAIN`, the agent
+schedules an expiry check from the original saved authorization deadline plus
+15 seconds. The ordinary guided worker checks the local schedule, but makes no
+expiry RPC before it is due. Attempts are leased durably before network work and
+back off by 60, 120, 240, 480, then 900 seconds. A restart does not reset the lease.
+The existing original-request lock serializes guided progress.
+
+Both the agent and custody must verify finalized expiry and an unused nonce.
+If the local record expires but custody is unavailable, the next due attempt
+retries custody reporting. If finality is behind, the nonce is consumed, or any
+proof is unavailable, the original commitments remain held. Recovery never
+creates a replacement deposit, grants approval, signs, or submits a payment.
+Used nonces still require transaction recovery; this expiry worker does not
+claim success or non-payment for them. Recovery runs while the restricted agent
+is running and resumes from its durable schedule after restart.

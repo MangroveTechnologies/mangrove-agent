@@ -219,6 +219,11 @@ def _progress_locked():
         # current setup plan. The existing SIWX signer still checks its scope.
         if snapshot.get('selected_wallet') and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot['selected_wallet']:
             _sync_accounting(snapshot, batch)
+        if (plan.get('state') == 'needs_review'
+                and plan.get('error_code') == 'SUBMISSION_UNCERTAIN' and plan.get('deposit_id')):
+            from src.services.deposit_expiry_recovery import recover
+            recover(plan, _report)
+            return status()
         if not mirrored:
             if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
                 return _retain_failure(snapshot, 'SETUP_POLICY_UNAVAILABLE')

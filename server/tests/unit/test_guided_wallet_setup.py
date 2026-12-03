@@ -363,3 +363,16 @@ def test_review_connection_failure_retains_original_request(guided):
         'error_code': 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE'})
     assert 'SYNTHETIC_PRIVATE' not in str(result)
     submit.assert_not_called()
+
+
+def test_uncertain_setup_uses_expiry_recovery_never_submission(guided, monkeypatch):
+    from src.services import deposit_expiry_recovery
+    snapshot, _, _, _, prepare, submit = guided
+    snapshot['plan'].update(state='needs_review', error_code='SUBMISSION_UNCERTAIN', deposit_id='original')
+    recover = Mock()
+    monkeypatch.setattr(deposit_expiry_recovery, 'recover', recover)
+    bridge.progress()
+    recover.assert_called_once()
+    assert recover.call_args.args[0]['deposit_id'] == 'original'
+    prepare.assert_not_called()
+    submit.assert_not_called()
