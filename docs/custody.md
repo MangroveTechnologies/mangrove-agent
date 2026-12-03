@@ -147,7 +147,11 @@ administrator installation and migration requirements below still apply.
 Run `./scripts/setup.sh` interactively and select wallet/x402 access. When the
 default custody installation is missing, setup offers to open its guided
 installer in a separate macOS Terminal window. The original setup stays open
-with a read-only installation verification loop; it never requests administrator
+with automatic read-only verification every two seconds; no completion answer
+is required. It checks the requested installed revision, custody service and
+running approval app before finishing. Ctrl-C stops waiting without cancelling
+the independent installation, and an unverified wait times out after 30 minutes.
+The original setup never requests administrator
 credentials or elevates. Wallet decisions continue in the independent approval
 window after the restricted agent starts.
 `--yes`, non-interactive setup, Docker, API-key and OAuth access do not provision

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,15 +173,18 @@ def offer():
     print('Your existing wallet, credentials and payment records will stay here.')
     if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
+    expected = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
     run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
-    print('Continue installation in the separate Terminal window. This window will verify when you are ready.')
-    wait_for_installation()
+    print('Continue installation in the separate Terminal window. Completion will be detected automatically.')
+    wait_for_installation(expected)
     return 20
 
 
-def verify_installation():
+def verify_installation(expected_revision=None):
     """Read-only installation check, never wallet readiness or human consent."""
     record = protected_record()
+    if expected_revision and record.get('revision') != expected_revision:
+        raise ValueError('The requested software revision is not installed yet.')
     settings = json.loads(POLICY.read_text())
     agent, custody = account(AGENT), account('_mangrove_custody')
     if (agent is None or custody is None or min(agent.pw_uid, custody.pw_uid) <= 0
@@ -200,30 +204,30 @@ def verify_installation():
               capture_output=True, text=True, timeout=5)
     if 'state = running' not in [line.strip() for line in job.stdout.splitlines()]:
         raise ValueError('The custody service is not running yet.')
+    desktop = run('/bin/launchctl', 'print', f'gui/{os.getuid()}/io.mangrove.wallet-approvals',
+                  capture_output=True, text=True, timeout=5)
+    if 'state = running' not in [line.strip() for line in desktop.stdout.splitlines()]:
+        raise ValueError('The independent approval app has not started yet.')
 
 
-def wait_for_installation():
-    while True:
+def wait_for_installation(expected_revision=None):
+    print('Waiting for protected setup and the approval app. No further answer is needed here; Ctrl-C stops waiting.')
+    deadline = time.monotonic() + 1800
+    next_notice = time.monotonic() + 30
+    while time.monotonic() < deadline:
         try:
-            answer = input('Has installation finished in the other Terminal? [y/N; q to stop checking] ').strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print('\nStopped checking. The other Terminal is unchanged; this is not installation confirmation.')
-            return
-        if answer in {'q', 'quit'}:
-            print('Stopped checking. The other Terminal is unchanged; this is not installation confirmation.')
-            return
-        if answer not in {'y', 'yes'}:
-            print('Continue in the other Terminal. Return here and answer yes when ready to check again.')
-            continue
-        try:
-            verify_installation()
+            verify_installation(expected_revision)
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
-            print('Installation is not verified yet. Check the other Terminal for progress or an error, then try again.')
+            if time.monotonic() >= next_notice:
+                print('Still waiting. Complete any prompt or review any error in the administrator window. No approval is assumed here.')
+                next_notice = time.monotonic() + 30
+            time.sleep(2)
             continue
         print('Protected installation and running custody service verified.')
         print('Next: continue wallet setup in the independent approval window. The restricted agent uses port 9083.')
         print('Wallet creation, backup and spending still need their separate approvals there.')
         return
+    raise ValueError('Setup completion was not verified within 30 minutes. Check the administrator window; no wallet action was authorized.')
 
 
 def clean_revision():

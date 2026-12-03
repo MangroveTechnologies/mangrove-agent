@@ -67,7 +67,7 @@ def test_offer_only_opens_independent_terminal_after_consent(guide, monkeypatch,
     assert guide.offer() == expected
     assert waiting.call_count == bool(expected)
     if expected:
-        guide.run.assert_called_once_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
+        guide.run.assert_called_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
     else:
         guide.run.assert_not_called()
 
@@ -771,32 +771,39 @@ def test_terminal_launcher_preserves_failure_and_shows_recovery(tmp_path):
     assert 'run scripts/setup.sh again' in result.stderr
 
 
-def test_handoff_waits_and_rechecks_without_treating_yes_as_completion(guide, monkeypatch, capsys):
-    replies = iter(['no', 'yes', 'yes'])
-    monkeypatch.setattr('builtins.input', lambda _: next(replies))
+def test_handoff_automatically_checks_until_verified(guide, monkeypatch, capsys):
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No completion prompt')))
     verify = Mock(side_effect=[ValueError('not ready'), None])
     monkeypatch.setattr(guide, 'verify_installation', verify)
-    guide.wait_for_installation()
+    sleep = Mock()
+    monkeypatch.setattr(guide.time, 'sleep', sleep)
+    guide.wait_for_installation('reviewed-revision')
     assert verify.call_count == 2
+    verify.assert_called_with('reviewed-revision')
+    sleep.assert_called_once_with(2)
     output = capsys.readouterr().out
-    assert 'not verified yet' in output
     assert 'running custody service verified' in output
     assert 'independent approval window' in output
     guide.run.assert_not_called()
 
 
-@pytest.mark.parametrize('reply', ['q', 'quit'])
-def test_handoff_can_stop_checking_without_confirming_or_cancelling_installation(guide, monkeypatch, capsys, reply):
-    monkeypatch.setattr('builtins.input', lambda _: reply)
-    verify = Mock()
-    monkeypatch.setattr(guide, 'verify_installation', verify)
-    guide.wait_for_installation()
-    verify.assert_not_called()
-    assert 'not installation confirmation' in capsys.readouterr().out
+def test_handoff_interrupt_does_not_confirm_completion(guide, monkeypatch, capsys):
+    monkeypatch.setattr(guide, 'verify_installation', Mock(side_effect=ValueError('pending')))
+    monkeypatch.setattr(guide.time, 'sleep', Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        guide.wait_for_installation()
+    assert 'service verified' not in capsys.readouterr().out
     guide.run.assert_not_called()
 
 
-@pytest.mark.parametrize('fault', ['none', 'identity', 'socket', 'service'])
+def test_handoff_timeout_does_not_claim_success(guide, monkeypatch):
+    monkeypatch.setattr(guide.time, 'monotonic', Mock(side_effect=[0, 0, 1801]))
+    with pytest.raises(ValueError, match='not verified'):
+        guide.wait_for_installation()
+    guide.run.assert_not_called()
+
+
+@pytest.mark.parametrize('fault', ['none', 'identity', 'socket', 'service', 'desktop'])
 def test_installation_check_requires_enrolled_roles_sockets_and_running_service(guide, monkeypatch, fault):
     monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': os.getuid()})
     guide.POLICY.parent.mkdir(parents=True)
@@ -808,6 +815,8 @@ def test_installation_check_requires_enrolled_roles_sockets_and_running_service(
         st_mode=guide.stat.S_IFREG if fault=='socket' else guide.stat.S_IFSOCK, st_uid=123457))
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout='state = waiting' if fault=='service' else '  state = running\n')
+    if fault == 'desktop':
+        guide.run.side_effect = [SimpleNamespace(stdout='state = running'), SimpleNamespace(stdout='state = waiting')]
     if fault == 'none':
         guide.verify_installation()
         assert guide.run.call_args.kwargs['timeout'] == 5
