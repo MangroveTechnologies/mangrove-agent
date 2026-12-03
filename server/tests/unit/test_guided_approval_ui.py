@@ -93,3 +93,15 @@ def test_final_review_keeps_spending_and_funding_approvals_distinct():
 def test_recovery_feedback_explains_result(state, connected, expected):
     from src.custody.approval_ui import recovery_feedback
     assert expected in recovery_feedback({'plan': {'state': state}, 'agent_connected': connected})
+
+
+def test_escrow_summary_is_human_readable_without_duplicate_raw_request():
+    from src.custody.approval_ui import escrow_summary
+    request = {'arguments': {'wallet_address': 'wallet', 'domain': {'chainId': 84532},
+                            'channel_config': {'receiver': 'recipient', 'withdrawDelay': 86400},
+                            'message': {'value': 10_000_000, 'to': 'contract', 'validBefore': 2_000_000_000}}}
+    summary = escrow_summary(request)
+    assert '10 USDC' in summary and 'Base Sepolia (test funds)' in summary
+    assert 'Recipient: recipient' in summary and '24 hours (86400 seconds)' in summary
+    assert 'Exact request for verification' not in summary and 'channel_config' not in summary
+    assert len(summary.splitlines()) < 15

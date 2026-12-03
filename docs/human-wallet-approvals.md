@@ -142,6 +142,16 @@ source manifests for updates. It shares configuration/startup with the published
 Git launcher rather than migrating live journals into a new checkout. Guided
 installation is macOS-only; Windows custody remains deferred.
 
+## Confirmation dialogs
+
+Financial confirmations use a bounded window with a scrollable summary and
+always-visible Cancel and approval buttons. Escrow summaries show the exact
+amount, wallet, network, recipient, contract, delay and expiry. The full original
+request remains available in a separate Technical details tab. Escape or closing
+the window cancels the confirmation without approving or rejecting the request.
+Approval buttons name the deposit amount; custody still validates the original
+request identity, revision and expiry before accepting a human decision.
+
 ## Separate human decisions
 
 1. Create or import a wallet in the human app. The default is Base Sepolia.

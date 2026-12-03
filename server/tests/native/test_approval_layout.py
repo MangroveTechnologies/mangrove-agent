@@ -116,8 +116,21 @@ class ApprovalLayoutTests(unittest.TestCase):
                 time.sleep(0.01)
             raise AssertionError('Native guided state did not arrive: ' + str((root.state(), root.winfo_width(), root.winfo_height(), [w.cget('text') for w in visible_buttons()])))
 
+        def confirm_synthetic():
+            # Exercise the actual dialog, only against this synthetic controller.
+            dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+            for dialog in dialogs:
+                controls = [w for w in children(dialog) if isinstance(w, ttk.Button) and w.winfo_ismapped()]
+                cancel = next((w for w in controls if w.cget('text') == 'Cancel'), None)
+                approve = next((w for w in controls if w.cget('text').startswith(('Approve', 'Continue'))), None)
+                if cancel and approve:
+                    for control in (cancel, approve):
+                        self.assertLessEqual(control.winfo_rooty() + control.winfo_height(), dialog.winfo_rooty() + dialog.winfo_height())
+                    approve.invoke()
+
         def click(label):
             pump(lambda: button(label) is not None and 'disabled' not in button(label).state())
+            root.after(100, confirm_synthetic)
             button(label).invoke()
 
         def fill(value):
@@ -262,6 +275,58 @@ class ApprovalLayoutTests(unittest.TestCase):
                 root.destroy()
             except tk.TclError:
                 pass
+
+    def test_bounded_confirmation_keeps_decisions_visible_with_large_details(self):
+        import tkinter as tk
+        from tkinter import ttk
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from src.custody.approval_ui import confirm_review
+        root = tk.Tk()
+        root.geometry('640x480+20+30')
+        root.update()
+        root.winfo_screenwidth = lambda: 800
+        root.winfo_screenheight = lambda: 600
+        failures = []
+        try:
+            for action in ('Cancel', 'Escape', 'Close', 'Approve 10 USDC'):
+                def inspect_and_decide(action=action):
+                    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+                    try:
+                        dialog.update_idletasks()
+                        pages = next(w for w in dialog.winfo_children() if isinstance(w, ttk.Notebook))
+                        self.assertEqual([pages.tab(t, 'text') for t in pages.tabs()], ['Summary', 'Technical details'])
+                        for tab in pages.tabs():
+                            pages.select(tab)
+                            dialog.update()
+                            page = dialog.nametowidget(tab)
+                            box = next(w for w in page.winfo_children() if isinstance(w, tk.Text))
+                            box.see('end-1c')
+                            dialog.update_idletasks()
+                            self.assertIsNotNone(box.bbox('end-2c'))
+                        controls = [w for f in dialog.winfo_children() if isinstance(f, ttk.Frame)
+                                    for w in f.winfo_children() if isinstance(w, ttk.Button)]
+                        self.assertEqual({w.cget('text') for w in controls}, {'Cancel', 'Approve 10 USDC'})
+                        for control in controls:
+                            self.assertTrue(control.winfo_ismapped())
+                            self.assertLessEqual(control.winfo_rooty() + control.winfo_height(), 600)
+                            self.assertLessEqual(control.winfo_rootx() + control.winfo_width(), 800)
+                        if action == 'Escape':
+                            dialog.event_generate('<Escape>')
+                        elif action == 'Close':
+                            dialog.tk.call(dialog.protocol('WM_DELETE_WINDOW'))
+                        else:
+                            next(w for w in controls if w.cget('text') == action).invoke()
+                    except BaseException as error:
+                        failures.append(error)
+                        dialog.destroy()
+                root.after(150, inspect_and_decide)
+                result = confirm_review(root, 'Synthetic exact deposit', 'Summary line\n' * 100,
+                                        details='Synthetic request detail\n' * 2000, approve_label='Approve 10 USDC')
+                if failures:
+                    raise failures[0]
+                self.assertEqual(result, action == 'Approve 10 USDC')
+        finally:
+            root.destroy()
 
     def test_guided_funding_requires_separate_approval_and_confirmation(self):
         self.run_guide(5)

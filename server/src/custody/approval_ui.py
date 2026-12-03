@@ -233,13 +233,13 @@ def escrow_summary(request):
     return '\n'.join([
         'Deposit amount: ' + amount(message['value']),
         'From wallet: ' + args['wallet_address'],
-        'Network chain: ' + str(args['domain']['chainId']),
+        'Network: ' + {84532: 'Base Sepolia (test funds)', 8453: 'Base Mainnet (real funds)'}.get(args['domain']['chainId'], str(args['domain']['chainId'])),
         'Deposit contract: ' + message['to'],
-        'Channel terms: ' + json.dumps(config, sort_keys=True, ensure_ascii=True),
+        'Recipient: ' + str(config.get('receiver', 'Unavailable')),
+        'Withdrawal waiting period: ' + (str(config['withdrawDelay'] // 3600) + ' hours (' + str(config['withdrawDelay']) + ' seconds)' if type(config.get('withdrawDelay')) is int else 'Unavailable'),
         'Authorization expires (UTC): ' + time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(message['validBefore'])),
         '', 'This is an exact deposit approval, separate from your spending limit.',
-        'The agent can resume this prepared deposit after approval. This screen does not submit it.',
-        '', 'Exact request for verification:', json.dumps(request, indent=2, sort_keys=True, ensure_ascii=True),
+        'After approval, the agent may submit this exact deposit. Your spending allowance is unchanged.',
     ])
 
 
@@ -391,6 +391,62 @@ def spending_summary(record):
     elif record.get('delivery_status') == 'retry_pending':
         lines += ['', 'Custody is retrying this original approved receipt automatically. The previous allowance remains active.']
     return '\n'.join(lines)
+
+
+def confirm_review(parent, title, summary, *, details=None, approve_label='Approve'):
+    """Bounded human confirmation: scrolling content, always-visible decisions.
+
+    Escape/window-close cancel, and initial keyboard focus is on Cancel. There
+    is no default Enter-to-approve shortcut. This function never sends an RPC.
+    """
+    import tkinter as tk
+    from tkinter import ttk
+
+    dialog = tk.Toplevel(parent)
+    dialog.withdraw()
+    dialog.title(title)
+    dialog.transient(parent)
+    width = min(720, max(320, parent.winfo_screenwidth() - 80))
+    height = min(600, max(280, parent.winfo_screenheight() - 120))
+    x = max(0, min(parent.winfo_rootx() + 30, parent.winfo_screenwidth() - width - 20))
+    y = max(25, min(parent.winfo_rooty() + 30, parent.winfo_screenheight() - height - 60))
+    dialog.geometry(f'{width}x{height}+{x}+{y}')
+    dialog.minsize(min(400, width), min(300, height))
+    dialog.maxsize(parent.winfo_screenwidth(), max(280, parent.winfo_screenheight() - 80))
+    dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(1, weight=1)
+    ttk.Label(dialog, text=title, font=('TkDefaultFont', 15, 'bold'), padding=12).grid(row=0, column=0, sticky='w')
+    pages = ttk.Notebook(dialog)
+    pages.grid(row=1, column=0, sticky='nsew', padx=12)
+    for label, text in [('Summary', summary), *([('Technical details', details)] if details else [])]:
+        page = ttk.Frame(pages)
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(0, weight=1)
+        box = tk.Text(page, wrap='word', width=1, height=1, padx=10, pady=10, exportselection=False)
+        scrollbar = ttk.Scrollbar(page, orient='vertical', command=box.yview)
+        box.configure(yscrollcommand=scrollbar.set)
+        box.insert('1.0', text)
+        box.configure(state='disabled')
+        box.grid(row=0, column=0, sticky='nsew')
+        scrollbar.grid(row=0, column=1, sticky='ns')
+        pages.add(page, text=label)
+    decision = [False]
+    def finish(approved=False):
+        decision[0] = approved
+        dialog.destroy()
+    footer = ttk.Frame(dialog, padding=12)
+    footer.grid(row=2, column=0, sticky='ew')
+    cancel = ttk.Button(footer, text='Cancel', command=finish)
+    cancel.pack(side='left')
+    ttk.Button(footer, text=approve_label, command=lambda: finish(True)).pack(side='right')
+    dialog.protocol('WM_DELETE_WINDOW', finish)
+    dialog.bind('<Escape>', lambda _event: finish())
+    dialog.deiconify()
+    dialog.wait_visibility()
+    dialog.grab_set()
+    cancel.focus_set()
+    parent.wait_window(dialog)
+    return decision[0]
 
 
 def open_screen(controller):
@@ -1042,7 +1098,7 @@ def open_screen(controller):
         unchanged = current == plan['summary']['total_limit_micro_usd']
         title = 'Continue with this allowance' if unchanged else 'Approve spending permission'
         explanation = ('The allowance is unchanged. Continue to prepare funding for separate review?\n\n' if unchanged else '') + guided_review_summary(plan)
-        if messagebox.askyesno(title, explanation, parent=root):
+        if confirm_review(root, title, explanation, approve_label='Continue' if unchanged else 'Approve allowance'):
             identifier, revision = plan['id'], plan['review_digest']
             task(lambda: controller.guided_approve(identifier, revision), apply_snapshot,
                  'Recording your spending approval. Any deposit still needs its own separate approval.')
@@ -1057,8 +1113,10 @@ def open_screen(controller):
         if not request or request['state'] != 'pending':
             return
         exact = escrow_summary(request['request'])
-        if messagebox.askyesno('Approve this exact deposit', exact, parent=root):
-            identifier, revision = request['identifier'], request['revision']
+        identifier, revision = request['identifier'], request['revision']
+        if confirm_review(root, 'Approve this exact deposit', exact,
+                          details=json.dumps(request['request'], indent=2, sort_keys=True, ensure_ascii=True),
+                          approve_label='Approve ' + amount(request['request']['arguments']['message']['value'])):
             def approve_and_status():
                 controller.approve_escrow_request(identifier, revision)
                 return controller.guided_status()
@@ -1111,7 +1169,9 @@ def open_screen(controller):
             return
         summary = spending_summary(record) if kind == 'spending' else escrow_summary(record['request'])
         verb = 'Approve' if approved else 'Decline'
-        if not messagebox.askyesno(verb + ' exact request', verb + ' this exact request?\n\n' + summary, parent=root):
+        if not confirm_review(root, verb + ' exact request', summary,
+                              details=json.dumps(record['request'], indent=2, sort_keys=True, ensure_ascii=True),
+                              approve_label=(verb + ' ' + amount(record['request']['arguments']['message']['value'])) if kind == 'escrow' else verb + ' allowance'):
             return
         if kind == 'spending':
             operation = controller.spending.approve if approved else controller.spending.reject
