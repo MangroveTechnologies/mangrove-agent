@@ -108,5 +108,5 @@ def test_human_client_to_display(monkeypatch):
     monkeypatch.setattr(human_client.socket, 'socket', lambda *a: Connection())
     with pytest.raises(PlanRefused) as caught:
         c.call('guided_plan', {})
-    assert 'Recorded signing usage: 10.000000 USDC' in display(caught.value)
+    assert 'Deposit-signing capacity in use: 10.000000 USDC' in display(caught.value)
     assert 'SECRET' not in display(caught.value)

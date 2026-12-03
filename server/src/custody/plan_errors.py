@@ -11,7 +11,7 @@ MESSAGES = {
     'PLAN_CONNECTION_UNAVAILABLE': 'The setup review connection timed out or became unavailable. Check status before retrying.',
 }
 FIELDS = {'requested': 'Requested deposit', 'maximum': 'Per-deposit ceiling',
-          'lifetime': 'Lifetime signing ceiling', 'used': 'Recorded signing usage'}
+          'lifetime': 'Lifetime signing ceiling', 'used': 'Deposit-signing capacity in use'}
 
 
 def details(value):

@@ -271,8 +271,7 @@ class GuidedSetup:
             if balance['wallet_micro_usd'] < funding:
                 raise PlanRefused('PLAN_INSUFFICIENT_BALANCE')
             batch = self.policy.settings.get('x402_batch', {}) if existing else enrollment['escrow_limits']
-            used = self.db.execute("SELECT amount FROM usage WHERE scope='x402_deposits'").fetchone()
-            deposited = int(used[0]) if used else 0
+            deposited = self.policy._budget_usage('x402_deposits')
             if funding > integer(batch.get('max_deposit_micro_usd', 0)) or funding+deposited > integer(batch.get('lifetime_deposit_micro_usd', 0)):
                 raise PlanRefused('PLAN_DEPOSIT_LIMIT', {'requested': funding,
                     'maximum': integer(batch.get('max_deposit_micro_usd', 0)),
@@ -507,8 +506,7 @@ class GuidedSetup:
         _channel, _config, amount, chain = validate(**args)
         _slot, usages = self.policy._batch(args, replay=True)
         for scope, addition, ceiling in usages:
-            row = self.db.execute('SELECT amount FROM usage WHERE scope=?', (scope,)).fetchone()
-            if (int(row[0]) if row else 0) + addition > ceiling:
+            if self.policy._budget_usage(scope) + addition > ceiling:
                 raise ValueError('Funding exceeds the existing custody deposit ceiling')
         if chain != self._context()[0] or self._balances(args['wallet_address'])['wallet_micro_usd'] < amount:
             raise ValueError('Funding is not available on the selected chain')

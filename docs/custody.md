@@ -699,3 +699,18 @@ client has loaded and trusted the hooks, then test with invalid all-zero key-sha
 sentinels. Inspect the client output and retained telemetry without supplying a real
 wallet secret. A blocked prompt or post-tool decision cannot erase content a host
 already recorded. See [client hook support](clients.md#wallet-boundary-and-hook-support).
+
+### Deposit capacity after verified unused expiry
+
+The deposit-signing ceiling counts completed deposits and outstanding signing
+exposure. Custody retains gross signature counters, replay slots, and audit
+history. When custody independently proves that an exact authorization expired
+unused at a finalized block, that slot no longer consumes deposit-signing
+capacity. Setup review, exact approval, and signing use the same net-capacity
+calculation. Repeated recovery cannot credit a slot twice, and the retired nonce
+cannot be signed or replayed again. An error, timeout, missing server operation,
+or client-reported failure alone never restores capacity.
+
+Previously reconciled `expired_unused` records are recognized on upgrade without
+resetting counters or changing approved limits. Actual completed deposits remain
+counted against the deposit ceiling; this is separate from tool spending.

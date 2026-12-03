@@ -272,3 +272,74 @@ def test_renewal_cannot_shorten_signed_authorization_deadline(allocation):
     shorter['message']['validBefore'] -= 1
     with pytest.raises(ValueError, match='cannot shorten'):
         sign(a, shorter)
+
+
+def test_expired_unused_restores_signing_capacity_once_preserving_history(allocation, monkeypatch):
+    a, channel, _ = allocation
+    a.policy._base_settings['x402_batch']['lifetime_deposit_micro_usd'] = 6_000_000
+    args, record = prepare(a, channel)
+    sign(a, args)
+    assert a.policy._budget_usage('x402_deposits') == 6_000_000
+    from src.custody import guided_setup
+    def rpc(method, params):
+        return {'eth_chainId': hex(84532), 'eth_getBlockByNumber': {
+            'timestamp': hex(args['message']['validBefore']+1), 'hash': '0x'+'aa'*32},
+            'eth_call': '0x'+encode(['bool'], [False]).hex()}[method]
+    monkeypatch.setattr(guided_setup, 'PublicChain', lambda _: rpc)
+    with a.db:
+        a.expire(record['identifier'])
+        a.expire(record['identifier'])
+    assert a.policy._budget_usage('x402_deposits') == 0
+    assert a._usage('x402_deposits') == 6_000_000
+    assert a.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 1
+    with pytest.raises(ValueError, match='cancelled'):
+        sign(a, args)
+    from x402.mechanisms.evm.batch_settlement.encoding import build_erc3009_deposit_nonce
+    fresh = copy.deepcopy(args)
+    fresh['deposit_salt'] = '0x'+'55'*32
+    fresh['message']['nonce'] = build_erc3009_deposit_nonce(voucher(channel)['message']['channelId'], fresh['deposit_salt'])
+    ActionRequests(a.policy).propose_escrow(str(uuid.uuid4()), {'operation': 'sign_batch_payment', 'arguments': fresh})
+    sign(a, fresh)
+    assert a.policy._budget_usage('x402_deposits') == 6_000_000
+    assert a._usage('x402_deposits') == 12_000_000
+    with a.db:
+        a.expire(record['identifier'])
+    assert a.policy._budget_usage('x402_deposits') == 6_000_000
+
+
+@pytest.mark.parametrize('used,offset', [(True, 1), (False, -1)])
+def test_uncertain_or_consumed_expiry_never_restores_signing_capacity(allocation, monkeypatch, used, offset):
+    a, channel, _ = allocation
+    args, record = prepare(a, channel)
+    sign(a, args)
+    from src.custody import guided_setup
+    def rpc(method, params):
+        return {'eth_chainId': hex(84532), 'eth_getBlockByNumber': {
+            'timestamp': hex(args['message']['validBefore']+offset), 'hash': '0x'+'aa'*32},
+            'eth_call': '0x'+encode(['bool'], [used]).hex()}[method]
+    monkeypatch.setattr(guided_setup, 'PublicChain', lambda _: rpc)
+    with pytest.raises(ValueError), a.db:
+        a.expire(record['identifier'])
+    assert a.policy._budget_usage('x402_deposits') == 6_000_000
+    assert a.snapshot()['pending_deposit_micro_usd'] == 6_000_000
+
+
+def test_completed_deposit_still_consumes_signing_ceiling(allocation):
+    a, channel, _ = allocation
+    args, record = prepare(a, channel)
+    sign(a, args)
+    with a.db:
+        a.confirmed(record['identifier'], 100)
+    assert a.policy._budget_usage('x402_deposits') == 6_000_000
+    with pytest.raises(ValueError, match='budget exhausted'), a.db:
+        a.policy._reserve('batch-deposit:another', [('x402_deposits', 1, 6_000_000)])
+
+
+def test_inconsistent_expired_credit_fails_closed(allocation):
+    a, channel, _ = allocation
+    args, record = prepare(a, channel)
+    sign(a, args)
+    with a.db:
+        a.db.execute("UPDATE allowance_deposits SET state='expired_unused',amount='1'")
+    with pytest.raises(ValueError, match='conflicts'):
+        a.policy._budget_usage('x402_deposits')

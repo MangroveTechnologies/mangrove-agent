@@ -75,6 +75,29 @@ class Policy:
                         (scope, str(total)))
         return total
 
+    def _budget_usage(self, scope: str) -> int:
+        """Retain gross history; exclude only custody-proven unused expiries.
+
+        Completed deposits and uncertain signatures still consume the ceiling.
+        The unique replay slot prevents repeated recovery from adding credit.
+        """
+        row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
+        gross = int(row[0]) if row else 0
+        if scope != 'x402_deposits':
+            return gross
+        credit = 0
+        for amount, released, reserved in self.db.execute(
+                "SELECT d.amount,s.released,s.reserved FROM allowance_deposits d "
+                "JOIN slot_claims s ON s.replay_key=d.replay_key "
+                "WHERE d.state='expired_unused' AND s.scope='x402_deposits'"):
+            amount, released, reserved = int(amount), int(released), int(reserved)
+            if not 0 <= released <= reserved <= amount:
+                raise ValueError('Expired deposit exposure conflicts with signing history')
+            credit += reserved
+        if credit > gross:
+            raise ValueError('Expired deposit credit exceeds signing history')
+        return gross - credit
+
     def _slot(self, replay_key: str) -> dict[str, tuple[int, int]]:
         rows = self.db.execute("SELECT scope, released, reserved FROM slot_claims WHERE replay_key=?", (replay_key,))
         return {scope: (int(released), int(reserved)) for scope, released, reserved in rows}
@@ -135,8 +158,7 @@ class Policy:
         for scope, amount, cap in claims:
             released, reserved = slot.get(scope, (0, 0))
             target = max(reserved, amount)
-            row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
-            if (int(row[0]) if row else 0) + target - reserved > cap:
+            if self._budget_usage(scope) + target - reserved > cap:
                 raise ValueError("Custody policy budget exhausted")
             self._add_usage(scope, target - reserved)
             self._set_slot(replay_key, scope, released, target)
