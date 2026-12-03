@@ -239,7 +239,8 @@ def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_p
     guide.run.assert_not_called()  # no password reset for the existing account
 
 
-def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(guide, monkeypatch, tmp_path):
+@pytest.mark.parametrize('startup_failure', [False, True])
+def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(guide, monkeypatch, tmp_path, capsys, startup_failure):
     home = tmp_path / 'agent-home'
     workspace = home / 'MangroveAgent'
     workspace.mkdir(parents=True)
@@ -262,8 +263,13 @@ def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(
     monkeypatch.setenv('API_KEYS', 'must-not-inherit')
     execute = Mock(side_effect=RuntimeError('exec intercepted'))
     monkeypatch.setattr(guide.os, 'execve', execute)
-    guide.run.side_effect = None
-    guide.resume()
+    guide.run.side_effect = guide.subprocess.CalledProcessError(1, 'setup', output='Synthetic startup diagnostic\n') if startup_failure else None
+    if startup_failure:
+        with pytest.raises(guide.subprocess.CalledProcessError):
+            guide.resume()
+        assert 'Synthetic startup diagnostic' in capsys.readouterr().err
+    else:
+        guide.resume()
     assert config.read_bytes() == before
     connector.verify_socket.assert_called_once()
     connector.connect.assert_called_once_with(guide.POLICY, config)
@@ -271,6 +277,8 @@ def test_resume_preserves_existing_config_and_uses_clean_restricted_environment(
     assert args[:2] == ('/bin/bash', workspace / 'scripts/setup.sh')
     assert 'SUDO_USER' not in kwargs['env'] and 'API_KEYS' not in kwargs['env']
     assert kwargs['env']['USER'] == guide.AGENT
+    assert kwargs['stdout'] == guide.subprocess.PIPE
+    assert kwargs['stderr'] == guide.subprocess.STDOUT
     assert '--yes' in args
     execute.assert_not_called()
 

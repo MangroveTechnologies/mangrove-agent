@@ -239,6 +239,24 @@ for attempt in range(30):
     def _validate_tree(self, path):
         manifest(path, verify=self.owned)
 
+    def verify_public_sources(self):
+        """Check real restricted-user traversal before stopping any service."""
+        agent = pwd.getpwuid(self.settings['agent_uid']).pw_name
+        program = '''import os,pathlib,sys
+def failed(error):
+ raise error
+for root in sys.argv[1:]:
+ for directory,dirs,files in os.walk(root,followlinks=False,onerror=failed):
+  for name in dirs+files:
+   path=pathlib.Path(directory)/name
+   if path.is_symlink(): raise SystemExit('Public setup source contains a link')
+  for name in files:
+   with open(pathlib.Path(directory)/name,'rb') as stream: stream.read(1)
+print('Restricted workspace source access verified.')
+'''
+        self.run('/usr/bin/sudo', '-H', '-u', agent, self.app / '.venv/bin/python', '-I', '-c', program,
+                 self.template, self.root / 'source-history', cwd='/', timeout=75)
+
     def _preserve_configs(self, server):
         current = self.app / 'server/src/config'
         destination = server / 'src/config'
@@ -259,12 +277,17 @@ for attempt in range(30):
         if not history.exists():
             history.mkdir(mode=0o755)
         self.owned(history, 0)
+        # Root staging deliberately uses umask 077. mkdir(mode=0755) alone
+        # therefore makes this public-code parent unreadable to the agent.
+        # Repair this exact root-owned parent, never private state/backups.
+        history.chmod(0o755)
         previous = history / self.record['revision']
         if previous.exists() or previous.is_symlink():
             if manifest(previous, verify=self.owned) != old_manifest:
                 raise ValueError('Approved source history differs; no update was applied')
         else:
             shutil.copytree(self.template, previous)
+        self.verify_public_sources()
         self.work.mkdir(mode=0o700)
         try:
             for name in ('server', 'scripts'):

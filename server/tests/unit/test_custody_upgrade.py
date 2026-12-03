@@ -64,6 +64,7 @@ def installation(upgrade_module, tmp_path):
     operations = []
     def make():
         updater = upgrade_module.ProtectedUpgrade(root, source, owned, Mock(side_effect=AssertionError('No native commands')))
+        updater.verify_public_sources = Mock()
         updater.stop = lambda: operations.append('stop')
         updater.start = lambda: operations.append('start')
         updater.probe = lambda: operations.append('probe:'+(app / 'server/src/version.py').read_text())
@@ -291,3 +292,33 @@ def test_bootstrap_io_error_has_bounded_verified_recovery(installation, upgrade_
     else:
         with pytest.raises(ValueError, match='retained|different service'):
             updater.start()
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_private_installer_umask_does_not_hide_public_source_history(installation, existing):
+    i = installation
+    history = i.root / 'source-history'
+    if existing:
+        history.mkdir(mode=0o700)
+        shutil.copytree(i.old, history / OLD)
+    before = private_snapshot(i)
+    mask = os.umask(0o077)
+    try:
+        i.make().apply(NEW, DIGEST)
+    finally:
+        os.umask(mask)
+    assert history.stat().st_mode & 0o777 == 0o755
+    assert (history / OLD).stat().st_mode & 0o555 == 0o555
+    assert (i.root / 'code-backups').stat().st_mode & 0o777 == 0o700
+    assert private_snapshot(i) == before
+
+
+def test_unreadable_source_preflight_leaves_running_services_untouched(installation):
+    i = installation
+    updater = i.make()
+    updater.verify_public_sources.side_effect = PermissionError('synthetic source access failure')
+    with pytest.raises(PermissionError):
+        updater.apply(NEW, DIGEST)
+    assert i.operations == []
+    assert (i.app / 'server/src/version.py').read_text() == 'old code'
+    assert not (i.root / '.code-upgrade').exists()

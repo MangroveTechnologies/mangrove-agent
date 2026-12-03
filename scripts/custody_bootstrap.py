@@ -168,9 +168,8 @@ def offer():
             connector = module('bootstrap_connector', ROOT / 'scripts/connect-custody.py')
             connector.connect(POLICY, ROOT / 'server/src/config/local-config.json')
             return 0
-    print('\nProtected wallet setup needs a separate human administrator window.')
-    print('It will prepare the accounts, protected runtime and restricted workspace.')
-    print('Your existing wallet, credentials and payment records will stay here.')
+    print('\nWallet setup needs a separate administrator window.')
+    print('It prepares the protected accounts and agent. Existing wallets and payment records are preserved.')
     if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     expected = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
@@ -571,14 +570,11 @@ def review_code_update(record):
         run('/usr/bin/git', '-C', ROOT, 'archive', '--format=tar', '--output', snapshot, source_revision)
         with snapshot.open('rb') as stream:
             expected = hashlib.file_digest(stream, 'sha256').hexdigest()
-        print('Protected wallet software update available.')
-        print('Installed revision:', record['revision'])
-        print('Reviewed revision:', source_revision)
-        print('Approved source SHA-256:', expected)
-        print('Custody and approval windows will restart. Wallets, keys, accounts, configuration,')
-        print('spending history and pending approvals stay in place. No payment is authorized.')
-        print('A missing restricted account home will be created with private permissions; existing data is not replaced.')
-        print('Changed custody dependencies require a separate reviewed runtime upgrade.')
+        print('1/3 Update wallet software')
+        print('Version:', record['revision'][:12], '->', source_revision[:12])
+        print('Source SHA-256:', expected)
+        print('Restarts wallet services and prepares the private agent home if missing.')
+        print('Wallets, approvals and spending history are preserved. No spending is approved.')
         if input('Type UPDATE to authorize this code update, or press Enter to keep the installed version: ').strip() != 'UPDATE':
             if (INSTALL / '.code-upgrade').exists():
                 raise ValueError('The interrupted update remains pending independent recovery')
@@ -598,12 +594,11 @@ def review_code_update(record):
 def human():
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Open guided setup in the independent human macOS Terminal, without sudo.')
-    print('HUMAN ADMINISTRATOR SETUP')
-    print('Continue only in your independent Terminal, never an AI-controlled/integrated terminal.')
-    print('Installation does not restrict an already-open desktop coding client.')
+    print('WALLET SETUP')
+    print('Use this separate Terminal for administrator approval, not a coding client terminal.')
     if INSTALL.exists() or INSTALL.is_symlink():
         record = review_code_update(protected_record(allow_pending=True))
-        print('Reusing the protected installation. Wallets, policy and usage are unchanged.')
+        print('Protected wallet service ready.')
     else:
         revision = clean_revision()
         support = module('bootstrap_setup', ROOT / 'scripts/setup_support.py')
@@ -633,12 +628,14 @@ def human():
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
-    print('Enter the restricted account password next. Starting the agent before opening wallet setup.')
+    print('2/3 Start the protected agent')
+    print('Enter the mangrove-agent account password (not your Mac administrator password).')
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
     run('/usr/bin/su', '-', record['agent_user'], '-c',
         shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
+    print('3/3 Open wallet approvals')
     launch_human_approval(record)
-    print('Installation complete. Continue wallet approvals in the app; this setup window can close.')
+    print('Done. Continue in the wallet app. This window will close.')
 
 
 def extract_source(snapshot, destination):
@@ -760,14 +757,20 @@ def resume():
         cfg.update(record['routing'])
         support.atomic_config(cfg, config)
     connector.connect(POLICY, config)
-    print('Restricted workspace:', workspace)
-    print('Run coding clients from this account. Existing desktop clients retain their original privileges.')
     os.chdir(workspace)
     env = {'HOME': agent.pw_dir, 'USER': agent.pw_name, 'LOGNAME': agent.pw_name, 'SHELL': '/bin/zsh',
            'PATH': str(PYTHON.parent) + ':/usr/bin:/bin:/usr/sbin:/sbin', 'TERM': os.environ.get('TERM', 'xterm-256color')}
     # No privileged or inherited credential environment reaches the agent.
-    run('/bin/bash', workspace / 'scripts/setup.sh', '--auth', 'x402', '--no-mcp', '--skip-tour', '--yes', env=env)
-    print('Restricted agent started. Wallet approvals continue in the independent app.')
+    try:
+        # This noninteractive startup has no human approvals. Keep routine
+        # installation output quiet, but retain the complete diagnostic on error.
+        run('/bin/bash', workspace / 'scripts/setup.sh', '--auth', 'x402', '--no-mcp', '--skip-tour', '--yes',
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except subprocess.CalledProcessError as error:
+        if error.stdout:
+            print(error.stdout, file=sys.stderr, end='')
+        raise
+    print('Agent ready. Coding clients must use the mangrove-agent account.')
 
 
 def main():

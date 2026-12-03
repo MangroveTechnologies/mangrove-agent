@@ -65,6 +65,10 @@ restores the previous code and installation record, never an older wallet
 state snapshot. Replaced code and configuration are retained in root-private
 `/Library/MangroveCustody/code-backups`; these are not wallet backups. Old public
 source templates remain available to update the restricted workspace. That
+public source-history directory is explicitly readable/traversable under the
+installer's private umask. Before stopping services, the updater checks source
+read access as the actual restricted account. This does not open access to
+wallet state or private code backups. The
 workspace update preserves local configuration, data and its virtual environment,
 and refuses edited tracked files or conflicting local files for manual merging.
 It does not silently discard user work. The normal human session reopens the
