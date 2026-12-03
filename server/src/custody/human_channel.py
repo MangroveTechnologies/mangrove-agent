@@ -46,6 +46,11 @@ class HumanBroker:
             'approve_escrow_request': self.approve_escrow_request,
             'reject_escrow_request': self.reject_escrow_request,
         }
+        if isinstance(request['operation'], str) and request['operation'].startswith('authority_'):
+            from src.custody.service_authority import AuthorityCorrection
+            correction = AuthorityCorrection(self.broker.policy)
+            methods.update(authority_begin=correction.begin, authority_review=correction.review,
+                           authority_approve=correction.approve)
         if isinstance(request['operation'], str) and request['operation'].startswith('guided_'):
             guide = self._guide()
             methods.update(guided_status=guide.status, guided_select=guide.select,
@@ -56,7 +61,7 @@ class HumanBroker:
             raise ValueError('Operation is not available to the human channel')
         result = method(**request['arguments'])
         if request['operation'] in {'create_wallet', 'import_wallet', 'backup_secret', 'confirm_backup',
-                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry'}:
+                                     'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry', 'authority_approve'}:
             try:
                 self._audit().capture_events()
             except Exception:

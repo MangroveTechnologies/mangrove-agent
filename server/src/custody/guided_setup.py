@@ -53,7 +53,7 @@ class PublicChain:
         pass  # Each bounded transport child closes and reaps its own connection.
 
 
-def chain_context(wallet):
+def chain_context(wallet, service_terms=None):
     from eth_utils import to_checksum_address
     from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
     from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
@@ -64,25 +64,28 @@ def chain_context(wallet):
     if network not in {'eip155:84532', 'eip155:8453'}:
         raise ValueError('Unsupported protected network')
     chain = int(network.split(':')[1])
-    payee = to_checksum_address(app_config.X402_PAY_TO)
-    authorizer = to_checksum_address(app_config.X402_BATCH_RECEIVER_AUTHORIZER)
+    selected = service_terms or {'pay_to': app_config.X402_PAY_TO,
+        'receiver_authorizer': app_config.X402_BATCH_RECEIVER_AUTHORIZER,
+        'withdraw_delay_seconds': app_config.X402_BATCH_WITHDRAW_DELAY}
+    payee = to_checksum_address(selected['pay_to'])
+    authorizer = to_checksum_address(selected['receiver_authorizer'])
     token = TOKENS[network]
     config = dict(payer=to_checksum_address(wallet), payerAuthorizer=to_checksum_address(wallet), receiver=payee,
                   receiverAuthorizer=authorizer, token=to_checksum_address(token),
-                  withdrawDelay=int(app_config.X402_BATCH_WITHDRAW_DELAY), salt='0x' + '00' * 32)
+                  withdrawDelay=int(selected['withdraw_delay_seconds']), salt='0x' + '00' * 32)
     channel = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     return chain, token, channel
 
 
-def read_balances(wallet):
+def read_balances(wallet, service_terms=None, finalized=False):
     from eth_abi import decode
     from eth_utils import keccak
     from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
-    chain, token, channel = chain_context(wallet)
+    chain, token, channel = chain_context(wallet, service_terms)
     rpc = PublicChain(chain)
     if int(rpc('eth_chainId', []), 16) != chain:
         raise ValueError('Chain identity differs from the selected network')
-    block = rpc('eth_getBlockByNumber', ['latest', False])
+    block = rpc('eth_getBlockByNumber', ['finalized' if finalized else 'latest', False])
     if not isinstance(block, dict) or not re.fullmatch(r'0x[0-9a-fA-F]+', block.get('number', '')):
         raise ValueError('Chain block is unavailable')
     def call(to, data):
@@ -95,7 +98,13 @@ def read_balances(wallet):
         '0x' + keccak(text='channels(bytes32)')[:4].hex() + channel[2:]))
     if claimed > deposited:
         raise ValueError('Escrow chain state is inconsistent')
-    return {'state': 'verified', 'wallet_micro_usd': balance, 'escrow_onchain_micro_usd': deposited - claimed,
+    extra = {}
+    if finalized:
+        _amount, withdrawal = decode(['uint128', 'uint40'], call(BATCH_SETTLEMENT_ADDRESS,
+            '0x' + keccak(text='pendingWithdrawals(bytes32)')[:4].hex() + channel[2:]))
+        extra = {'escrow_deposited_micro_usd': deposited, 'escrow_claimed_micro_usd': claimed,
+                 'withdraw_requested_at': withdrawal}
+    return {**extra, 'state': 'verified', 'wallet_micro_usd': balance, 'escrow_onchain_micro_usd': deposited - claimed,
             'checked_at': int(time.time()), 'token_address': token, 'block_number': int(block['number'], 16)}
 
 
@@ -114,6 +123,13 @@ class GuidedSetup:
         with self.db:
             self.db.execute('INSERT INTO guided_wallet_setup VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
                             (canonical(value),))
+
+    def _balances(self, wallet):
+        from src.custody.service_authority import terms
+        row = self.db.execute('SELECT review FROM wallet_enrollment WHERE id=1').fetchone()
+        if row and json.loads(row[0]).get('service_metadata'):
+            return read_balances(wallet, service_terms=terms(self.policy))
+        return read_balances(wallet)
 
     def _context(self):
         from src.config import app_config
@@ -211,7 +227,7 @@ class GuidedSetup:
         value = self._load()
         self._wallet(value['selected_wallet'])
         try:
-            value['balance'] = read_balances(value['selected_wallet'])
+            value['balance'] = self._balances(value['selected_wallet'])
         except Exception:  # noqa: BLE001 -- RPC payloads/errors are not display data
             value['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
                                 'escrow_onchain_micro_usd': None, 'checked_at': None}
@@ -233,7 +249,7 @@ class GuidedSetup:
         if enrollment:
             per_payment = enrollment['per_payment_micro_usd']
         if funding:
-            balance = read_balances(wallet)
+            balance = self._balances(wallet)
             if balance['wallet_micro_usd'] < funding:
                 raise ValueError('The wallet does not have enough USDC on this network')
             batch = self.policy.settings.get('x402_batch', {}) if existing else enrollment['escrow_limits']
@@ -241,9 +257,11 @@ class GuidedSetup:
             deposited = int(used[0]) if used else 0
             if funding > integer(batch.get('max_deposit_micro_usd', 0)) or funding+deposited > integer(batch.get('lifetime_deposit_micro_usd', 0)):
                 raise ValueError('Funding exceeds the existing custody deposit ceiling')
+        from src.custody.service_authority import terms
+        service = terms(self.policy)
         summary = {'wallet_address': wallet.lower(), 'chain_id': chain, 'service_origin': origin,
                    'payee': str(app_config.X402_PAY_TO).lower(), 'total_limit_micro_usd': total,
-                   'receiver_authorizer': str(app_config.X402_BATCH_RECEIVER_AUTHORIZER or app_config.X402_PAY_TO).lower(),
+                   'receiver_authorizer': str(service['receiver_authorizer']).lower(),
                    'used_micro_usd': limits['used_micro_usd'], 'remaining_micro_usd': total-limits['used_micro_usd'],
                    'max_payment_micro_usd': per_payment, 'funding_micro_usd': funding,
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
@@ -442,7 +460,7 @@ class GuidedSetup:
             row = self.db.execute('SELECT amount FROM usage WHERE scope=?', (scope,)).fetchone()
             if (int(row[0]) if row else 0) + addition > ceiling:
                 raise ValueError('Funding exceeds the existing custody deposit ceiling')
-        if chain != self._context()[0] or read_balances(args['wallet_address'])['wallet_micro_usd'] < amount:
+        if chain != self._context()[0] or self._balances(args['wallet_address'])['wallet_micro_usd'] < amount:
             raise ValueError('Funding is not available on the selected chain')
         value = self._load()
         plan = value.get('plan')

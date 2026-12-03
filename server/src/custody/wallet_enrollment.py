@@ -88,7 +88,9 @@ class Enrollment:
         payee = str(app_config.X402_PAY_TO)
         if not re.fullmatch(r'0x[0-9a-fA-F]{40}', payee) or int(payee, 16) == 0:
             raise ValueError('Protected payment receiver is invalid')
-        authorizer = str(getattr(app_config, 'X402_BATCH_RECEIVER_AUTHORIZER', None) or payee)
+        from src.custody.service_authority import metadata as approved_metadata
+        from src.custody.service_authority import terms
+        authorizer = str(terms(self.policy)['receiver_authorizer'] or payee)
         if not re.fullmatch(r'0x[0-9a-fA-F]{40}', authorizer) or int(authorizer, 16) == 0:
             raise ValueError('Protected escrow authorizer is invalid')
         from x402.mechanisms.evm.batch_settlement.constants import MAX_WITHDRAW_DELAY, MIN_WITHDRAW_DELAY
@@ -97,7 +99,7 @@ class Enrollment:
             raise ValueError('Protected escrow withdrawal delay is invalid')
         store = SpendingApprovals(self.policy)
         key = store._receipt_key()
-        metadata = getattr(app_config, 'CUSTODY_SERVICE_METADATA', None)
+        metadata = approved_metadata(self.policy)
         fields = {'version', 'algorithm', 'public_key', 'service_origin', 'chain_id',
                   'pay_to', 'receiver_authorizer', 'withdraw_delay_seconds', 'challenge'}
         if not isinstance(metadata, dict) or set(metadata) != fields | {'signature'}:
@@ -132,6 +134,9 @@ class Enrollment:
                                      'max_deposit_micro_usd': total, 'lifetime_deposit_micro_usd': total,
                                      'max_channel_micro_usd': total},
                       base_revision=digest(self.policy._base_settings), usage_micro_usd=used)
+        existing = self.policy.db.execute('SELECT review FROM wallet_enrollment WHERE id=1').fetchone()
+        if existing and json.loads(existing[0]).get('service_metadata'):
+            result['service_metadata'] = metadata
         return {**result, 'review_digest': digest(result)}
 
     def approve(self, review_digest, wallet_address, per_payment_micro_usd, total_limit_micro_usd):

@@ -87,6 +87,38 @@ upgrade, restart and interrupted-update acceptance still require a human-run
 native test; no test result alone establishes that installation worked on a
 particular machine. Windows is not supported by this OS identity implementation.
 
+### Correcting the escrow authority before first funding
+
+Older service metadata incorrectly advertised the payment recipient as the
+escrow authorizer. These are distinct roles: the receiver gets settled payments;
+the authorizer signs channel claims and cooperative refunds. The backend must
+first serve the same authorizer in signed setup metadata and deposit terms.
+
+For an already installed Mac, install the corrected committed agent code through
+normal setup and its human `UPDATE` prompt. Then run this in an independent human
+Terminal (not a coding client terminal, and without `sudo`):
+
+```bash
+/Library/MangroveCustody/app/.venv/bin/python -I \
+  /Library/MangroveCustody/app/scripts/custody-authority-correction.py
+```
+
+The command fetches fresh signed metadata, checks the existing receipt pin,
+and shows the old and corrected authority, wallet, network, unchanged limits,
+and original deposit amount. Type `CORRECT` only after reviewing those terms.
+This renews the same allowance against the corrected authority; it does not
+approve a deposit. Return to Wallet approvals for the separate exact deposit
+review. If synchronization is interrupted, rerun the same command to resume the
+same recorded approval.
+
+This narrow recovery refuses signed or uncertain batch operations, approved
+deposits, pending allowance decisions, and existing funds or withdrawals in the
+old or corrected channel. It preserves wallet keys, usage, old receipts, the
+original setup ID and amount, and matching unsigned deposit IDs. It stores the
+human-approved signed metadata in custody's protected enrollment record; root
+routing and the server public-key pin are not changed. Funded channels require
+their original refund/withdrawal recovery, not this correction.
+
 ## Required operating-system boundary
 
 The custody process runs as a dedicated non-root UID, distinct from the agent
