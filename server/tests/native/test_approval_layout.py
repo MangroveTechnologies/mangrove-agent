@@ -17,6 +17,7 @@ class SyntheticGuide:
     def __init__(self):
         self.calls = []
         self.chain_balance = 50_000_000
+        self.status_reads = 0
         self.wallet = SimpleNamespace(address='0x' + '11' * 20, chain='evm', network='testnet', backup_confirmed_at='synthetic')
         self.snapshot = {'selected_wallet': self.wallet.address, 'chain_id': 84532, 'service_origin': 'https://example.com',
                          'limits': {'total_micro_usd': 10_000_000, 'used_micro_usd': 7_000_000,
@@ -29,7 +30,9 @@ class SyntheticGuide:
     def list_wallets(self): return [self.wallet]
     def list_escrow_requests(self): return []
     def audit_poll(self): return {'counts': {}}
-    def guided_status(self): return copy.deepcopy(self.snapshot)
+    def guided_status(self):
+        self.status_reads += 1
+        return copy.deepcopy(self.snapshot)
     def guided_select(self, address):
         self.calls.append(('select', address))
         return self.guided_status()
@@ -144,11 +147,23 @@ class ApprovalLayoutTests(unittest.TestCase):
             step_notebook = [w for w in children(root) if isinstance(w, ttk.Notebook)][1]
             self.assertEqual([step_notebook.tab(tab, 'text') for tab in step_notebook.tabs()],
                              ['1  Wallet', '2  Allowance', '3  Funding', '4  Review'])
-            # A later transfer must become visible without leaving Funding.
+            # Status polling must not query the chain or redraw unchanged text.
+            balance_calls = controller.calls.count(('balance',))
+            reads = controller.status_reads
+            details = next(w for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
+            before_text, before_scroll = details.get('1.0', 'end'), details.yview()
             controller.chain_balance = 20_000_000
+            pump(lambda: controller.status_reads > reads, timeout=8)
+            self.assertEqual(controller.calls.count(('balance',)), balance_calls)
+            self.assertEqual(details.get('1.0', 'end'), before_text)
+            self.assertEqual(details.yview(), before_scroll)
+            fill('5')
+            click('Refresh balance')
             pump(lambda: any(isinstance(w, ttk.Label) and w.winfo_ismapped()
                 and w.cget('textvariable') and root.getvar(w.cget('textvariable')) == '20 USDC' for w in children(root)), timeout=18)
             self.assertEqual(controller.snapshot['balance']['wallet_micro_usd'], 20_000_000)
+            entry = next(w for w in children(root) if isinstance(w, ttk.Entry) and w.winfo_class() == 'TEntry' and w.winfo_ismapped())
+            self.assertEqual(entry.get(), '5')
             step_notebook.select(step_notebook.tabs()[1])
             pump(lambda: button('Continue to funding') is not None)
             click('Continue to funding')

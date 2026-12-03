@@ -55,7 +55,7 @@ def funding_summary(snapshot, *, include_balances=True):
         'Network: ' + ('Base Sepolia · test USDC' if snapshot.get('chain_id') == 84532 else 'Base Mainnet · USDC'),
         *(['USDC contract: ' + balance['token_address']] if balance.get('token_address') else []),
         *numbers,
-        '', 'Balances refresh automatically. Use USDC on the network shown above.',
+        '', 'Use Refresh balance after adding funds. Use USDC on the network shown above.',
         'Unclaimed escrow is not a promise of available tool credit; pending charges may still use it.',
         'Funding moves USDC into escrow only after your separate approval.',
         'Minimum new deposit: 5 USDC. Enter 0 to skip funding.',
@@ -450,10 +450,14 @@ def open_screen(controller):
         return button
 
     def show_text(box, value):
+        if box.get('1.0', 'end-1c') == value:
+            return
+        position = box.yview()[0]
         box.configure(state='normal')
         box.delete('1.0', 'end')
         box.insert('1.0', value)
         box.configure(state='disabled')
+        box.yview_moveto(position)
 
     wallet_tab = ttk.Frame(tabs, padding=12)
     tabs.add(wallet_tab, text='Wallets and backups')
@@ -649,6 +653,8 @@ def open_screen(controller):
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
     manage_button = ttk.Button(form, text='Manage wallets and backups', command=lambda: tabs.select(wallet_tab))
+    balance_refresh_button = ttk.Button(form, text='Refresh balance',
+        command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking wallet and escrow balances.'))
     guide_details = text_panel(content, 3)
     guide_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                             background=style.lookup('TFrame', 'background') or root.cget('background'),
@@ -695,6 +701,8 @@ def open_screen(controller):
         back_button.grid()
 
     def set_stage(stage):
+        if stage != guide['stage']:
+            guide_details.yview_moveto(0)
         guide['stage'] = stage
         guide['pending'] = None
         render_guide()
@@ -726,6 +734,8 @@ def open_screen(controller):
         wallet_options()
         plan = snapshot.get('plan')
         if stage:
+            if stage != guide['stage']:
+                guide_details.yview_moveto(0)
             guide['stage'] = stage
             guide['pending'] = None
         elif guide['pending'] is None and plan and (first or guide['stage'] in {'review', 'ready'}):
@@ -905,7 +915,7 @@ def open_screen(controller):
             for label, value, name, number in zip(metric_labels, metric_values, labels, values, strict=True):
                 label.set(name)
                 value.set(number)
-        for widget in (wallet_picker, input_label, amount_entry, manage_button):
+        for widget in (wallet_picker, input_label, amount_entry, manage_button, balance_refresh_button):
             widget.grid_remove()
         for button in (back_button, primary_button, alternate_button):
             button.grid_remove()
@@ -950,6 +960,8 @@ def open_screen(controller):
             action('Continue to funding', choose_allowance)
         elif stage == 'funding':
             step_title.set('Add funds to escrow')
+            balance_refresh_button.configure(state='disabled' if guide['busy'] else 'normal')
+            balance_refresh_button.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
             input_label.configure(text='Deposit from this wallet (USDC)')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             amount_entry.configure(textvariable=funding_choice)
@@ -1029,11 +1041,10 @@ def open_screen(controller):
     poll_outcomes = queue.Queue(maxsize=1)
     poll_running = [False]
     last_wallet_snapshot = [None]
-    last_balance_check = [0.0]
 
-    def poll_worker(generation, current_pending, refresh_balance):
+    def poll_worker(generation, current_pending):
         try:
-            snapshot = (controller.guided_balance() if refresh_balance else controller.guided_status()) if guided_available else None
+            snapshot = controller.guided_status() if guided_available else None
             wallets = controller.list_wallets()
             spending = snapshot.get('pending_requests', []) if snapshot is not None else controller.spending.list_requests()
             if current_pending and current_pending[0] == 'spending':
@@ -1057,13 +1068,7 @@ def open_screen(controller):
     def poll():
         if not poll_running[0]:
             poll_running[0] = True
-            refresh_balance = (guide['stage'] == 'funding' and not guide['busy']
-                               and root.state() != 'withdrawn' and tabs.select() == str(payments_tab)
-                               and (guide['snapshot'] or {}).get('selected_wallet') is not None
-                               and time.monotonic() - last_balance_check[0] >= 15)
-            if refresh_balance:
-                last_balance_check[0] = time.monotonic()
-            threading.Thread(target=poll_worker, args=(guide['generation'], guide['pending'], refresh_balance), daemon=True).start()
+            threading.Thread(target=poll_worker, args=(guide['generation'], guide['pending']), daemon=True).start()
         try:
             generation, snapshot, wallets, spending, escrow, audit, failed = poll_outcomes.get_nowait()
         except queue.Empty:
@@ -1077,7 +1082,7 @@ def open_screen(controller):
             if wallet_state != last_wallet_snapshot[0]:
                 refresh_wallets(wallets)
                 last_wallet_snapshot[0] = wallet_state
-            if snapshot is not None:
+            if snapshot is not None and snapshot != guide['snapshot']:
                 apply_snapshot(snapshot)
             guide['pending_spending'] = [item for item in spending if guided_context_actions(item)]
             if escrow is not None:
