@@ -55,6 +55,20 @@ Fresh signed accounting is required before new guided deposits or direct-payment
 authorizations. During a backend outage, existing recovery identities are retained
 and new allocation fails closed.
 
+## Local payment recovery storage
+
+The restricted client needs a separate local encryption key for prepared
+requests, signatures and recovery tokens. Creating a wallet in custody does not
+create that client key. After normal schema migration, remote-client startup
+initializes the local key only for a provably empty, never-initialized store,
+before any payment worker starts. The key is published atomically with private
+permissions and is never a wallet signing key.
+
+Existing keys are preserved. Missing keys with prior initialization, encrypted
+database records or adjacent credential files stop startup for recovery; they
+are never replaced. Payment preflight and decryption still cannot generate keys.
+The new lifecycle marker migrates automatically through normal agent startup.
+
 ## Coordinated update and validation
 
 Deploy the compatible backend accounting observation first, then perform the
