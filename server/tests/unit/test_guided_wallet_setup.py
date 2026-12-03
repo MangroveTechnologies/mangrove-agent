@@ -179,8 +179,7 @@ def test_config_symlink_never_replaced(guided, tmp_path, monkeypatch):
     link = tmp_path / 'symlink.json'
     link.symlink_to(target)
     monkeypatch.setattr(bridge, '_config_path', lambda: link)
-    with pytest.raises(bridge.SigningError):
-        bridge.progress()
+    assert bridge.progress()['bridge_error'] == 'funding_prepare_unavailable'
     assert target.read_text() == '{}'
     guided[4].assert_not_called()
 
@@ -194,7 +193,9 @@ def test_reapproved_renewal_must_keep_original_deposit(guided):
     prepare.return_value = {'depositId': 'replacement-not-authorized'}
     result = bridge.progress()
     assert result['bridge_error'] == 'funding_prepare_unavailable'
-    report.assert_not_called()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+        'error_code': 'PREPARATION_UNAVAILABLE'})
+    assert snapshot['plan']['deposit_id'] == 'deposit-original'
     submit.assert_not_called()
 
 
@@ -230,3 +231,34 @@ def test_background_tick_keeps_original_setup_after_connection_failure(monkeypat
     assert 'original setup retained' in caplog.text
     assert 'synthetic private provider payload' not in caplog.text
     progress.assert_called_once()
+
+
+def test_preparation_failure_reaches_custody_without_private_error(guided):
+    _, _, _, report, prepare, submit = guided
+    prepare.side_effect = ConnectionError('private URL and credentials')
+    result = bridge.progress()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+        'error_code': 'PREPARATION_UNAVAILABLE'})
+    assert 'private URL' not in str(result)
+    submit.assert_not_called()
+
+
+def test_readiness_failure_is_visible_and_cannot_prepare_or_submit(guided):
+    _, readiness, _, report, prepare, submit = guided
+    readiness['identity'] = 'configuration_mismatch'
+    bridge.progress()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+        'error_code': 'PREPARATION_UNAVAILABLE'})
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_submission_uncertainty_is_reported_under_original_plan(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan'].update(state='funding_submitting', deposit_id='deposit-original')
+    submit.side_effect = TimeoutError('private transport details')
+    bridge.progress()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+        'error_code': 'SUBMISSION_UNCERTAIN'})
+    assert snapshot['plan']['deposit_id'] == 'deposit-original'
+    prepare.assert_not_called()

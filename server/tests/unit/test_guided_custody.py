@@ -241,3 +241,31 @@ def test_public_balance_reads_exact_selected_wallet_and_token(guide, monkeypatch
     assert result['wallet_micro_usd'] == 20_000_000
     assert result['escrow_onchain_micro_usd'] == 2_000_000
     assert all(params[1] == '0x100' for method, params in calls if method == 'eth_call')
+
+
+def test_preparation_error_stops_silent_wait_and_retry_preserves_original_plan(guide):
+    g, a = guide
+    plan = start(g, funding=5_000_000)
+    failed = g.report(plan['id'], 'error', error_code='PREPARATION_UNAVAILABLE')['plan']
+    assert failed['state'] == 'needs_review'
+    assert failed['error_code'] == 'PREPARATION_UNAVAILABLE'
+    restored = g.retry(plan['id'])['plan']
+    assert restored['id'] == plan['id']
+    assert restored['summary'] == plan['summary']
+    assert restored['state'] == 'funding_requested'
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+def test_recovery_of_prepared_deposit_still_requires_exact_human_approval(guide):
+    g, a = guide
+    plan = start(g, funding=5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    g.report(plan['id'], 'error', error_code='PREPARATION_UNAVAILABLE')
+    resumed = g.retry(plan['id'])['plan']
+    assert resumed['state'] == 'funding_review'
+    assert resumed['deposit_id'] == record['identifier']
+    assert resumed['funding_request']['state'] == 'pending'
+    with pytest.raises(ValueError, match='human approval'):
+        g.report(plan['id'], 'submitted', record['identifier'])
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0

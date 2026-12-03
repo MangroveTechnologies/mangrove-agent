@@ -342,7 +342,8 @@ class GuidedSetup:
                 self.spending.sync(record['approval_id'])
                 plan.update(state='permissions_pending', error_code=None)
                 self._save(value)
-            elif not plan.get('deposit_id') and plan['state'] == 'needs_review':
+            elif (record['state'] in {'expired', 'rejected', 'superseded'}
+                  and not plan.get('deposit_id') and plan['state'] == 'needs_review'):
                 # Terminal receipts cannot authorize a new attempt. Return to
                 # an explicit fresh human review without changing any limits.
                 value['plan'] = None
@@ -363,7 +364,13 @@ class GuidedSetup:
                 self._save(value)
                 return self.status()
         if plan['state'] == 'needs_review' and plan['error_code'] in {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE'}:
-            plan.update(state='funding_submitting' if plan.get('deposit_id') else 'funding_requested', error_code=None)
+            next_state = 'funding_requested'
+            if plan.get('deposit_id'):
+                request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
+                approved = self.db.execute('SELECT state FROM escrow_review_requests WHERE identifier=? AND revision=?',
+                                          (plan['deposit_id'], request['revision'])).fetchone()
+                next_state = 'funding_submitting' if approved and approved[0] == 'approved' else 'funding_review'
+            plan.update(state=next_state, error_code=None)
             self._save(value)
         return self.status()
 

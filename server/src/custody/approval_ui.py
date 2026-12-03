@@ -1189,7 +1189,14 @@ def open_screen(controller):
                 action('Go to wallet overview', show_dashboard)
                 back('Manage payment settings', lambda: set_stage('wallet'))
             elif state == 'needs_review':
-                show_text(guide_details, 'This setup needs attention before it can continue. No replacement deposit was created.\n\n' + lines)
+                reason = {
+                    'PREPARATION_UNAVAILABLE': 'Funding preparation could not complete. Check that MangroveAI is running and the wallet policy is ready, then resume this original setup. No replacement deposit was created.',
+                    'SUBMISSION_UNCERTAIN': 'The deposit outcome is not confirmed. Resume the original setup to recover its status; do not create another deposit.',
+                    'CHAIN_UNAVAILABLE': 'Chain verification is unavailable. The original deposit remains preserved.',
+                    'PERMISSION_REVIEW_REQUIRED': 'The spending permission needs review or server synchronization before funding can continue.',
+                    'FUNDING_REVIEW_REQUIRED': 'The exact funding request needs review before setup can continue.',
+                }.get(plan.get('error_code'), 'This setup needs attention. The original request is preserved.')
+                show_text(guide_details, reason + '\n\n' + lines)
                 back('Back to payment guide', lambda: set_stage('wallet'))
                 action('Resume original setup', retry_plan)
             else:

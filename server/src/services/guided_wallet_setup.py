@@ -118,17 +118,33 @@ def _report(plan, phase, **details):
     return client.call('guided_setup_report', {'plan_id': plan['id'], 'phase': phase, **details})
 
 
+def _retain_failure(snapshot, code):
+    """Persist only a fixed public reason; never discard an uncertain operation."""
+    plan = snapshot.get('plan') or {}
+    if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
+        try:
+            _report(plan, 'error', error_code=code)
+        except Exception:  # noqa: BLE001 -- custody may be disconnected; preserve original intent
+            logging.getLogger(__name__).error('Guided funding failure could not be recorded in custody')
+    return {**snapshot, 'bridge_state': 'waiting', 'bridge_error':
+            'funding_prepare_unavailable' if code == 'PREPARATION_UNAVAILABLE' else 'funding_recovery_pending'}
+
+
 def progress():
     # Parallel HTTP polls must never prepare two nonces or submit simultaneously.
     if not _LOCK.acquire(blocking=False):
         return {'supported': True, 'bridge_state': 'busy'}
     try:
         snapshot = status()
-        if not snapshot.get('supported') or not _mirror(snapshot):
+        if not snapshot.get('supported'):
             return snapshot
         plan = snapshot.get('plan') or {}
         from src.services import batch_payment_service as batch
         try:
+            if not _mirror(snapshot):
+                if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
+                    return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
+                return snapshot
             if plan.get('state') == 'funding_requested':
                 funding = (plan.get('summary') or {}).get('funding_micro_usd')
                 if type(funding) is not int or funding <= 0:
@@ -138,7 +154,7 @@ def progress():
                 deposit = prepared.get('depositId')
                 if (not isinstance(deposit, str)
                         or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
-                    return {**snapshot, 'bridge_state': 'waiting', 'bridge_error': 'funding_prepare_unavailable'}
+                    return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
                 _report(plan, 'prepared', deposit_id=deposit)
             elif plan.get('state') in {'funding_review', 'funding_submitting'}:
                 review = plan.get('funding_request') or {}
@@ -161,6 +177,6 @@ def progress():
             return {**status(), 'settings_synced': True}
         except Exception:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
             logging.getLogger(__name__).error('Guided wallet funding requires recovery; original operation retained')
-            return {**snapshot, 'bridge_state': 'waiting', 'bridge_error': 'funding_recovery_pending'}
+            return _retain_failure(snapshot, 'SUBMISSION_UNCERTAIN' if plan.get('state') in {'funding_review', 'funding_submitting'} else 'PREPARATION_UNAVAILABLE')
     finally:
         _LOCK.release()
