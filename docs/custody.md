@@ -23,18 +23,22 @@ session. The new human socket does not grant authority to the agent UID.
 
 ## Guided Payments screen
 
-The independent human approval window guides payment setup in this order:
+The independent human approval window has four setup tabs:
 
 1. Select the wallet. Creation/import and backup stay separate from spending.
 2. Enter the total allowance; the screen shows how much has already been used
    and how much would remain. Increasing the allowance does not erase usage.
-3. Enter the funding amount and review the wallet's available chain balance.
-4. Review the wallet, network, MangroveAI receiver, allowance and deposit terms.
-5. Approve the allowance and exact funding transaction separately. Neither step
-   grants blanket permission for the other.
-6. Wait for confirmation. A server acknowledgement is required before an
-   approved allowance becomes active; an uncertain deposit retains its original
-   operation identity instead of creating a second payment.
+3. Funding: enter the amount and review wallet/escrow balance cards. While this
+   tab is visible, balances refresh automatically; the last-check time, wallet,
+   network and token contract identify the reading. Unavailable is distinct from zero.
+4. Review: inspect the wallet, network, receiver, allowance and deposit terms,
+   then approve the allowance and exact funding separately. Confirmation stays
+   on this tab. A server acknowledgment activates the allowance; independent chain
+   verification confirms funding. An uncertain deposit retains its original identity.
+
+Completed tabs can be revisited before authorization. Wallet creation/import and
+backup management are reached from Wallet. Approval-history recovery is in the
+Activity menu rather than the primary setup actions.
 
 Retry or decline actions appear only when applicable to the current step. The
 agent can request a change but cannot click these approvals or bypass server

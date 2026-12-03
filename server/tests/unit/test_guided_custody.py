@@ -217,3 +217,27 @@ def test_deposit_ceiling_rechecked_after_usage_changes(guide):
     with pytest.raises(ValueError, match='ceiling'):
         g.check_funding_approval(record['identifier'], record['revision'])
     assert ActionRequests(a.policy).get_escrow(record['identifier'])['state'] == 'pending'
+
+
+def test_public_balance_reads_exact_selected_wallet_and_token(guide, monkeypatch):
+    from eth_abi import encode
+
+    from src.custody.guided_setup import chain_context
+    wallet = guide[1].wallet
+    chain, token, _ = chain_context(wallet)
+    calls = []
+    def rpc(method, params):
+        calls.append((method, params))
+        if method == 'eth_chainId':
+            return hex(chain)
+        if method == 'eth_getBlockByNumber':
+            return {'number': '0x100'}
+        if params[0]['to'].lower() == token.lower():
+            assert params[0]['data'] == '0x70a08231' + wallet[2:].rjust(64, '0')
+            return '0x' + encode(['uint256'], [20_000_000]).hex()
+        return '0x' + encode(['uint128', 'uint128'], [3_000_000, 1_000_000]).hex()
+    monkeypatch.setattr(guided_setup, 'PublicChain', lambda _: rpc)
+    result = READ_BALANCES(wallet)
+    assert result['wallet_micro_usd'] == 20_000_000
+    assert result['escrow_onchain_micro_usd'] == 2_000_000
+    assert all(params[1] == '0x100' for method, params in calls if method == 'eth_call')

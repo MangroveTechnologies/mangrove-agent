@@ -30,26 +30,34 @@ def optional_amount(value):
     return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
 
 
-def allowance_summary(snapshot):
+def allowance_summary(snapshot, *, include_balances=True):
     limits = snapshot.get('limits') or {}
-    return '\n'.join([
+    numbers = [
         'Current total allowance: ' + optional_amount(limits.get('total_micro_usd')),
         'Already used: ' + optional_amount(limits.get('used_micro_usd')),
         'Remaining allowance: ' + optional_amount(limits.get('remaining_micro_usd')),
+    ] if include_balances else []
+    return '\n'.join([*numbers,
         'Per-payment safety limit: ' + optional_amount(limits.get('max_payment_micro_usd')) + ' (kept unchanged)',
         '', 'Your new total includes previous spending. Increasing it does not move any funds.',
     ])
 
 
-def funding_summary(snapshot):
+def funding_summary(snapshot, *, include_balances=True):
     balance = snapshot.get('balance') or {}
     verified = balance.get('state') == 'verified'
-    return '\n'.join([
+    numbers = [
         'Selected wallet balance: ' + optional_amount(balance.get('wallet_micro_usd') if verified else None),
         'Unclaimed escrow on chain: ' + optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None),
-        '', 'On-chain escrow is not a promise of available tool credit; reserved or unsettled payments may still use it.',
-        'Funding transfers USDC from this wallet into its payment escrow.',
-        'It needs a separate approval of the exact amount, network and recipient.',
+    ] if include_balances else []
+    return '\n'.join([
+        'Wallet: ' + str(snapshot.get('selected_wallet') or 'Not selected'),
+        'Network: ' + ('Base Sepolia · test USDC' if snapshot.get('chain_id') == 84532 else 'Base Mainnet · USDC'),
+        *(['USDC contract: ' + balance['token_address']] if balance.get('token_address') else []),
+        *numbers,
+        '', 'Balances refresh automatically. Use USDC on the network shown above.',
+        'Unclaimed escrow is not a promise of available tool credit; pending charges may still use it.',
+        'Funding moves USDC into escrow only after your separate approval.',
         'Minimum new deposit: 5 USDC. Enter 0 to skip funding.',
     ])
 
@@ -357,14 +365,17 @@ def open_screen(controller):
 
     heading = ttk.Frame(root, padding=16)
     heading.grid(row=0, column=0, sticky='ew')
-    ttk.Label(heading, text='Human wallet approvals', font=('TkDefaultFont', 18, 'bold')).pack(anchor='w')
-    note(heading, text='Storage installation, wallet actions, spending permissions and escrow funding are separate approvals.').pack(anchor='w', pady=(8, 0))
+    ttk.Label(heading, text='Wallet setup', font=('TkDefaultFont', 20, 'bold')).pack(anchor='w')
+    note(heading, text='Choose your wallet, set its allowance, and review funding before you approve.').pack(anchor='w', pady=(8, 0))
     status = tk.StringVar(value='Installation alone does not authorize payments. Use this window outside the coding client.')
     note(root, textvariable=status, padding=12).grid(row=2, column=0, sticky='ew')
-    tabs = ttk.Notebook(root)
+    style = ttk.Style(root)
+    style.layout('WalletShell.TNotebook.Tab', [])
+    tabs = ttk.Notebook(root, style='WalletShell.TNotebook')
     tabs.grid(row=1, column=0, sticky='nsew', padx=16, pady=8)
     private_closers = []
     visibility = None
+    audit_menu = None
     previous_wake_handler = None
     if getattr(controller, 'desktop_remote', False):
         def clear_private():
@@ -378,7 +389,6 @@ def open_screen(controller):
                 pass  # The window has already been destroyed; no action is approved.
         previous_wake_handler = signal.signal(signal.SIGUSR1, wake)
         root.protocol('WM_DELETE_WINDOW', visibility.hide)
-        note(heading, text='Closing hides this window. New requests reopen it; approved synchronization continues in custody.').pack(anchor='w', pady=(4, 0))
         menu = tk.Menu(root)
         application_menu = tk.Menu(menu, tearoff=False)
         application_menu.add_command(label='Show approvals', command=visibility.show)
@@ -386,6 +396,10 @@ def open_screen(controller):
         application_menu.add_separator()
         application_menu.add_command(label='Quit approval notifications', command=visibility.quit)
         menu.add_cascade(label='Wallet approvals', menu=application_menu)
+        audit_menu = tk.Menu(menu, tearoff=False)
+        audit_menu.add_command(label='Retry approval-history sync', state='disabled',
+                              command=lambda: task(controller.audit_retry, lambda _result: None, 'Syncing saved approval history.'))
+        menu.add_cascade(label='Activity', menu=audit_menu)
         root.configure(menu=menu)
         import sys
         if sys.platform == 'darwin':
@@ -446,7 +460,11 @@ def open_screen(controller):
     wallet_tab.columnconfigure(0, weight=1)
     wallet_tab.rowconfigure(1, weight=1)
     network = tk.StringVar(value=next(iter(NETWORKS)))
-    ttk.Combobox(wallet_tab, textvariable=network, values=list(NETWORKS), state='readonly', width=34).grid(row=0, column=0, sticky='w')
+    wallet_toolbar = ttk.Frame(wallet_tab)
+    wallet_toolbar.grid(row=0, column=0, sticky='ew')
+    wallet_toolbar.columnconfigure(0, weight=1)
+    ttk.Combobox(wallet_toolbar, textvariable=network, values=list(NETWORKS), state='readonly', width=34).grid(row=0, column=0, sticky='w')
+    ttk.Button(wallet_toolbar, text='Back to setup', command=lambda: tabs.select(payments_tab)).grid(row=0, column=1, sticky='e')
     wallet_list = request_list(wallet_tab, 1, columns=('network', 'backup'), show='tree headings', height=4)
     wallet_list.heading('#0', text='Wallet address')
     wallet_list.heading('network', text='Network')
@@ -589,15 +607,40 @@ def open_screen(controller):
     wallet_list.bind('<<TreeviewSelect>>', contextual_wallet_actions)
     wallet_refresh_hooks.append(contextual_wallet_actions)
 
-    payments_tab = ttk.Frame(tabs, padding=12)
+    payments_tab = ttk.Frame(tabs)
     tabs.add(payments_tab, text='Payments')
     payments_tab.columnconfigure(0, weight=1)
-    payments_tab.rowconfigure(2, weight=1)
+    payments_tab.rowconfigure(0, weight=1)
     tabs.select(payments_tab)
-    step_title = tk.StringVar(value='1 of 5 - Choose a payment wallet')
-    note(payments_tab, textvariable=step_title, font=('TkDefaultFont', 14, 'bold')).grid(row=0, column=0, sticky='ew', pady=(0, 8))
-    form = ttk.Frame(payments_tab)
-    form.grid(row=1, column=0, sticky='ew')
+    steps = ttk.Notebook(payments_tab)
+    steps.grid(row=0, column=0, sticky='nsew')
+    step_pages = {}
+    for key, label in [('wallet', '1  Wallet'), ('allowance', '2  Allowance'),
+                       ('funding', '3  Funding'), ('review', '4  Review')]:
+        page = ttk.Frame(steps)
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(0, weight=1)
+        steps.add(page, text=label)
+        step_pages[key] = page
+    content = ttk.Frame(payments_tab, padding=16)
+    content.columnconfigure(0, weight=1)
+    content.rowconfigure(3, weight=1)
+    step_title = tk.StringVar(value='Choose a wallet')
+    note(content, textvariable=step_title, font=('TkDefaultFont', 16, 'bold')).grid(row=0, column=0, sticky='ew', pady=(0, 10))
+    metrics = ttk.Frame(content)
+    metrics.grid(row=1, column=0, sticky='ew', pady=(0, 12))
+    metric_values, metric_labels = [], []
+    for index in range(3):
+        metrics.columnconfigure(index, weight=1, uniform='metric')
+        card = ttk.Frame(metrics, padding=10, relief='groove', borderwidth=1)
+        card.grid(row=0, column=index, sticky='nsew', padx=(0, 8) if index < 2 else 0)
+        label, value = tk.StringVar(), tk.StringVar()
+        ttk.Label(card, textvariable=label).pack(anchor='w')
+        ttk.Label(card, textvariable=value, font=('TkDefaultFont', 18, 'bold')).pack(anchor='w', pady=(6, 0))
+        metric_labels.append(label)
+        metric_values.append(value)
+    form = ttk.Frame(content)
+    form.grid(row=2, column=0, sticky='ew')
     form.columnconfigure(1, weight=1)
     wallet_choice = tk.StringVar()
     total_choice = tk.StringVar(value='10')
@@ -605,25 +648,26 @@ def open_screen(controller):
     wallet_picker = ttk.Combobox(form, textvariable=wallet_choice, state='readonly', width=48)
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
-    manage_button = ttk.Button(form, text='Create, import or back up a wallet', command=lambda: tabs.select(wallet_tab))
-    guide_details = text_panel(payments_tab, 2)
-    notice = ttk.Frame(payments_tab)
-    notice.grid(row=3, column=0, sticky='ew')
+    manage_button = ttk.Button(form, text='Manage wallets and backups', command=lambda: tabs.select(wallet_tab))
+    guide_details = text_panel(content, 3)
+    guide_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
+                            background=style.lookup('TFrame', 'background') or root.cget('background'),
+                            foreground=style.lookup('TLabel', 'foreground') or 'black')
+    notice = ttk.Frame(content)
+    notice.grid(row=4, column=0, sticky='ew')
     notice.columnconfigure(0, weight=1)
     notice_text = tk.StringVar()
     note(notice, textvariable=notice_text).grid(row=0, column=0, sticky='ew')
-    footer = ttk.Frame(payments_tab)
-    footer.grid(row=4, column=0, sticky='ew')
-    footer.columnconfigure(0, weight=1)
+    footer = ttk.Frame(content, padding=(0, 8, 0, 0))
+    footer.grid(row=5, column=0, sticky='ew')
     footer.columnconfigure(1, weight=1)
-    back_button = ttk.Button(footer)
-    primary_button = ttk.Button(footer)
+    back_button = ttk.Button(footer, width=18)
+    primary_button = ttk.Button(footer, width=26)
     alternate_button = ttk.Button(footer)
-    back_button.grid(row=0, column=0, sticky='ew', padx=3, pady=3)
-    primary_button.grid(row=0, column=1, sticky='ew', padx=3, pady=3)
-    alternate_button.grid(row=1, column=1, sticky='ew', padx=3, pady=3)
+    back_button.grid(row=0, column=0, sticky='w', pady=3)
+    primary_button.grid(row=0, column=2, sticky='e', pady=3)
+    alternate_button.grid(row=0, column=1, sticky='e', padx=8, pady=3)
     pending_button = ttk.Button(notice, text='Review pending request')
-    audit_retry_button = ttk.Button(notice, text='Retry audit delivery')
     guide = {'stage': 'wallet', 'snapshot': None, 'pending': None, 'busy': False,
              'generation': 0, 'pending_spending': [], 'pending_escrow': []}
     jobs = queue.Queue()
@@ -647,7 +691,7 @@ def open_screen(controller):
         primary_button.grid()
 
     def back(label, callback):
-        back_button.configure(text=label, command=callback, state='disabled' if guide['busy'] else 'normal')
+        back_button.configure(text='Back', command=callback, state='disabled' if guide['busy'] else 'normal')
         back_button.grid()
 
     def set_stage(stage):
@@ -833,6 +877,34 @@ def open_screen(controller):
 
     def render_guide():
         stage, snapshot = guide['stage'], guide['snapshot'] or {}
+        active = stage if stage in step_pages else 'review'
+        page = step_pages[active]
+        content.grid(in_=page, row=0, column=0, sticky='nsew')
+        content.lift()
+        order = list(step_pages)
+        plan = snapshot.get('plan') or {}
+        locked = plan.get('state') not in {None, 'draft', 'ready'}
+        for key, tab in step_pages.items():
+            enabled = key == active or (not guide['busy'] and not locked and order.index(key) <= order.index(active))
+            steps.tab(tab, state='normal' if enabled else 'disabled')
+        steps.select(page)
+        metrics.grid_remove()
+        if stage in {'allowance', 'funding'}:
+            metrics.grid()
+            if stage == 'allowance':
+                limits = snapshot.get('limits') or {}
+                labels = ['Total allowance', 'Already used', 'Remaining']
+                values = [optional_amount(limits.get(key)) for key in ('total_micro_usd', 'used_micro_usd', 'remaining_micro_usd')]
+            else:
+                balance = snapshot.get('balance') or {}
+                verified = balance.get('state') == 'verified'
+                labels = ['Wallet USDC', 'Unclaimed escrow', 'Balance checked']
+                checked = balance.get('checked_at')
+                values = [optional_amount(balance.get(key) if verified else None) for key in ('wallet_micro_usd', 'escrow_onchain_micro_usd')]
+                values.append(time.strftime('%H:%M:%S', time.localtime(checked)) if verified and type(checked) is int else 'Unavailable')
+            for label, value, name, number in zip(metric_labels, metric_values, labels, values, strict=True):
+                label.set(name)
+                value.set(number)
         for widget in (wallet_picker, input_label, amount_entry, manage_button):
             widget.grid_remove()
         for button in (back_button, primary_button, alternate_button):
@@ -855,7 +927,7 @@ def open_screen(controller):
                 action('Return to payment guide', lambda: set_stage('wallet'))
             return
         if stage == 'wallet':
-            step_title.set('1 of 5 - Choose a payment wallet')
+            step_title.set('Choose a wallet')
             input_label.configure(text='Wallet')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             wallet_picker.grid(row=0, column=1, sticky='ew', pady=4)
@@ -868,23 +940,23 @@ def open_screen(controller):
                       + ('No wallets are available yet. Create or import one, save its backup, and return here.' if not wallet_cache else 'Only independently backed-up wallets can be enabled.'))
             action('Continue to allowance', choose_wallet, enabled=guided_available and bool(wallet_choice.get()))
         elif stage == 'allowance':
-            step_title.set('2 of 5 - Set the total allowance')
+            step_title.set('Set your spending allowance')
             input_label.configure(text='New total allowance (USDC)')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             amount_entry.configure(textvariable=total_choice)
             amount_entry.grid(row=0, column=1, sticky='w', pady=4)
-            show_text(guide_details, allowance_summary(snapshot))
+            show_text(guide_details, allowance_summary(snapshot, include_balances=False))
             back('Back to wallet', lambda: set_stage('wallet'))
             action('Continue to funding', choose_allowance)
         elif stage == 'funding':
-            step_title.set('3 of 5 - Choose escrow funding')
+            step_title.set('Add funds to escrow')
             input_label.configure(text='Deposit from this wallet (USDC)')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             amount_entry.configure(textvariable=funding_choice)
             amount_entry.grid(row=0, column=1, sticky='w', pady=4)
-            show_text(guide_details, funding_summary(snapshot))
+            show_text(guide_details, funding_summary(snapshot, include_balances=False))
             back('Back to allowance', lambda: set_stage('allowance'))
-            action('Review both steps', prepare_review)
+            action('Review setup', prepare_review)
         elif stage in {'review', 'ready'}:
             plan = snapshot.get('plan')
             if not plan:
@@ -893,8 +965,8 @@ def open_screen(controller):
                 return
             state = plan['state']
             skipped = plan['summary']['funding_micro_usd'] == 0
-            step_title.set(('5 of 5 - Permissions ready; funding skipped' if skipped else '5 of 5 - Funding confirmed')
-                           if state == 'ready' else '4 of 5 - Review and approve')
+            step_title.set(('Permissions ready · funding skipped' if skipped else 'Funding confirmed')
+                           if state == 'ready' else 'Review and approve')
             lines = guided_review_summary(plan)
             if state == 'draft':
                 show_text(guide_details, lines)
@@ -940,6 +1012,16 @@ def open_screen(controller):
             amount_entry.configure(state='normal')
 
     wallet_picker.bind('<<ComboboxSelected>>', lambda _event: render_guide())
+    def change_step(_event):
+        selected = steps.select()
+        target = next((key for key, page in step_pages.items() if str(page) == selected), None)
+        current = guide['stage'] if guide['stage'] in step_pages else 'review'
+        if target is not None and target != current:
+            if guide['busy']:
+                render_guide()
+            else:
+                set_stage(target)
+    steps.bind('<<NotebookTabChanged>>', change_step)
     perform(refresh_wallets)
     render_guide()
     if not guided_available:
@@ -947,10 +1029,11 @@ def open_screen(controller):
     poll_outcomes = queue.Queue(maxsize=1)
     poll_running = [False]
     last_wallet_snapshot = [None]
+    last_balance_check = [0.0]
 
-    def poll_worker(generation, current_pending):
+    def poll_worker(generation, current_pending, refresh_balance):
         try:
-            snapshot = controller.guided_status() if guided_available else None
+            snapshot = (controller.guided_balance() if refresh_balance else controller.guided_status()) if guided_available else None
             wallets = controller.list_wallets()
             spending = snapshot.get('pending_requests', []) if snapshot is not None else controller.spending.list_requests()
             if current_pending and current_pending[0] == 'spending':
@@ -974,7 +1057,13 @@ def open_screen(controller):
     def poll():
         if not poll_running[0]:
             poll_running[0] = True
-            threading.Thread(target=poll_worker, args=(guide['generation'], guide['pending']), daemon=True).start()
+            refresh_balance = (guide['stage'] == 'funding' and not guide['busy']
+                               and root.state() != 'withdrawn' and tabs.select() == str(payments_tab)
+                               and (guide['snapshot'] or {}).get('selected_wallet') is not None
+                               and time.monotonic() - last_balance_check[0] >= 15)
+            if refresh_balance:
+                last_balance_check[0] = time.monotonic()
+            threading.Thread(target=poll_worker, args=(guide['generation'], guide['pending'], refresh_balance), daemon=True).start()
         try:
             generation, snapshot, wallets, spending, escrow, audit, failed = poll_outcomes.get_nowait()
         except queue.Empty:
@@ -1014,10 +1103,11 @@ def open_screen(controller):
                 if newly_pending and guide['stage'] in {'wallet', 'ready'}:
                     review_next()
             if audit and audit.get('counts', {}).get('needs_review', 0):
-                audit_retry_button.configure(command=lambda: task(controller.audit_retry, lambda _result: None, 'Retrying original audit records.'))
-                audit_retry_button.grid(row=2, column=0, sticky='w', pady=3)
-            else:
-                audit_retry_button.grid_remove()
+                if audit_menu is not None:
+                    audit_menu.entryconfigure(0, state='normal')
+                status.set('Approval history is saved locally. Server sync needs attention: Activity → Retry approval-history sync.')
+            elif audit_menu is not None:
+                audit_menu.entryconfigure(0, state='disabled')
         root.after(5000, poll)
 
     def complete_jobs():
@@ -1033,7 +1123,7 @@ def open_screen(controller):
         else:
             try:
                 completed(result)
-                status.set('Your latest status is shown below. Approvals and funding remain separate.')
+                status.set('')
             except Exception:
                 status.set('The latest response could not be displayed. The original request is preserved; reconnecting will reload its status.')
                 render_guide()

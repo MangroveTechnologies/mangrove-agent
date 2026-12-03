@@ -16,6 +16,7 @@ class SyntheticGuide:
     desktop_remote = True
     def __init__(self):
         self.calls = []
+        self.chain_balance = 50_000_000
         self.wallet = SimpleNamespace(address='0x' + '11' * 20, chain='evm', network='testnet', backup_confirmed_at='synthetic')
         self.snapshot = {'selected_wallet': self.wallet.address, 'chain_id': 84532, 'service_origin': 'https://example.com',
                          'limits': {'total_micro_usd': 10_000_000, 'used_micro_usd': 7_000_000,
@@ -34,6 +35,8 @@ class SyntheticGuide:
         return self.guided_status()
     def guided_balance(self):
         self.calls.append(('balance',))
+        self.snapshot['balance']['wallet_micro_usd'] = self.chain_balance
+        self.snapshot['balance']['checked_at'] = int(time.time())
         return self.guided_status()
     def guided_plan(self, total, funding):
         self.calls.append(('plan', total, funding))
@@ -136,10 +139,22 @@ class ApprovalLayoutTests(unittest.TestCase):
             geometry('allowance')
             fill('25')
             click('Continue to funding')
-            pump(lambda: button('Review both steps') is not None)
+            pump(lambda: button('Review setup') is not None)
             geometry('funding')
+            step_notebook = [w for w in children(root) if isinstance(w, ttk.Notebook)][1]
+            self.assertEqual([step_notebook.tab(tab, 'text') for tab in step_notebook.tabs()],
+                             ['1  Wallet', '2  Allowance', '3  Funding', '4  Review'])
+            # A later transfer must become visible without leaving Funding.
+            controller.chain_balance = 20_000_000
+            pump(lambda: any(isinstance(w, ttk.Label) and w.winfo_ismapped()
+                and w.cget('textvariable') and root.getvar(w.cget('textvariable')) == '20 USDC' for w in children(root)), timeout=18)
+            self.assertEqual(controller.snapshot['balance']['wallet_micro_usd'], 20_000_000)
+            step_notebook.select(step_notebook.tabs()[1])
+            pump(lambda: button('Continue to funding') is not None)
+            click('Continue to funding')
+            pump(lambda: button('Review setup') is not None)
             fill(str(funding))
-            click('Review both steps')
+            click('Review setup')
             pump(lambda: button('Approve allowance and continue') is not None)
             geometry('review')
             self.assertFalse(any(call[0].startswith('approve') for call in controller.calls))

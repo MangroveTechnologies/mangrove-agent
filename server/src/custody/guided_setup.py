@@ -96,7 +96,7 @@ def read_balances(wallet):
     if claimed > deposited:
         raise ValueError('Escrow chain state is inconsistent')
     return {'state': 'verified', 'wallet_micro_usd': balance, 'escrow_onchain_micro_usd': deposited - claimed,
-            'checked_at': int(time.time())}
+            'checked_at': int(time.time()), 'token_address': token, 'block_number': int(block['number'], 16)}
 
 
 class GuidedSetup:
