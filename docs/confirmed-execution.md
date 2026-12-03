@@ -83,6 +83,11 @@ time. MangroveAI uses it to exclude old exposure from new loss runs after a
 pause, including delayed closes and evaluator restarts. The engine remains the
 owner of that decision. If returned risk state reports
 `close_entry_provenance_incomplete`, the next delivery sends the complete
-confirmed history so the engine can repair current loss facts. Existing halts
-are not cleared by this replay. This optional field is backward compatible with
-older engines; the corrected accounting requires MangroveAI PR #1682.
+confirmed history so the engine can repair current loss facts. The agent stores
+a digest of each complete history the engine accepts and, while the diagnostic
+stays set, resends the history only when it differs from that digest: an
+unchanged unknown entry time is not replayed every tick, while a new close or a
+newly recorded entry time is. Ingestion failures and incomplete deliveries
+always resend it. Existing halts are not cleared by this replay. This optional field is backward compatible with
+older engines; the corrected accounting requires MangroveAI
+https://github.com/MangroveTechnologies/MangroveAI/pull/1682.

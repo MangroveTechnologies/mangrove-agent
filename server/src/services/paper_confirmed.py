@@ -185,7 +185,7 @@ def tick(strategy_id):
     eid = uuid.uuid4().hex
     intents = service._extract_order_intents(response, strategy_id=strategy_id, tick_id=eid)
     accepted = confirmed.save_risk(strategy_id, state, data, delivered, revision, complete=complete,
-                                   state_field="paper_execution_state_json")
+                                   state_field="paper_execution_state_json", replayed=bootstrap)
     if not accepted or not state["allow_entries"]:
         intents = confirmed.entries_only_removed(intents)
     exits = [intent for intent in intents if intent.action == "exit"]

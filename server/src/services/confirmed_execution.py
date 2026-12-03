@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 from contextlib import contextmanager
@@ -16,6 +17,14 @@ _locks: dict[str, threading.Lock] = {}
 _locks_lock = threading.Lock()
 _lock_owners = threading.local()
 _RISK_FIELDS = ("risk_state", "halt", "bar_index", "last_evaluated_candle", "last_evaluated_timeframe")
+# Agent bookkeeping in the stored execution state; close_delivery removes it before
+# the state is sent to MangroveAI.
+_HISTORY_DIGEST = "closed_history_digest"
+
+
+def history_digest(closes):
+    """Digest of a complete close-history payload as delivered."""
+    return hashlib.sha256(json.dumps(closes, sort_keys=True, default=str).encode()).hexdigest()
 
 
 @contextmanager
@@ -82,7 +91,10 @@ def snapshot_revision(strategy_id):
         return tuple(row)
 
 
-def save_risk(strategy_id, before, response, closed_positions, revision, *, complete, state_field="execution_state_json"):
+def save_risk(
+    strategy_id, before, response, closed_positions, revision, *, complete, state_field="execution_state_json",
+    replayed=False,
+):
     """Persist only engine risk/clock fields; actual journal balances remain owned here.
 
     An incomplete financial book cannot acknowledge estimated closes or a new halt.
@@ -118,6 +130,9 @@ def save_risk(strategy_id, before, response, closed_positions, revision, *, comp
         for key in _RISK_FIELDS:
             if key in returned:
                 state[key] = copy.deepcopy(returned[key])
+        if replayed:
+            # The engine accepted this complete history; an unchanged payload need not be resent.
+            state[_HISTORY_DIGEST] = history_digest(closed_positions)
         templates = []
         for proposed in response.get("open_positions") or []:
             position = conn.execute(
@@ -172,7 +187,14 @@ def broker_history(strategy_id):
 
 
 def close_delivery(state, closes, *, complete):
-    """Delivery receipts belong to booked events; an incomplete history sends no partial ACK."""
+    """Delivery receipts belong to booked events; an incomplete history sends no partial ACK.
+
+    While the engine reports close_entry_provenance_incomplete, the complete history is
+    resent only when it differs from the last one the engine accepted, so an unchanged
+    unknown entry time is not replayed every tick. A new close, a newly recorded entry
+    time, or an ingestion failure still sends it.
+    """
+    accepted_digest = state.pop(_HISTORY_DIGEST, None)
     if not complete:
         return [], False
     risk = state.get("risk_state") or {}
@@ -180,8 +202,9 @@ def close_delivery(state, closes, *, complete):
         not risk.get("close_history_bootstrapped")
         or risk.get("close_delivery_incomplete")
         or risk.get("close_ingestion_failed")
-        or risk.get("close_entry_provenance_incomplete")
     ):
+        return closes, True
+    if risk.get("close_entry_provenance_incomplete") and accepted_digest != history_digest(closes):
         return closes, True
     cursor = risk.get("closes_booked_through")
     if not cursor:
