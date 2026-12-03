@@ -59,7 +59,15 @@ class HumanBroker:
         method = methods.get(request['operation']) if isinstance(request['operation'], str) else None
         if method is None:
             raise ValueError('Operation is not available to the human channel')
-        result = method(**request['arguments'])
+        from src.custody.plan_errors import PlanRefused
+        try:
+            result = method(**request['arguments'])
+        except PlanRefused:
+            raise
+        except Exception:
+            if request['operation'] == 'guided_plan':
+                raise PlanRefused('PLAN_VALIDATION_REFUSED') from None
+            raise
         if request['operation'] in {'create_wallet', 'import_wallet', 'backup_secret', 'confirm_backup',
                                      'approve_escrow', 'approve_escrow_request', 'enrollment_approve', 'guided_approve', 'guided_retry', 'guided_cancel', 'authority_approve'}:
             try:

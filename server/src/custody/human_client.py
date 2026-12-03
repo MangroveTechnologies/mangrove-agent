@@ -42,6 +42,9 @@ class HumanClient:
             send(connection, {'operation': operation, 'arguments': arguments})
             response = receive(connection, timeout_seconds=25)
         if response.get('ok') is not True:
+            if operation == 'guided_plan':
+                from src.custody.plan_errors import PlanRefused
+                raise PlanRefused(response.get('plan_code'), response.get('amounts'))
             raise ValueError('The protected custody service refused this human action')
         return response['result']
 
@@ -105,7 +108,11 @@ class RemoteApprovals:
         return self.client.call('guided_balance', {})
 
     def guided_plan(self, total_limit_micro_usd, funding_micro_usd):
-        return self.client.call('guided_plan', {'total_limit_micro_usd': total_limit_micro_usd, 'funding_micro_usd': funding_micro_usd})
+        from src.custody.plan_errors import PlanRefused
+        try:
+            return self.client.call('guided_plan', {'total_limit_micro_usd': total_limit_micro_usd, 'funding_micro_usd': funding_micro_usd})
+        except OSError:
+            raise PlanRefused('PLAN_CONNECTION_UNAVAILABLE') from None
 
     def guided_approve(self, plan_id, review_digest):
         return self.client.call('guided_approve', {'plan_id': plan_id, 'review_digest': review_digest})

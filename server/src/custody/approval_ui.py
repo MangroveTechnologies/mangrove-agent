@@ -1016,9 +1016,11 @@ def open_screen(controller):
         def run():
             try:
                 jobs.put((completed, function(), None))
-            except Exception:
+            except Exception as error:
+                from src.custody.plan_errors import display
+                public = display(error)
                 # Never reflect secret-bearing exceptions or provider payloads.
-                jobs.put((completed, None, 'The action did not return a confirmed result. Its original request is preserved; check the updated status before trying again.'))
+                jobs.put((completed, None, public or 'The action did not return a confirmed result. Its original request is preserved; check the updated status before trying again.'))
         threading.Thread(target=run, daemon=True).start()
 
     def apply_snapshot(snapshot, stage=None):

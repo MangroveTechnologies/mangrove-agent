@@ -145,7 +145,7 @@ def test_unavailable_balance_is_not_zero_and_blocks_funding(guide, monkeypatch):
     monkeypatch.setattr(guided_setup, 'read_balances', lambda _: (_ for _ in ()).throw(ValueError('offline')))
     assert g.balance()['balance']['wallet_micro_usd'] is None
     assert g.balance()['balance']['state'] == 'unavailable'
-    with pytest.raises(ValueError, match='offline'):
+    with pytest.raises(ValueError, match='could not refresh'):
         g.plan(25_000_000, 5_000_000)
     assert g.plan(25_000_000, 0)['plan']['state'] == 'draft'
 

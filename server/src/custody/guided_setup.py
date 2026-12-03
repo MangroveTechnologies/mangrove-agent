@@ -14,6 +14,7 @@ import uuid
 from src.custody import receipt_transport, runtime
 from src.custody.action_requests import ActionRequests
 from src.custody.allocation import Allocation
+from src.custody.plan_errors import PlanRefused
 from src.custody.policy import canonical, digest, integer
 from src.custody.review_errors import REVIEW_FAILURES, ReviewRefused
 from src.custody.spending_approvals import MAX_LIMIT, SpendingApprovals
@@ -252,7 +253,7 @@ class GuidedSetup:
         total, funding = integer(total, minimum=1), integer(funding)
         limits = self._limits(wallet)
         if total > MAX_LIMIT or total < max(limits['used_micro_usd'], Allocation(self.policy).components()['committed']) or funding > MAX_LIMIT or (funding and funding < 5_000_000):
-            raise ValueError('Allowance or funding amount is outside supported limits')
+            raise PlanRefused('PLAN_ALLOWANCE_LIMIT')
         chain, origin = self._context()
         per_payment = limits['max_payment_micro_usd'] or DEFAULT_PAYMENT
         rule = self.policy.approval_base_settings.get('x402', {})
@@ -262,17 +263,25 @@ class GuidedSetup:
             per_payment = enrollment['per_payment_micro_usd']
         if funding:
             if funding + Allocation(self.policy).components()['committed'] > total:
-                raise ValueError('Deposit exceeds the unallocated spending allowance')
-            balance = self._balances(wallet)
+                raise PlanRefused('PLAN_UNALLOCATED_LIMIT')
+            try:
+                balance = self._balances(wallet)
+            except Exception:
+                raise PlanRefused('PLAN_BALANCE_UNAVAILABLE') from None
             if balance['wallet_micro_usd'] < funding:
-                raise ValueError('The wallet does not have enough USDC on this network')
+                raise PlanRefused('PLAN_INSUFFICIENT_BALANCE')
             batch = self.policy.settings.get('x402_batch', {}) if existing else enrollment['escrow_limits']
             used = self.db.execute("SELECT amount FROM usage WHERE scope='x402_deposits'").fetchone()
             deposited = int(used[0]) if used else 0
             if funding > integer(batch.get('max_deposit_micro_usd', 0)) or funding+deposited > integer(batch.get('lifetime_deposit_micro_usd', 0)):
-                raise ValueError('Funding exceeds the existing custody deposit ceiling')
+                raise PlanRefused('PLAN_DEPOSIT_LIMIT', {'requested': funding,
+                    'maximum': integer(batch.get('max_deposit_micro_usd', 0)),
+                    'lifetime': integer(batch.get('lifetime_deposit_micro_usd', 0)), 'used': deposited})
         from src.custody.service_authority import terms
-        service = terms(self.policy)
+        try:
+            service = terms(self.policy)
+        except Exception:
+            raise PlanRefused('PLAN_AUTHORITY_UNAVAILABLE') from None
         summary = {'wallet_address': wallet.lower(), 'chain_id': chain, 'service_origin': origin,
                    'payee': str(app_config.X402_PAY_TO).lower(), 'total_limit_micro_usd': total,
                    'receiver_authorizer': str(service['receiver_authorizer']).lower(),
@@ -292,9 +301,9 @@ class GuidedSetup:
         if old and old['state'] not in {'draft', 'ready'}:
             if (old['summary']['total_limit_micro_usd'], old['summary']['funding_micro_usd']) == (total_limit_micro_usd, funding_micro_usd):
                 return self.status()
-            raise ValueError('Resolve the existing request before changing its terms')
+            raise PlanRefused('PLAN_EXISTING_REQUEST')
         if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
-            raise ValueError('Review or synchronize the existing spending request first')
+            raise PlanRefused('PLAN_EXISTING_REQUEST')
         summary, enrollment = self._summary(value['selected_wallet'], total_limit_micro_usd, funding_micro_usd)
         reviewed = digest({'summary': summary, 'base': self.policy.approval_base_settings, 'enrollment': enrollment})
         if old and old['state'] == 'draft' and old['review_digest'] == reviewed:

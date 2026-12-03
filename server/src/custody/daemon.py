@@ -132,6 +132,12 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                         and request.get('operation') in {'guided_setup_report', 'propose_escrow_review', 'escrow_review_status'}
                         and public_review_code(error.code)):
                     response['code'] = error.code
+                from src.custody.human_channel import HumanBroker
+                from src.custody.plan_errors import PlanRefused, details
+                if (isinstance(broker, HumanBroker) and isinstance(error, PlanRefused)
+                        and isinstance(request, dict) and request.get('operation') == 'guided_plan'):
+                    response['plan_code'] = error.code
+                    response['amounts'] = details(error.amounts)
                 try:
                     send(connection, response)
                 except (OSError, ValueError):
