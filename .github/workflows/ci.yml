@@ -85,6 +85,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The restricted UID reads public source; it must not need the
+          # runner's private checkout credential include file.
+          persist-credentials: false
       - name: Install checksum-pinned Python.org framework on disposable runner
         shell: bash
         run: |
