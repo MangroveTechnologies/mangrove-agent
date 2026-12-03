@@ -21,7 +21,7 @@ from src.custody.wallet_enrollment import Enrollment
 DEFAULT_PAYMENT = 1_000_000
 RPC_DEFAULTS = {84532: 'https://sepolia.base.org', 8453: 'https://mainnet.base.org'}
 ERRORS = {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE',
-          'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED'}
+          'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'}
 
 
 class PublicChain:
@@ -373,6 +373,11 @@ class GuidedSetup:
                 self.spending.sync(record['approval_id'])
                 plan.update(state='permissions_pending', error_code=None)
                 self._save(value)
+            elif record['state'] == 'active' and plan.get('error_code') == 'PERMISSION_REVIEW_REQUIRED':
+                # The acknowledgment may have arrived after the failure was saved.
+                # Recheck the original terms through _advance; never grant again.
+                plan.update(state='permissions_pending', error_code=None)
+                self._save(value)
             elif (record['state'] in {'expired', 'rejected', 'superseded'}
                   and not plan.get('deposit_id') and plan['state'] == 'needs_review'):
                 # Terminal receipts cannot authorize a new attempt. Return to
@@ -387,6 +392,9 @@ class GuidedSetup:
             if row and row[0] == 'approved':
                 plan.update(state='funding_submitting', error_code=None)
                 self._save(value)
+            elif request['state'] == 'pending':
+                plan.update(state='funding_review', error_code=None)
+                self._save(value)
             elif request['state'] == 'expired':
                 plan.update(state='funding_requested', error_code=None)
                 self._save(value)
@@ -394,7 +402,7 @@ class GuidedSetup:
                 value['plan'] = None
                 self._save(value)
                 return self.status()
-        if plan['state'] == 'needs_review' and plan['error_code'] in {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE'}:
+        if plan['state'] == 'needs_review' and plan['error_code'] in {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'}:
             next_state = 'funding_requested'
             if plan.get('deposit_id'):
                 request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])

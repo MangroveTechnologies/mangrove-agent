@@ -37,6 +37,9 @@ class SyntheticGuide:
     def guided_status(self):
         self.status_reads += 1
         return copy.deepcopy(self.snapshot)
+    def guided_retry(self, identifier):
+        self.calls.append(('retry', identifier))
+        return self.guided_status()
     def guided_select(self, address):
         self.calls.append(('select', address))
         return self.guided_status()
@@ -193,6 +196,21 @@ class ApprovalLayoutTests(unittest.TestCase):
             pump(lambda: button('Approve allowance and continue') is not None)
             geometry('review')
             self.assertFalse(any(call[0].startswith('approve') for call in controller.calls))
+            if funding:
+                controller.snapshot['plan'].update(state='needs_review', error_code='PREPARATION_UNAVAILABLE')
+                pump(lambda: button('Resume original setup') is not None, timeout=8)
+                geometry('blocked recovery')
+                click('Resume original setup')
+                pump(lambda: any(isinstance(w, ttk.Label) and w.cget('textvariable')
+                     and 'Recovery is still blocked' in str(root.getvar(w.cget('textvariable')))
+                     for w in children(root)))
+                click('Wallet overview')
+                pump(lambda: button('Manage wallet & limits') is not None)
+                self.assertFalse(any(call[0].startswith('approve') for call in controller.calls))
+                click('Manage wallet & limits')
+                pump(lambda: button('Resume original setup') is not None)
+                controller.snapshot['plan'].update(state='draft', error_code=None)
+                pump(lambda: button('Approve allowance and continue') is not None, timeout=8)
             click('Approve allowance and continue')
             if funding:
                 pump(lambda: button('Approve exact funding') is not None)
@@ -202,13 +220,14 @@ class ApprovalLayoutTests(unittest.TestCase):
                 pump(lambda: controller.snapshot['plan']['state'] == 'funding_submitting')
                 self.assertIsNone(button('Go to wallet overview'))
                 plans_before = len([call for call in controller.calls if call[0] == 'plan'])
-                click('Back')
-                root.update()
+                click('Wallet overview')
+                pump(lambda: button('Manage wallet & limits') is not None)
                 self.assertIsNone(button('Continue to allowance'))
                 self.assertIsNone(button('Review setup'))
                 self.assertFalse(any(isinstance(w, ttk.Entry) and w.winfo_ismapped()
                                      and str(w.cget('state')) != 'disabled' for w in children(root)))
                 self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
+                click('Manage wallet & limits')
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
                 pump(lambda: button('Go to wallet overview') is not None, timeout=7)
             else:

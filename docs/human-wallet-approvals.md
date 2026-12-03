@@ -26,7 +26,14 @@ escrow. It retains capacity covering old voucher exposure and never resets gross
 signature history. A withdrawal request or promised refund is not a return.
 Historical records lacking exact finality evidence remain held for recovery.
 
-An unfinished request displays its saved amount with editing locked. The human
+An unfinished request displays its saved amount with editing locked. Its Wallet
+overview button leaves review without cancelling or editing the request. Manage
+wallet & limits returns to that original review. Resume shows whether the request
+is still blocked, waiting for the agent, awaiting acknowledgment, or ready for
+exact deposit review. Preparation errors distinguish configuration readiness from
+failure to link an already prepared deposit; neither permits a replacement.
+
+An unfinished request retains its saved amount. The human
 may cancel only where custody proves the request is unapproved and unsigned;
 custody permanently tombstones its nonce before the client retires its journal
 row. A replacement has a new identity and exact review. Approved, signed,

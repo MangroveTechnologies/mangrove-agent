@@ -187,7 +187,7 @@ def _retain_failure(snapshot, code):
         except Exception:  # noqa: BLE001 -- custody may be disconnected; preserve original intent
             logging.getLogger(__name__).error('Guided funding failure could not be recorded in custody')
     return {**snapshot, 'bridge_state': 'waiting', 'bridge_error':
-            'funding_prepare_unavailable' if code == 'PREPARATION_UNAVAILABLE' else 'funding_recovery_pending'}
+            'funding_prepare_unavailable' if code in {'PREPARATION_UNAVAILABLE', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} else 'funding_recovery_pending'}
 
 
 def progress():
@@ -211,6 +211,7 @@ def _progress_locked():
     snapshot = status()
     plan = snapshot.get('plan') or {}
     from src.services import batch_payment_service as batch
+    failure_code = 'SETUP_POLICY_UNAVAILABLE'
     try:
         mirrored = _mirror(snapshot)
         # Billing observation is useful even with exhausted permission or no
@@ -219,20 +220,23 @@ def _progress_locked():
             _sync_accounting(snapshot, batch)
         if not mirrored:
             if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
-                return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
+                return _retain_failure(snapshot, 'SETUP_POLICY_UNAVAILABLE')
             return snapshot
         if plan.get('state') == 'funding_requested':
             funding = (plan.get('summary') or {}).get('funding_micro_usd')
             if type(funding) is not int or funding <= 0:
                 return snapshot  # Custody verifies reuse of existing escrow itself.
             exact = f'{funding // 1_000_000}.{funding % 1_000_000:06d}'
+            failure_code = 'PREPARATION_UNAVAILABLE'
             prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact)
             deposit = prepared.get('depositId')
             if (not isinstance(deposit, str)
                     or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
                 return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
+            failure_code = 'DEPOSIT_REVIEW_UNAVAILABLE'
             _report(plan, 'prepared', deposit_id=deposit)
         elif plan.get('state') in {'funding_review', 'funding_submitting'}:
+            failure_code = 'SUBMISSION_UNCERTAIN'
             review = plan.get('funding_request') or {}
             deposit = plan.get('deposit_id')
             if not deposit:
@@ -253,4 +257,4 @@ def _progress_locked():
         return status()
     except Exception:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
         logging.getLogger(__name__).error('Guided wallet funding requires recovery; original operation retained')
-        return _retain_failure(snapshot, 'SUBMISSION_UNCERTAIN' if plan.get('state') in {'funding_review', 'funding_submitting'} else 'PREPARATION_UNAVAILABLE')
+        return _retain_failure(snapshot, failure_code)

@@ -5,6 +5,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from src.custody import guided_setup, runtime
+from src.custody.action_requests import ActionRequests
+from src.custody.guided_setup import GuidedSetup
 from x402.mechanisms.evm.batch_settlement.constants import (
     ERC3009_DEPOSIT_COLLECTOR_ADDRESS,
     RECEIVE_AUTHORIZATION_TYPES,
@@ -13,9 +16,6 @@ from x402.mechanisms.evm.batch_settlement.encoding import build_erc3009_deposit_
 from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
 from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
 
-from src.custody import guided_setup, runtime
-from src.custody.action_requests import ActionRequests
-from src.custody.guided_setup import GuidedSetup
 from tests.unit.test_spending_approvals import approvals  # noqa: F401 -- shared synthetic crypto fixture
 
 READ_BALANCES = guided_setup.read_balances
@@ -221,7 +221,6 @@ def test_deposit_ceiling_rechecked_after_usage_changes(guide):
 
 def test_public_balance_reads_exact_selected_wallet_and_token(guide, monkeypatch):
     from eth_abi import encode
-
     from src.custody.guided_setup import chain_context
     wallet = guide[1].wallet
     chain, token, _ = chain_context(wallet)
@@ -269,3 +268,30 @@ def test_recovery_of_prepared_deposit_still_requires_exact_human_approval(guide)
     with pytest.raises(ValueError, match='human approval'):
         g.report(plan['id'], 'submitted', record['identifier'])
     assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+def test_retry_rechecks_late_active_permission_without_new_approval(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    saved = g._load()
+    saved['plan'].update(state='needs_review', error_code='PERMISSION_REVIEW_REQUIRED')
+    g._save(saved)
+    posted = len(a.posted)
+    result = g.retry(plan['id'])['plan']
+    assert result['state'] == 'funding_requested'
+    assert result['id'] == plan['id']
+    assert len(a.posted) == posted
+
+
+def test_retry_returns_existing_pending_deposit_to_exact_review(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    saved = g._load()
+    saved['plan'].update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED')
+    g._save(saved)
+    result = g.retry(plan['id'])['plan']
+    assert result['state'] == 'funding_review'
+    assert result['deposit_id'] == record['identifier']
+    assert ActionRequests(a.policy).get_escrow(record['identifier'])['state'] == 'pending'

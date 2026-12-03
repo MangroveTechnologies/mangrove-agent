@@ -81,3 +81,15 @@ def test_final_review_keeps_spending_and_funding_approvals_distinct():
     assert 'This does not transfer funds' in text
     assert 'approve the exact deposit separately' in text
     assert 'Approve the allowance first' not in guided_review_summary(plan, include_next_steps=False)
+
+
+@pytest.mark.parametrize('state,connected,expected', [
+    ('needs_review', True, 'still blocked'),
+    ('funding_requested', False, 'disconnected'),
+    ('funding_requested', True, 'Waiting for the restricted agent'),
+    ('funding_review', True, 'separate review'),
+    ('permissions_pending', True, 'acknowledge'),
+])
+def test_recovery_feedback_explains_result(state, connected, expected):
+    from src.custody.approval_ui import recovery_feedback
+    assert expected in recovery_feedback({'plan': {'state': state}, 'agent_connected': connected})

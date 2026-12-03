@@ -30,6 +30,22 @@ def optional_amount(value):
     return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
 
 
+def recovery_feedback(snapshot):
+    plan = snapshot.get('plan') or {}
+    state = plan.get('state')
+    if state == 'needs_review':
+        return 'Recovery is still blocked. Read the explanation below; the original request and its amount are unchanged.'
+    if state in {'funding_requested', 'funding_submitting'}:
+        return ('Recovery requested. Waiting for the restricted agent; no new approval was granted.'
+                if snapshot.get('agent_connected') else
+                'Recovery saved, but the restricted agent is disconnected. Start it to continue this original request.')
+    if state == 'permissions_pending':
+        return 'Waiting for the server to acknowledge the original spending approval.'
+    if state == 'funding_review':
+        return 'The original deposit is ready for separate review below.'
+    return 'Setup status refreshed. Review the current state before continuing.'
+
+
 def request_locked(plan):
     """Only a draft or completed setup accepts new terms; uncertainty is immutable."""
     return bool(plan) and plan.get('state') not in {'draft', 'ready'}
@@ -903,7 +919,15 @@ def open_screen(controller):
         primary_button.grid()
 
     def back(label, callback):
-        back_button.configure(text='Back', command=callback, state='disabled' if guide['busy'] else 'normal')
+        if request_locked((guide['snapshot'] or {}).get('plan')):
+            def leave_review():
+                guide['pending'] = None
+                show_dashboard()
+            callback = leave_review
+            label = 'Wallet overview'
+        else:
+            label = 'Back'
+        back_button.configure(text=label, command=callback, state='disabled' if guide['busy'] else 'normal')
         back_button.grid()
 
     def set_stage(stage):
@@ -1109,7 +1133,10 @@ def open_screen(controller):
         snapshot = guide['snapshot'] or {}
         identifier = (snapshot.get('plan') or {}).get('id')
         if identifier:
-            task(lambda: controller.guided_retry(identifier), apply_snapshot,
+            def recovered(result):
+                apply_snapshot(result)
+                status.set(recovery_feedback(result))
+            task(lambda: controller.guided_retry(identifier), recovered,
                  'Resuming the original setup with its existing approval and deposit identities.')
 
     def cancel_plan():
@@ -1227,7 +1254,7 @@ def open_screen(controller):
             state = plan['state']
             skipped = plan['summary']['funding_micro_usd'] == 0
             step_title.set(('Permissions ready · funding skipped' if skipped else 'Funding confirmed')
-                           if state == 'ready' else 'Review and approve')
+                           if state == 'ready' else 'Setup needs attention' if state == 'needs_review' else 'Review and approve')
             lines = guided_review_summary(plan)
             if state == 'draft':
                 show_text(guide_details, lines)
@@ -1255,13 +1282,19 @@ def open_screen(controller):
                 back('Manage payment settings', lambda: set_stage('wallet'))
             elif state == 'needs_review':
                 reason = {
+                    'SETUP_POLICY_UNAVAILABLE': 'The restricted agent could not verify or apply this saved wallet, service and allowance configuration. Check the approved allowance and service connection; retry keeps the original terms.',
+                    'DEPOSIT_REVIEW_UNAVAILABLE': 'A deposit was prepared, but custody could not link its exact review. The agent retains the original deposit. Check verified accounting and unallocated allowance below; retry recovers the same request.',
                     'PREPARATION_UNAVAILABLE': 'Funding preparation could not complete. Check that MangroveAI is running and the wallet policy is ready, then resume this original setup. No replacement deposit was created.',
                     'SUBMISSION_UNCERTAIN': 'The deposit outcome is not confirmed. Resume the original setup to recover its status; do not create another deposit.',
                     'CHAIN_UNAVAILABLE': 'Chain verification is unavailable. The original deposit remains preserved.',
                     'PERMISSION_REVIEW_REQUIRED': 'The spending permission needs review or server synchronization before funding can continue.',
                     'FUNDING_REVIEW_REQUIRED': 'The exact funding request needs review before setup can continue.',
                 }.get(plan.get('error_code'), 'This setup needs attention. The original request is preserved.')
-                show_text(guide_details, reason + '\n\n' + lines)
+                show_text(guide_details, reason + '\n\n'
+                          + ('Restricted agent: connected' if snapshot.get('agent_connected') else 'Restricted agent: disconnected')
+                          + '\nSaved request: ' + str(plan.get('id'))
+                          + '\nEditing stays locked until the original request is safely resolved.'
+                          + '\n\n' + lines + '\n\n' + allocation_summary(snapshot))
                 back('Back to payment guide', lambda: set_stage('wallet'))
                 action('Resume original setup', retry_plan)
             else:
@@ -1395,8 +1428,8 @@ def open_screen(controller):
             messagebox.showerror('Action not completed', error, parent=root)
         else:
             try:
-                completed(result)
                 status.set('')
+                completed(result)
             except Exception:
                 status.set('The latest response could not be displayed. The original request is preserved; reconnecting will reload its status.')
                 render_guide()

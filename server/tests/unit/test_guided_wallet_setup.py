@@ -297,7 +297,7 @@ def test_readiness_failure_is_visible_and_cannot_prepare_or_submit(guided):
     readiness['identity'] = 'configuration_mismatch'
     bridge.progress()
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'PREPARATION_UNAVAILABLE'})
+        'error_code': 'SETUP_POLICY_UNAVAILABLE'})
     prepare.assert_not_called()
     submit.assert_not_called()
 
@@ -320,3 +320,19 @@ def test_cli_finish_later_never_drives_or_waits_for_payments(monkeypatch):
     monkeypatch.setattr(setup, 'choose', lambda *_: '4')
     monkeypatch.setattr(setup, 'request', Mock(side_effect=AssertionError('No request after deferral')))
     setup.guided_onboard({}, {'supported': True, 'plan': None})
+
+
+def test_prepared_deposit_link_failure_is_distinct_and_preserves_identity(guided):
+    _, _, _, report, prepare, submit = guided
+    def call(method, payload):
+        if payload.get('phase') == 'prepared':
+            raise ValueError('private custody response')
+    report.side_effect = call
+    result = bridge.progress()
+    report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared',
+                           'deposit_id': 'deposit-original'})
+    report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
+                           'error_code': 'DEPOSIT_REVIEW_UNAVAILABLE'})
+    assert prepare.call_count == 1
+    submit.assert_not_called()
+    assert 'private custody response' not in str(result)
