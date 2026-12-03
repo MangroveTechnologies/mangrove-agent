@@ -144,6 +144,13 @@ establishes funding/signing-policy readiness.
 
 For an already-owned checkout, the lower-level connector remains available:
 
+The ordinary macOS login home may retain its standard, non-inheriting
+`everyone deny delete` ACL. Setup accepts that exact deny-only rule without
+changing it; other home ACLs are refused. The installation directory, private
+config, and protected custody paths retain their stricter ACL checks. A failed
+setup reports the failed stage without printing credentials or captured command
+output.
+
 ```bash
 python3 scripts/setup_support.py configure --auth x402 --yes --url http://127.0.0.1:9082
 python3 scripts/connect-custody.py --policy /Library/MangroveCustody/configuration/policy.json

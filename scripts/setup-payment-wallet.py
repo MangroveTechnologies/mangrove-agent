@@ -7,11 +7,13 @@ explicitly selects real USDC. No wallet or payment is automatic.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import os
 import pwd
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ from setup_support import SetupError, atomic_config, network, read_config, requi
 SPEC = importlib.util.spec_from_file_location('connect_custody', ROOT / 'scripts/connect-custody.py')
 custody = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(custody)
+from src.custody.transport import _mac_acl_library, check_no_extended_acl  # noqa: E402
 
 REPOSITORY = 'https://github.com/MangroveTechnologies/mangrove-agent.git'
 POLICY = Path('/Library/MangroveCustody/configuration/policy.json')
@@ -33,6 +36,55 @@ NETWORKS = {
     'testnet': ('eip155:84532', '0x036CbD53842c5426634e7929541eC2318f3dCF7e'),
     'mainnet': ('eip155:8453', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
 }
+
+
+def check_home(home: Path, *, owner: int) -> None:
+    """Validate an ordinary client home without treating it as custody storage.
+
+    macOS creates login homes with a non-inheriting everyone-deny-delete ACE.
+    That ACE grants no access. Accept only this exact default; protected custody
+    paths, the client installation, and private config retain their ACL checks.
+    """
+    info = home.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+        raise SetupError('The restricted account home must be an owned directory, without group/other write access or symlinks.')
+    try:
+        check_no_extended_acl(home)
+        return
+    except ValueError:
+        if sys.platform != 'darwin':
+            raise SetupError('The restricted account home has an unsupported or unreadable ACL. No permissions were changed.') from None
+    library = _mac_acl_library()
+    library.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    library.acl_to_text.restype = ctypes.c_void_p
+    acl = library.acl_get_file(os.fsencode(home), 0x100)
+    if not acl:
+        raise SetupError('Cannot inspect the restricted account home ACL. No permissions were changed.')
+    text = None
+    try:
+        text = library.acl_to_text(acl, None)
+        default = b'!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n'
+        if not text or ctypes.string_at(text) != default:
+            raise SetupError('The restricted account home has an unsupported ACL. Only the standard macOS deny-delete rule is accepted; no permissions were changed.')
+    finally:
+        if text:
+            library.acl_free(text)
+        library.acl_free(acl)
+
+
+def checked_step(label, function, *args, **kwargs):
+    """Name the failing operation without printing credentials or remote output."""
+    try:
+        return function(*args, **kwargs)
+    except SetupError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        detail = ''
+        if isinstance(exc, OSError) and exc.errno is not None:
+            detail = f' (OS error {exc.errno})'
+        elif isinstance(exc, subprocess.CalledProcessError):
+            detail = f' (command exit {exc.returncode})'
+        raise SetupError(f'{label} failed{detail}. No administrator access was requested; existing wallet state was preserved.') from None
 
 
 def git(root: Path, *args: str) -> str:
@@ -54,7 +106,7 @@ def destination(home: Path, target: Path) -> None:
     # nested paths that could traverse another installation's state.
     if not home.is_absolute() or home.resolve() != home or target.parent != home or target.name in {'', '.', '..'}:
         raise SetupError('Choose a new installation directory directly inside the restricted account home.')
-    custody.check_owned_path(home, owner=os.geteuid())
+    check_home(home, owner=os.geteuid())
     if target.exists() or target.is_symlink():
         custody.check_owned_path(target, owner=os.geteuid(), private=True)
         custody.check_owned_path(target / MARKER, owner=os.geteuid(), private=True)
@@ -120,14 +172,14 @@ def configure(target: Path, selected_network: str | None) -> dict:
 
 def prepare(policy: Path, target: Path, selected_network: str | None, *, source=ROOT, home=None) -> Path:
     # All identity/service checks precede clone, config, dependency or wallet work.
-    settings = custody.inspect_policy(policy)
-    custody.verify_socket(settings)
+    settings = checked_step('Protected policy and restricted-account verification', custody.inspect_policy, policy)
+    checked_step('Custody socket connection and peer verification', custody.verify_socket, settings)
     home = home or Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    destination(home, target)
-    revision = source_revision(source)
-    provision(source, target, revision)
-    cfg = configure(target, selected_network)
-    custody.connect(policy, target / CONFIG)
+    checked_step('Client home and installation-directory verification', destination, home, target)
+    revision = checked_step('Reading the reviewed source checkout', source_revision, source)
+    checked_step('Installing the exact published source commit', provision, source, target, revision)
+    cfg = checked_step('Preparing private local configuration', configure, target, selected_network)
+    checked_step('Connecting local configuration to custody', custody.connect, policy, target / CONFIG)
     print(f'Custody connected. Payment network: {network(cfg)[2]}.', flush=True)
     print(f'Agent installation: {target}', flush=True)
     print(f'Local agent: {cfg["LOCAL_AGENT_URL"]}', flush=True)

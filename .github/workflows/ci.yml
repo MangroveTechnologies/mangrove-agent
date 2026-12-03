@@ -112,6 +112,9 @@ jobs:
           # client fixture an owned home while retaining its non-login shell.
           sudo dscl . -create /Users/_mangrove_agent NFSHomeDirectory "$client_home"
           sudo install -d -o "$agent_uid" -m 0700 "$client_home"
+          # Match a real macOS login home, including its default deny-only ACL.
+          sudo chmod 0750 "$client_home"
+          sudo chmod +a 'everyone deny delete' "$client_home"
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user _mangrove_agent --protect-python-framework
           sudo "$custody_python" -I scripts/setup-custody-macos.py install \

@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -60,7 +61,7 @@ def test_wrong_identity_refuses_before_any_work(launcher, tmp_path, monkeypatch)
     monkeypatch.setattr(launcher.custody, 'inspect_policy', Mock(side_effect=ValueError('wrong UID')))
     probe = Mock()
     monkeypatch.setattr(launcher.custody, 'verify_socket', probe)
-    with pytest.raises(ValueError, match='wrong UID'):
+    with pytest.raises(launcher.SetupError, match='Protected policy and restricted-account verification failed'):
         launcher.prepare(Path('/policy'), target, 'mainnet')
     assert not target.exists()
     probe.assert_not_called()
@@ -70,7 +71,7 @@ def test_service_refusal_precedes_clone_or_config(launcher, tmp_path, monkeypatc
     target = tmp_path / 'must-not-exist'
     monkeypatch.setattr(launcher.custody, 'inspect_policy', lambda _: {})
     monkeypatch.setattr(launcher.custody, 'verify_socket', Mock(side_effect=ValueError('service refused')))
-    with pytest.raises(ValueError, match='service refused'):
+    with pytest.raises(launcher.SetupError, match='Custody socket connection and peer verification failed'):
         launcher.prepare(Path('/policy'), target, None)
     assert not target.exists()
 
@@ -164,3 +165,45 @@ def test_noninteractive_wallet_setup_refuses_before_mutation(tmp_path):
                             input='', capture_output=True, text=True, cwd=tmp_path)
     assert result.returncode != 0
     assert 'interactive terminal' in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Real macOS home ACL regression')
+def test_native_default_home_acl_is_preserved_and_grants_are_refused(launcher, tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o750)
+    subprocess.run(['/bin/chmod', '+a', 'everyone deny delete', str(home)], check=True)
+    before = subprocess.check_output(['/bin/ls', '-lde', str(home)])
+    try:
+        # The custody check continues to reject this ACL, as designed.
+        with pytest.raises(ValueError, match='extended ACL'):
+            launcher.custody.check_owned_path(home, owner=os.geteuid())
+        launcher.check_home(home, owner=os.geteuid())
+        assert subprocess.check_output(['/bin/ls', '-lde', str(home)]) == before
+        subprocess.run(['/bin/chmod', '+a', 'everyone allow write,add_file', str(home)], check=True)
+        with pytest.raises(launcher.SetupError, match='unsupported ACL'):
+            launcher.check_home(home, owner=os.geteuid())
+    finally:
+        # Only the synthetic test directory; never alter an actual login home.
+        subprocess.run(['/bin/chmod', '-N', str(home)], check=True)
+
+
+def test_home_owner_mode_and_symlink_checks_remain_strict(launcher, tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    with pytest.raises(launcher.SetupError, match='owned directory'):
+        launcher.check_home(home, owner=os.geteuid() + 1)
+    alias = tmp_path / 'alias'
+    alias.symlink_to(home)
+    with pytest.raises(launcher.SetupError, match='owned directory'):
+        launcher.check_home(alias, owner=os.geteuid())
+    home.chmod(0o770)
+    with pytest.raises(launcher.SetupError, match='owned directory'):
+        launcher.check_home(home, owner=os.geteuid())
+
+
+def test_step_error_names_failure_without_printing_captured_output(launcher):
+    failure = subprocess.CalledProcessError(128, ['git'], output='private-output-sentinel', stderr='private-error-sentinel')
+    with pytest.raises(launcher.SetupError) as caught:
+        launcher.checked_step('Reading the reviewed source checkout', Mock(side_effect=failure))
+    assert 'Reading the reviewed source checkout failed (command exit 128)' in str(caught.value)
+    assert 'sentinel' not in str(caught.value)
