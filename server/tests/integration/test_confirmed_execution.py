@@ -123,6 +123,8 @@ def test_actual_partial_exit_close_aggregation_and_idempotency(ledger):
     state, positions, closes, complete = confirmed.dex_inputs("s", 100)
     assert complete and positions == [] and state["cash_balance"] == 980
     assert len(closes) == 1 and closes[0]["realized_pnl"] == -20
+    db.reset_connection()
+    assert confirmed.dex_inputs("s", 100)[2][0]["entry_timestamp"] == "2026-10-29T00:00:00+00:00"
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     returned = dict(
         execution_state=dict(
@@ -752,3 +754,12 @@ def test_live_exit_is_never_blocked_by_a_zero_balance_reading(ledger, monkeypatc
         dex.execute(oid, exit_intent, WALLET, 84532, 0.002, None)
     sdk.dex.balances.assert_not_called()
     quote.assert_called_once()
+
+
+def test_entry_provenance_gap_requests_complete_history_even_after_ack():
+    close = dict(position_id="p", entry_timestamp="2026-10-29T00:00:00+00:00",
+                 exit_timestamp="2026-10-30T00:00:00+00:00", booked_at="2026-10-31T00:00:00+00:00")
+    state = dict(risk_state=dict(close_history_bootstrapped=True, recent_close_ids=["p"],
+                                closes_booked_through=close["booked_at"],
+                                close_entry_provenance_incomplete=True))
+    assert confirmed.close_delivery(state, [close], complete=True) == ([close], True)

@@ -161,6 +161,7 @@ def broker_history(strategy_id):
             {
                 "position_id": position["id"],
                 "asset": position["asset"],
+                "entry_timestamp": position["entry_time"],
                 "realized_pnl": float(sum((decimal(t["p_and_l"]) for t in exits), Decimal(0))),
                 "exit_timestamp": booked,
                 "booked_at": booked,
@@ -179,6 +180,7 @@ def close_delivery(state, closes, *, complete):
         not risk.get("close_history_bootstrapped")
         or risk.get("close_delivery_incomplete")
         or risk.get("close_ingestion_failed")
+        or risk.get("close_entry_provenance_incomplete")
     ):
         return closes, True
     cursor = risk.get("closes_booked_through")
@@ -334,6 +336,7 @@ def dex_inputs(strategy_id, mark_price):
             dict(
                 position_id=pos["id"],
                 asset=pos["asset"],
+                entry_timestamp=pos["entry_time"],
                 realized_pnl=float(sum((decimal(t["p_and_l"]) for t in exits), Decimal(0))),
                 exit_timestamp=utc(pos["exit_time"]),
                 booked_at=booked,
