@@ -1,0 +1,97 @@
+# Verification-only funding diagnostic (macOS / Base Sepolia)
+
+This one-shot diagnostic tests a 6-USDC deposit with a real 0.000001-USDC
+funding-charge authorization. It does not implement the paid funding product.
+It never submits a transaction, calls CDP settlement, records a bill, changes
+allowance, or modifies the original setup/deposit. The original request is not
+reused: this diagnostic has its own identity, channel salt, deposit nonce and
+custody journal. It deliberately cannot create a second diagnostic automatically.
+
+## Install the reviewed code
+
+The installer requires a clean committed checkout. In the enrolled human's
+normal Terminal, open the code-update-only window from this checkout:
+
+```bash
+/usr/bin/open -a Terminal /Users/neel/Documents/Work/mangrove-agent-custody-setup/scripts/install-verification-helper.command
+```
+
+Review the source revision, type `UPDATE`, and complete the normal administrator
+password prompts privately. This updates/restarts the protected software; it
+does not approve a deposit or resume the setup workflow. If update is declined,
+stop here. No secret values should be pasted into chat.
+
+## Approve and verify
+
+Use the installed immutable helper in the enrolled human Terminal, without sudo:
+
+```bash
+/Library/MangroveCustody/app/.venv/bin/python -I \
+  /Library/MangroveCustody/app/scripts/custody-verify-funding.py \
+  --backend-config /Users/neel/Documents/Work/MangroveAI/src/MangroveAI/config/local-config.json
+```
+
+The local backend file supplies only CDP API authentication; its endpoints,
+RPC, wallet and payment amounts cannot override this diagnostic's fixed
+endpoints and protected policy. No credentials or signatures are displayed.
+Ed25519 CDP API credentials are supported; external secret references are not.
+
+Read the wallet, recipient, authority, separate channel and deadline. The helper
+requests **6 USDC deposited, 0.000001 USDC authorized as a funding charge within
+that deposit, and zero tool charge**. Existing allowance approval is separate.
+Type the exact phrase only if you agree to create these real authorizations:
+
+```text
+APPROVE 6 USDC DEPOSIT AND 0.000001 USDC FUNDING CHARGE FOR VERIFY
+```
+
+The helper can call only CDP `/supported`, CDP `/verify`, and read-only Base
+Sepolia RPC methods. The real-wallet simulation does not override any balances.
+The network child has a 55-second hard deadline; failures retain unknown status.
+It does not call Mangrove's paid endpoints, execute a tool or start settlement.
+
+Success requires `cdp_http: 200`, `cdp_valid: true`, `cdp_reason: accepted`, and
+`simulation: passed`. A passed simulation alone is not CDP acceptance. Even both
+passing are preflight evidence, not a confirmed transaction or bill. Share only
+the printed public JSON result. `cdp_reason` preserves safe provider reason codes;
+provider response bodies, signatures and credentials are never printed.
+
+## Holds, interruptions and refusals
+
+Preparation reserves 6 USDC under existing allowance. Signing retains the normal
+backup check, wallet/chain/recipient/authority constraints, per-payment and
+channel limits, gross deposit limits, exact approval and signature journals.
+For an 11-USDC allowance with an existing 6-USDC hold, a second 6-USDC request
+must be refused. Neither a 20-USDC wallet balance nor this diagnostic raises the
+allowance or releases the original hold. Fresh verified accounting is required
+for enrolled policies; refresh Wallet overview/accounting if it is unavailable.
+
+Approval and signing are durable. An interrupted diagnostic resumes the same
+terms and cached signatures while the deposit authorization remains valid.
+There is no automatic renewal. Re-running requires the explicit confirmation
+phrase again and never creates a replacement deposit.
+
+Inspect the separate diagnostic without signing:
+
+```bash
+/Library/MangroveCustody/app/.venv/bin/python -I \
+  /Library/MangroveCustody/app/scripts/custody-verify-funding.py --action status
+```
+
+If prepared but never approved, use the same command with `--action cancel` to
+cancel only this diagnostic's unsigned reservation. It cannot cancel an approved
+or signed request. If approved/signed and its deadline has passed, use
+`--action recover-expiry`: existing custody recovery checks finalized-chain
+expiry and the authorization nonce. Failure or uncertainty retains the hold.
+It never renews, replaces or submits the diagnostic. This is manual, not polling.
+
+**A signed voucher has no deposit-style expiry.** Even after verified unused
+expiry releases the deposit allocation, the one-unit voucher exposure and its
+signing history remain. Verification results never release that exposure. It may
+also make overall accounting unavailable until the separate channel is accounted
+for. This helper does not pretend that verification is financially state-free.
+A cancelled or expired diagnostic is terminal; another needs a separately
+reviewed workflow, not automatic retry.
+
+The 24-hour setting, when present in policy, starts on withdrawal initiation;
+it does not expire funded escrow or automatically return unused money.

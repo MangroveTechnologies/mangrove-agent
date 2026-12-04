@@ -138,6 +138,10 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                         and isinstance(request, dict) and request.get('operation') == 'guided_plan'):
                     response['plan_code'] = error.code
                     response['amounts'] = details(error.amounts)
+                from src.custody.verification import VerificationRefused
+                if (isinstance(broker, HumanBroker) and isinstance(error, VerificationRefused)
+                        and isinstance(request, dict) and str(request.get('operation', '')).startswith('verification_')):
+                    response['verification_code'] = error.code
                 try:
                     send(connection, response)
                 except (OSError, ValueError):

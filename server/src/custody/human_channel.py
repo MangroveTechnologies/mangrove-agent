@@ -46,6 +46,12 @@ class HumanBroker:
             'approve_escrow_request': self.approve_escrow_request,
             'reject_escrow_request': self.reject_escrow_request,
         }
+        if isinstance(request['operation'], str) and request['operation'].startswith('verification_'):
+            from src.custody.verification import FundingVerification
+            verification = FundingVerification(self.broker)
+            methods.update(verification_prepare=verification.prepare, verification_status=verification.status,
+                           verification_sign=verification.sign, verification_record=verification.record,
+                           verification_cancel=verification.cancel_unsigned, verification_recover=verification.recover_expiry)
         if isinstance(request['operation'], str) and request['operation'].startswith('authority_'):
             from src.custody.service_authority import AuthorityCorrection
             correction = AuthorityCorrection(self.broker.policy)

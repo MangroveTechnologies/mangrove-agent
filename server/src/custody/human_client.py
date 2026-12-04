@@ -45,6 +45,9 @@ class HumanClient:
             if operation == 'guided_plan':
                 from src.custody.plan_errors import PlanRefused
                 raise PlanRefused(response.get('plan_code'), response.get('amounts'))
+            if operation.startswith('verification_') and response.get('verification_code'):
+                from src.custody.verification import VerificationRefused
+                raise VerificationRefused(response['verification_code'])
             raise ValueError('The protected custody service refused this human action')
         return response['result']
 
