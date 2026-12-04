@@ -372,7 +372,11 @@ class Allocation:
         fresh = body and body['expires_at'] > int(time.time()) and (wallet is None or body['wallet_address'] == wallet.lower())
         actual = sum(int(item['chargedCumulativeAmount']) for item in body['channels']) if fresh else None
         reserved = sum(int(item['reservedAmount']) for item in body['channels']) if fresh else None
-        required_channels = set(parts['vouchers']) | {channel for channel, in self.db.execute("SELECT DISTINCT channel_id FROM allowance_deposits WHERE state='confirmed'")}
+        # Initial deposit vouchers can authorize zero before a channel exists.
+        # Keep their signing history, but require channel accounting only for
+        # positive high-water exposure or a confirmed deposit.
+        required_channels = {channel for channel, value in parts['vouchers'].items() if value > 0}
+        required_channels |= {channel for channel, in self.db.execute("SELECT DISTINCT channel_id FROM allowance_deposits WHERE state='confirmed'")}
         observed_channels = {item['channelId'].lower() for item in body['channels']} if fresh else set()
         if parts['direct'] or parts['external'] or not required_channels <= observed_channels:
             actual = None  # Batch evidence does not account for direct payments.

@@ -7,11 +7,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_abi import encode
+from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
+
 from src.custody.action_requests import ActionRequests
 from src.custody.allocation import DOMAIN, Allocation
 from src.custody.policy import Policy, canonical, digest
-from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
-
 from tests.unit import test_batch_custody
 from tests.unit.test_batch_custody import deposit, voucher
 from tests.unit.test_custody import payment
@@ -69,6 +69,56 @@ def receipt(a, channel, key, charged=2_000_000):
 def accept(a, channel, value):
     with a.db:
         a.accept_accounting(value, channel[0].address, 84532, 'https://example.com')
+
+
+def empty_receipt(a, channel, key):
+    value = receipt(a, channel, key)
+    value['body']['channels'] = []
+    value['signature'] = key.sign((DOMAIN + canonical(value['body'])).encode('ascii')).hex()
+    return value
+
+
+@pytest.mark.parametrize('amounts,expected', [
+    ([0], 'verified'),
+    ([1_000_000], 'accounting_unavailable'),
+    ([1_000_000, 0], 'accounting_unavailable'),
+])
+def test_empty_accounting_requires_only_positive_voucher_exposure(allocation, amounts, expected):
+    a, channel, key = allocation
+    for amount in amounts:
+        a.policy.sign('sign_batch_payment', voucher(channel, amount), lambda: 'synthetic-voucher')
+    history = a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall()
+    slots = a.db.execute('SELECT * FROM slot_claims ORDER BY replay_key,scope').fetchall()
+    accept(a, channel, empty_receipt(a, channel, key))
+    result = a.snapshot(channel[0].address)
+    exposure = max(amounts)
+    assert result['state'] == expected
+    assert result['actual_spent_micro_usd'] == (0 if exposure == 0 else None)
+    assert result['escrow_allocation_micro_usd'] == (0 if exposure == 0 else None)
+    assert result['committed_micro_usd'] == exposure
+    assert result['unallocated_micro_usd'] == 10_000_000 - exposure
+    assert a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall() == history
+    assert a.db.execute('SELECT * FROM slot_claims ORDER BY replay_key,scope').fetchall() == slots
+
+
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_zero_voucher_does_not_remove_deposit_hold_or_confirmed_channel_requirement(allocation, confirmed):
+    a, channel, key = allocation
+    args, record = prepare(a, channel)
+    sign(a, args)
+    a.policy.sign('sign_batch_payment', voucher(channel, 0), lambda: 'synthetic-zero-voucher')
+    if confirmed:
+        with a.db:
+            a.confirmed(record['identifier'], 100)
+    deposits = a.db.execute('SELECT * FROM allowance_deposits').fetchall()
+    accept(a, channel, empty_receipt(a, channel, key))
+    result = a.snapshot(channel[0].address)
+    assert result['state'] == ('accounting_unavailable' if confirmed else 'verified')
+    assert result['actual_spent_micro_usd'] == (None if confirmed else 0)
+    assert result['pending_deposit_micro_usd'] == (0 if confirmed else 6_000_000)
+    assert result['committed_micro_usd'] == 6_000_000
+    assert result['unallocated_micro_usd'] == 4_000_000
+    assert a.db.execute('SELECT * FROM allowance_deposits').fetchall() == deposits
 
 
 def test_deposit_and_tool_charge_count_once_with_trusted_actuals(allocation):
@@ -209,10 +259,13 @@ def test_return_cannot_use_observation_before_confirmed_deposit(allocation, monk
     assert a.snapshot()['committed_micro_usd'] == 6_000_000
 
 
-def test_finalized_unused_expiry_releases_only_allocation(allocation, monkeypatch):
-    a, channel, _ = allocation
+@pytest.mark.parametrize('initial_voucher', [False, True])
+def test_finalized_unused_expiry_releases_only_allocation(allocation, monkeypatch, initial_voucher):
+    a, channel, key = allocation
     args, record = prepare(a, channel)
     sign(a, args)
+    if initial_voucher:
+        a.policy.sign('sign_batch_payment', voucher(channel, 0), lambda: 'synthetic-zero-voucher')
     from src.custody import guided_setup
     def rpc(method, _params):
         return {'eth_chainId': hex(84532), 'eth_getBlockByNumber': {'timestamp': hex(args['message']['validBefore']+1), 'hash': '0x'+'aa'*32},
@@ -224,6 +277,24 @@ def test_finalized_unused_expiry_releases_only_allocation(allocation, monkeypatc
     assert a._usage('x402_deposits') == 6_000_000
     with pytest.raises(ValueError, match='cancelled'):
         sign(a, args)
+    history = a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall()
+    accept(a, channel, empty_receipt(a, channel, key))
+    assert a.snapshot()['state'] == 'verified'
+    assert a.snapshot()['actual_spent_micro_usd'] == 0
+    assert a.snapshot()['escrow_allocation_micro_usd'] == 0
+    assert a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall() == history
+
+
+def test_zero_voucher_still_requires_fresh_verified_accounting(allocation, monkeypatch):
+    a, channel, key = allocation
+    a.policy.sign('sign_batch_payment', voucher(channel, 0), lambda: 'synthetic-zero-voucher')
+    assert a.snapshot()['state'] == 'accounting_unavailable'
+    value = empty_receipt(a, channel, key)
+    accept(a, channel, value)
+    assert a.snapshot()['state'] == 'verified'
+    monkeypatch.setattr(time, 'time', lambda: value['body']['expires_at'])
+    assert a.snapshot()['state'] == 'accounting_unavailable'
+    assert a.snapshot()['actual_spent_micro_usd'] is None
 
 
 def test_legacy_exact_review_and_signature_are_adopted_without_reset(allocation):
