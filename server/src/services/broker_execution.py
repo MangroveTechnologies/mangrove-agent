@@ -255,7 +255,7 @@ async def _tick(venue, strategy_id):
     eid = str(uuid.uuid4())
     intents = strategy_service._extract_order_intents(result, strategy_id=strategy_id, tick_id=eid)
     accepted = confirmed_execution.save_risk(
-        strategy_id, state, dump, delivered, revision, complete=history_complete and not pending
+        strategy_id, state, dump, delivered, revision, complete=history_complete and not pending, replayed=bootstrap
     )
     if not state["allow_entries"] or not accepted:
         intents = confirmed_execution.entries_only_removed(intents)

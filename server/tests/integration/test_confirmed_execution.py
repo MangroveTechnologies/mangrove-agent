@@ -123,6 +123,8 @@ def test_actual_partial_exit_close_aggregation_and_idempotency(ledger):
     state, positions, closes, complete = confirmed.dex_inputs("s", 100)
     assert complete and positions == [] and state["cash_balance"] == 980
     assert len(closes) == 1 and closes[0]["realized_pnl"] == -20
+    db.reset_connection()
+    assert confirmed.dex_inputs("s", 100)[2][0]["entry_timestamp"] == "2026-10-29T00:00:00+00:00"
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     returned = dict(
         execution_state=dict(
@@ -752,3 +754,41 @@ def test_live_exit_is_never_blocked_by_a_zero_balance_reading(ledger, monkeypatc
         dex.execute(oid, exit_intent, WALLET, 84532, 0.002, None)
     sdk.dex.balances.assert_not_called()
     quote.assert_called_once()
+
+
+def test_entry_provenance_gap_requests_complete_history_even_after_ack():
+    close = dict(position_id="p", entry_timestamp="2026-10-29T00:00:00+00:00",
+                 exit_timestamp="2026-10-30T00:00:00+00:00", booked_at="2026-10-31T00:00:00+00:00")
+    state = dict(risk_state=dict(close_history_bootstrapped=True, recent_close_ids=["p"],
+                                closes_booked_through=close["booked_at"],
+                                close_entry_provenance_incomplete=True))
+    assert confirmed.close_delivery(state, [close], complete=True) == ([close], True)
+
+
+def test_entry_provenance_gap_replays_only_a_changed_history(ledger):
+    entry, fill = reserve_fill()
+    dex.apply_fill(entry, fill, None, "2026-10-29T00:00:00+00:00", store.now())
+    reserve_fill("exit", "2", "180", key="exit1")
+    state, _, closes, complete = confirmed.dex_inputs("s", 100)
+    assert complete and len(closes) == 1
+    flagged = dict(close_history_bootstrapped=True, recent_close_ids=["p"],
+                   closes_booked_through=closes[0]["booked_at"], close_entry_provenance_incomplete=True)
+    state["risk_state"] = flagged
+    delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
+    assert (delivered, bootstrap) == (closes, True)
+    returned = dict(execution_state=dict(risk_state=flagged))
+    assert confirmed.save_risk("s", state, returned, delivered, confirmed.snapshot_revision("s"),
+                               complete=True, replayed=bootstrap)
+
+    state = confirmed.dex_inputs("s", 100)[0]
+    assert "closed_history_digest" in state
+    # The accepted history is unchanged: no replay, and the digest is not sent to the engine.
+    assert confirmed.close_delivery(state, closes, complete=True) == ([], False)
+    assert "closed_history_digest" not in state
+
+    state = confirmed.dex_inputs("s", 100)[0]
+    changed = [dict(closes[0], entry_timestamp="2026-10-28T00:00:00+00:00")]
+    assert confirmed.close_delivery(state, changed, complete=True) == (changed, True)
+    state = confirmed.dex_inputs("s", 100)[0]
+    state["risk_state"] = dict(flagged, close_ingestion_failed=True)
+    assert confirmed.close_delivery(state, closes, complete=True) == (closes, True)
