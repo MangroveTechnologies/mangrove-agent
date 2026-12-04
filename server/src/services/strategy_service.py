@@ -190,6 +190,8 @@ def _map_engine_order(o: dict) -> dict | None:
         "engine_order_id": o.get("order_id"),
         "stop_loss": o.get("stop_loss_price"),
         "take_profit": o.get("take_profit_price"),
+        "execution_cost_quote": o.get("execution_cost_quote"),
+        "execution_cost_quote_reason": o.get("execution_cost_quote_reason"),
     }
 
 
@@ -677,8 +679,11 @@ def _tick_locked(strategy_id: str) -> None:
                 # from our SQLite (persisted below after every tick) and the
                 # engine writes nothing server-side. Triggered exits arrive
                 # in new_orders as status='filled', same as the by-id lane.
+                payload = _stateless_strategy_dict(row)
+                if mode == "paper":
+                    payload["trading_mode"] = "paper"
                 sdk_resp = mangrove_ai_client().execution.evaluate_by_object(
-                    _stateless_strategy_dict(row),
+                    payload,
                     persist=False,
                     open_positions=json.loads(row["open_positions_json"] or "[]"),
                 )

@@ -245,6 +245,7 @@ async def test_tick_uses_mangrove_stateless_then_broker_not_dex(ledger, monkeypa
         await execution._tick(venue, "s1")
     call = sdk.execution.evaluate_by_object.call_args
     assert call.kwargs == {"persist": False, "open_positions": []}
+    assert "trading_mode" not in call.args[0]
     assert call.args[0]["execution_state"]["cash_balance"] == 1000
     assert store.orders()[0]["status"] == "uncertain"
     assert store.execution_inputs("s1", 100)[1] == []

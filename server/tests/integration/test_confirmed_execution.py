@@ -148,6 +148,7 @@ def test_nonzero_native_fee_holds_entries_keeps_physical_exit(ledger, monkeypatc
 
     def evaluate(payload, *, persist, open_positions):
         assert persist is False and payload["execution_state"]["allow_entries"] is False
+        assert "trading_mode" not in payload  # live evaluations never ask for paper costs
         assert open_positions[0]["position_size"] == 2
         assert payload["closed_positions"] == [] and payload["closed_positions_bootstrap_complete"] is False
         data = dict(
