@@ -77,15 +77,39 @@ def allocation_summary(snapshot):
         ('Other authorization holds', 'exposure_hold_micro_usd'),
         ('Allowance not yet allocated', 'unallocated_micro_usd'),
     ]
-    lines = [label + ': ' + optional_amount(allocation.get(key)) for label, key in labels]
+    partial = allocation.get('verified_channel_subtotals') if allocation.get('actual_spent_micro_usd') is None else None
+    subset = {'tool_spent_micro_usd': 'tool_spent_micro_usd',
+              'funding_charges_micro_usd': 'funding_charges_micro_usd',
+              'escrow_allocation_micro_usd': 'escrow_micro_usd'}
+    lines = [label + (' (verified channels only)' if partial and key in subset else '') + ': '
+             + optional_amount(partial.get(subset[key]) if partial and key in subset else allocation.get(key))
+             for label, key in labels]
     if type(allocation.get('reserved_micro_usd')) is int:
         lines.append('Pending tools within escrow (already included): ' + amount(allocation['reserved_micro_usd']))
     if allocation.get('actual_spent_micro_usd') is None:
-        lines.append('Verified billing is unavailable; existing commitments remain held.')
+        lines.append('Overall accounting is incomplete. The verified channel figures above are partial totals, not additional spending permission. Other authorization holds remain reserved and are not billed charges.'
+                     if partial else 'Verified billing is unavailable; existing commitments remain held.')
+        if partial and partial.get('missing_channel_count'):
+            lines.append(str(partial['missing_channel_count']) + ' channel(s) with existing commitments have no current verified billing record.')
     if allocation.get('state') == 'overallocated':
         lines.append('Existing commitments exceed this allowance. New commitments are blocked; recover the original operations or review a higher total.')
     lines.append('Funding allocates allowance. Tool charges consume that allocation, without counting the deposit twice.')
     return '\n'.join(lines)
+
+
+def escrow_card(allocation):
+    value = allocation.get('escrow_allocation_micro_usd')
+    partial = allocation.get('verified_channel_subtotals')
+    if value is None and partial:
+        return 'Verified escrow (partial)', optional_amount(partial.get('escrow_micro_usd'))
+    return 'Allocated to escrow', optional_amount(value)
+
+
+def setup_just_completed(previous, current):
+    """Navigate once on verified completion, never on an approval alone."""
+    before, after = (previous or {}).get('plan') or {}, (current or {}).get('plan') or {}
+    return bool(after.get('id') and before.get('id') == after['id']
+                and before.get('state') != 'ready' and after.get('state') == 'ready')
 
 
 def allowance_summary(snapshot, *, include_balances=True):
@@ -923,6 +947,7 @@ def open_screen(controller):
     dash_metrics = ttk.Frame(dashboard)
     dash_metrics.grid(row=2, column=0, sticky='ew', pady=8)
     dash_values = []
+    dash_titles = []
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
             ('Allocated to escrow', 'Allowance assigned to escrow, excluding verified billed charges. Pending tools are included here.'),
@@ -932,7 +957,9 @@ def open_screen(controller):
         card.grid(row=0, column=index, sticky='nsew', padx=4)
         row = ttk.Frame(card)
         row.pack(fill='x')
-        ttk.Label(row, text=title).pack(side='left')
+        card_title = tk.StringVar(value=title)
+        dash_titles.append(card_title)
+        ttk.Label(row, textvariable=card_title).pack(side='left')
         help_button = ttk.Button(row, text='ⓘ', width=2)
         help_button.pack(side='right')
         tooltip(help_button, explanation)
@@ -951,7 +978,9 @@ def open_screen(controller):
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
         dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
         allocation = snapshot.get('allocation') or {}
-        dash_values[1].set(optional_amount(allocation.get('escrow_allocation_micro_usd')))
+        escrow_title, escrow_value = escrow_card(allocation)
+        dash_titles[1].set(escrow_title)
+        dash_values[1].set(escrow_value)
         dash_values[2].set(optional_amount(allocation.get('unallocated_micro_usd')))
         lines = ['Wallet: ' + wallet,
                  'Network: ' + ('Base Sepolia · test funds' if snapshot.get('chain_id') == 84532 else 'Base Mainnet'),
@@ -1034,6 +1063,7 @@ def open_screen(controller):
         threading.Thread(target=run, daemon=True).start()
 
     def apply_snapshot(snapshot, stage=None):
+        completed = setup_just_completed(guide['snapshot'], snapshot)
         old_wallet = (guide['snapshot'] or {}).get('selected_wallet')
         first = guide['snapshot'] is None
         guide['snapshot'] = snapshot
@@ -1057,7 +1087,7 @@ def open_screen(controller):
             guide['stage'] = 'ready' if plan['state'] == 'ready' else 'review'
         render_dashboard()
         render_guide()
-        if first and plan and plan.get('state') == 'ready':
+        if (first and plan and plan.get('state') == 'ready') or (completed and guide['pending'] is None):
             show_dashboard()
 
     def choose_wallet():

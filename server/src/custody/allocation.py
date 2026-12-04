@@ -396,6 +396,26 @@ class Allocation:
         state = 'verified' if escrow is not None else 'accounting_unavailable'
         if parts['committed'] > total:
             state = 'overallocated'
+        # Presentation-only subtotals. Never substitute these for the complete
+        # accounting above or use them to release authorization exposure.
+        verified_channels = []
+        if fresh:
+            returns = dict(self.db.execute('SELECT channel_id,returned FROM allowance_channel_returns'))
+            for item in body['channels']:
+                channel = item['channelId'].lower()
+                deposits = self.db.execute("SELECT amount FROM allowance_deposits WHERE channel_id=? AND state='confirmed'", (channel,)).fetchall()
+                funded = sum(int(value) for value, in deposits) - int(returns.get(channel, 0))
+                charged = int(item['chargedCumulativeAmount'])
+                if not deposits or funded < charged or item.get('state') != 'ready':
+                    continue
+                fee, tools = charge_parts(item)
+                verified_channels.append(dict(channel_id=channel, escrow_micro_usd=funded-charged,
+                                              tool_spent_micro_usd=tools, funding_charges_micro_usd=fee))
+        display = dict(channel_count=len(verified_channels),
+                       missing_channel_count=len(required_channels-observed_channels),
+                       escrow_micro_usd=sum(c['escrow_micro_usd'] for c in verified_channels),
+                       tool_spent_micro_usd=sum(c['tool_spent_micro_usd'] for c in verified_channels),
+                       funding_charges_micro_usd=sum(c['funding_charges_micro_usd'] for c in verified_channels)) if verified_channels else None
         return dict(state=state, total_micro_usd=total, committed_micro_usd=parts['committed'],
                     unallocated_micro_usd=max(0, total-parts['committed']),
                     pending_deposit_micro_usd=parts['pending'], escrow_allocation_micro_usd=escrow,
@@ -403,7 +423,8 @@ class Allocation:
                     exposure_hold_micro_usd=parts['legacy'] + parts['uncovered'] + parts['external'],
                     reserved_micro_usd=reserved, gross_charges_micro_usd=actual,
                     tool_spent_micro_usd=tool_spent, funding_charges_micro_usd=funding_charges, refunds_micro_usd=None,
-                    accounting_checked_at=body['issued_at'] if body else None)
+                    accounting_checked_at=body['issued_at'] if body else None,
+                    verified_channel_subtotals=display)
 
 
 def charge_parts(channel):

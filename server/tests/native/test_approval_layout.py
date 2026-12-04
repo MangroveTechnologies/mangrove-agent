@@ -242,14 +242,22 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
                 click('Manage wallet & limits')
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
-                pump(lambda: button('Go to wallet overview') is not None, timeout=7)
+                controller.snapshot['allocation'] = {
+                    'state': 'accounting_unavailable', 'actual_spent_micro_usd': None,
+                    'exposure_hold_micro_usd': 1, 'verified_channel_subtotals': {
+                        'channel_count': 1, 'missing_channel_count': 1,
+                        'escrow_micro_usd': 4999999, 'tool_spent_micro_usd': 0,
+                        'funding_charges_micro_usd': 1}}
+                pump(lambda: button('Manage wallet & limits') is not None, timeout=7)
+                visible_text = '\n'.join(w.get('1.0', 'end') for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
+                self.assertIn('verified channels only', visible_text)
+                self.assertIn('Overall accounting is incomplete', visible_text)
             else:
-                pump(lambda: button('Go to wallet overview') is not None)
+                pump(lambda: button('Manage wallet & limits') is not None)
                 self.assertFalse(any(call[0] == 'approve_funding' for call in controller.calls))
                 visible_text = '\n'.join(w.get('1.0', 'end') for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
-                self.assertIn('chose not to add escrow funds', visible_text)
+                self.assertIn('Funding skipped', visible_text)
             geometry('ready')
-            click('Go to wallet overview')
             pump(lambda: button('Manage wallet & limits') is not None)
             geometry('dashboard')
             click('History')

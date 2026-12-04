@@ -121,6 +121,18 @@ accepted the deposit-plus-fee at CDP verify and contract simulation, but neither
 proved live settlement. Controlled live funding remains a separate user test.
 This funding charge is not a statement about CDP transaction pricing or gas fees.
 
+## Partial accounting display
+
+A separate unresolved voucher must not hide balances verified for confirmed
+funded channels. The UI labels these figures "verified channels only" and the
+escrow card "Verified escrow (partial)". Overall accounting remains incomplete;
+missing billing is never treated as zero. Stale receipts, mismatched wallets,
+unconfirmed channels and channels under review do not supply these subtotals.
+Existing authorization holds, allowance commitments and signing history are
+unchanged. Display subtotals do not grant additional tool credit or relax payment
+checks. Completion of the same setup automatically opens Wallet overview once;
+ordinary refreshes do not repeatedly navigate away from the user's screen.
+
 ## Local payment recovery storage
 
 The restricted client needs a separate local encryption key for prepared
