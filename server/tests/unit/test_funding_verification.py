@@ -273,3 +273,43 @@ def test_preflight_checks_auth_before_wallet_authority(monkeypatch, code, suppor
     with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=False, trust_env=False) as client:
         assert verification_probe.check_preflight({}, client) is expected
     assert seen == [('GET', verification_probe.CDP + '/supported')]
+
+
+def test_envelope_in_real_isolated_worker_without_environment(diagnostic):
+    """The previous validate -> wallet_manager import exited before network work."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    helper, p, calls = diagnostic
+    signed = helper.sign(helper.prepare()['revision'])
+    server = str(Path(__file__).resolve().parents[2])
+    code = '''import json,sys
+sys.path.insert(0, sys.argv[1])
+from src.custody.verification_probe import envelope
+proof = envelope(json.load(sys.stdin))
+assert proof['paymentRequirements']['amount'] == '1'
+assert proof['paymentPayload']['payload']['deposit']['amount'] == '6000000'
+assert 'src.services.wallet_manager' not in sys.modules
+assert 'src.config.app_config' not in sys.modules
+print('isolated_envelope_ok')
+'''
+    done = subprocess.run([sys.executable, '-I', '-c', code, server], input=json.dumps(signed),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env={'PATH':'/usr/bin:/bin'}, cwd='/', timeout=15)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == 'isolated_envelope_ok'
+
+
+@pytest.mark.parametrize('failure,reason', [('timeout','worker_timeout'), ('exit','worker_failed'), ('json','worker_response_invalid')])
+def test_worker_failure_reason_is_preserved(monkeypatch, failure, reason):
+    import subprocess
+    def run(*args, **kwargs):
+        if failure == 'timeout':
+            raise subprocess.TimeoutExpired('worker', 55)
+        if failure == 'exit':
+            raise subprocess.CalledProcessError(1, 'worker')
+        return SimpleNamespace(stdout=b'not JSON')
+    monkeypatch.setattr(subprocess, 'run', run)
+    result = verification_probe.run({}, {})
+    assert result['cdp_reason'] == reason
+    assert result['cdp_valid'] is None

@@ -195,6 +195,13 @@ def run(signed, credentials):
         result = json.loads(done.stdout)
         validate_result(result)
         return result
-    except Exception:
-        return dict(cdp_http=0, cdp_valid=None, cdp_reason='verification_unavailable',
-                    simulation='unavailable', block=0, chain=84532)
+    except subprocess.TimeoutExpired:
+        reason = 'worker_timeout'
+    except subprocess.CalledProcessError:
+        reason = 'worker_failed'
+    except OSError:
+        reason = 'worker_unavailable'
+    except (ValueError, TypeError, KeyError):
+        reason = 'worker_response_invalid'
+    return dict(cdp_http=0, cdp_valid=None, cdp_reason=reason,
+                simulation='unavailable', block=0, chain=84532)
