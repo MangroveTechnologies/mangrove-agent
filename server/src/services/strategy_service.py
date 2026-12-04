@@ -334,6 +334,10 @@ def _resolve_evaluation_lane(row: Any) -> str:
     return lane or getattr(app_config, "EVALUATION_LANE", None) or "server"
 
 
+# Asks MangroveAI to price a paper evaluation's orders for this agent's live venue: DEX wallet swaps.
+PAPER_EVALUATION_FIELDS = {"trading_mode": "paper", "execution_venue": "onchain"}
+
+
 def _stateless_strategy_dict(row: Any) -> dict[str, Any]:
     """Build the object-lane strategy payload from the LOCAL row.
 
@@ -681,7 +685,7 @@ def _tick_locked(strategy_id: str) -> None:
                 # in new_orders as status='filled', same as the by-id lane.
                 payload = _stateless_strategy_dict(row)
                 if mode == "paper":
-                    payload["trading_mode"] = "paper"
+                    payload.update(PAPER_EVALUATION_FIELDS)
                 sdk_resp = mangrove_ai_client().execution.evaluate_by_object(
                     payload,
                     persist=False,

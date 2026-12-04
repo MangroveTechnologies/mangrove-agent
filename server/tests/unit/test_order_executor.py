@@ -753,7 +753,7 @@ def test_paper_buy_with_quote_fills_adversely_and_books_fee(temp_db, mock_mangro
     from src.services.trade_log import list_trades
 
     trade = execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
-    fill = 2500.0 * (1 + 5 / 10_000)  # slippage 3 + floor top-up 2 bps against the buyer
+    fill = 2500.0 * (1 + 3 / 10_000)  # slippage_bps against the buyer; it already holds the floor top-up
     fee = 0.1 * fill * 10 / 10_000
     assert trade.fill_price == pytest.approx(fill)
     assert trade.input_amount == pytest.approx(0.1 * fill + fee)
@@ -768,7 +768,7 @@ def test_paper_sell_with_quote_fills_below_mark_and_nets_fee_from_proceeds(temp_
     from src.services.order_executor import execute_one
 
     trade = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
-    fill = 2500.0 * (1 - 5 / 10_000)
+    fill = 2500.0 * (1 - 3 / 10_000)
     assert trade.fill_price == pytest.approx(fill)
     assert trade.input_amount == pytest.approx(0.1)
     assert trade.output_amount == pytest.approx(0.1 * fill - 0.1 * fill * 10 / 10_000)
@@ -792,7 +792,7 @@ def test_paper_without_quote_keeps_mark_price_and_flags_the_fallback(temp_db, mo
     {**_QUOTE, "basis": "fill_notional"},
     {k: v for k, v in _QUOTE.items() if k != "fee_bps"},
     {**_QUOTE, "slippage_bps": -1.0},
-    {**_QUOTE, "floor_topup_bps": float("nan")},
+    {**_QUOTE, "slippage_bps": float("nan")},
     {**_QUOTE, "fee_bps": "10"},
 ])
 def test_paper_unusable_quote_is_a_fallback_never_zero_costs(temp_db, mock_mangroveai, mock_markets, quote):
@@ -811,7 +811,7 @@ def test_paper_position_pnl_is_net_of_both_quoted_fees(temp_db, mock_mangroveai,
     execute_one(_quoted("buy", engine_position_id="pos-q"), mode="paper", strategy_id="s1")
     mock_mangroveai.crypto_assets.get_market_data.return_value.data = {"current_price": 3000.0}
     exit_trade = execute_one(_quoted("sell", engine_position_id="pos-q"), mode="paper", strategy_id="s1")
-    entry_fill, exit_fill = 2500.0 * 1.0005, 3000.0 * 0.9995
+    entry_fill, exit_fill = 2500.0 * 1.0003, 3000.0 * 0.9997
     expected = 0.1 * (exit_fill - entry_fill) - 0.1 * entry_fill * 0.001 - 0.1 * exit_fill * 0.001
     stored = [t for t in list_trades("s1") if t.id == exit_trade.id][0]
     assert stored.p_and_l == pytest.approx(expected)
@@ -830,3 +830,23 @@ def test_live_swap_ignores_the_paper_cost_quote(temp_db, mock_mangroveai, mock_m
                      mock_markets.dex.prepare_swap.call_args.kwargs))
     assert runs[0] == runs[1]
     assert "paper_costs" not in runs[1][3]
+
+
+def test_paper_floor_topup_is_informational_and_never_added_to_slippage(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+
+    small = execute_one(_quoted("buy", {**_QUOTE, "floor_topup_bps": 0.0}), mode="paper", strategy_id="s1")
+    large = execute_one(_quoted("buy", {**_QUOTE, "floor_topup_bps": 40.0}), mode="paper", strategy_id="s1")
+    assert small.fill_price == large.fill_price == pytest.approx(2500.0 * 1.0003)
+    assert large.fees["paper_costs"]["floor_topup_bps"] == 40.0
+
+
+def test_onchain_quote_with_zero_fee_books_slippage_only(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+
+    onchain = {**_QUOTE, "fee_bps": 0.0, "fee_model": "onchain_swap_in_price"}
+    trade = execute_one(_quoted("buy", onchain), mode="paper", strategy_id="s1")
+    assert trade.fill_price == pytest.approx(2500.0 * 1.0003)
+    assert trade.input_amount == pytest.approx(0.1 * 2500.0 * 1.0003)
+    assert trade.fees["paper_costs"]["source"] == "execution_cost_quote"
+    assert trade.fees["paper_costs"]["fee_amount"] == 0.0

@@ -183,9 +183,8 @@ def tick(strategy_id):
     state["allow_entries"] = bool(complete and row["status"] == "paper")
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     payload = service._stateless_strategy_dict(row)
-    # trading_mode makes MangroveAI price this evaluation's orders with paper execution costs.
     payload.update(execution_state=state, closed_positions=delivered, closed_positions_bootstrap_complete=bootstrap,
-                   trading_mode="paper")
+                   **service.PAPER_EVALUATION_FIELDS)
     payload["execution_config"].update(initial_balance=state["reference_capital"], initial_cash_balance=state["reference_capital"])
     response = service.mangrove_ai_client().execution.evaluate_by_object(payload, persist=False, open_positions=positions)
     data = response.model_dump()

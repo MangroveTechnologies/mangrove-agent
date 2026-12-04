@@ -275,19 +275,19 @@ def quoted_fill(action="enter", key="entry", pid="p", qty=2, quote=QUOTE):
 
 def test_quoted_stateless_fills_charge_cash_and_net_pnl_and_stay_complete(ledger, monkeypatch):
     assert quoted_fill()
-    entry_fill = 100 * 1.0005
+    entry_fill = 100 * 1.0003
     entry_spend = 2 * entry_fill * 1.001
     state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 100)
     assert complete and state["cash_balance"] == pytest.approx(1000 - entry_spend)
     assert positions[0]["entry_price"] == pytest.approx(entry_fill)
     monkeypatch.setattr(paper.order_executor, "_fetch_mark_price", lambda _: 110)
     assert quoted_fill("exit", "exit")
-    exit_proceeds = 2 * 110 * 0.9995 * 0.999
+    exit_proceeds = 2 * 110 * 0.9997 * 0.999
     state, _, closes, complete = paper.inputs("s", service._get_row("s"), 110)
     assert complete and state["cash_balance"] == pytest.approx(1000 - entry_spend + exit_proceeds)
     assert closes[0]["realized_pnl"] == pytest.approx(exit_proceeds - entry_spend)
     assert closes[0]["entry_notional"] == pytest.approx(2 * entry_fill)
-    assert closes[0]["exit_notional"] == pytest.approx(2 * 110 * 0.9995)
+    assert closes[0]["exit_notional"] == pytest.approx(2 * 110 * 0.9997)
     with store.connection() as conn:
         sources = [json.loads(r[0])["paper_costs"]["source"] for r in conn.execute("SELECT fees_json FROM trades")]
     assert sources == ["execution_cost_quote", "execution_cost_quote"]
@@ -318,10 +318,11 @@ def test_stateless_paper_tick_asks_for_paper_costs_and_applies_the_returned_quot
     sdk.execution.evaluate_by_object.return_value = SimpleNamespace(new_orders=orders, model_dump=lambda: data)
     monkeypatch.setattr(service, "mangrove_ai_client", lambda: sdk)
     paper.tick("s")
-    assert sdk.execution.evaluate_by_object.call_args.args[0]["trading_mode"] == "paper"
+    sent = sdk.execution.evaluate_by_object.call_args.args[0]
+    assert (sent["trading_mode"], sent["execution_venue"]) == ("paper", "onchain")
     with store.connection() as conn:
         price, fees = conn.execute("SELECT fill_price,fees_json FROM trades").fetchone()
-    assert price == pytest.approx(100 * 1.0005)
+    assert price == pytest.approx(100 * 1.0003)
     assert json.loads(fees)["paper_costs"]["source"] == "execution_cost_quote"
 
 

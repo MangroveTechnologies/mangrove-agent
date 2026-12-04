@@ -73,7 +73,8 @@ def _fetch_mark_price(symbol: str) -> float:
 
 
 _BPS = 10_000.0
-_QUOTE_RATES = ("fee_bps", "slippage_bps", "floor_topup_bps")
+# slippage_bps already includes the per-fill floor top-up; floor_topup_bps is informational.
+_QUOTE_RATES = ("fee_bps", "slippage_bps")
 PAPER_COST_SOURCE_QUOTE = "execution_cost_quote"
 PAPER_COST_SOURCE_FALLBACK = "fallback_mark_no_quote"
 
@@ -106,7 +107,7 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
     quote, missing = _usable_cost_quote(intent)
     fill_price, fee = mark, 0.0
     if quote is not None:
-        adverse = (quote["slippage_bps"] + quote["floor_topup_bps"]) / _BPS
+        adverse = quote["slippage_bps"] / _BPS
         fill_price = mark * (1 + adverse) if intent.side == "buy" else mark * (1 - adverse)
         fee = intent.amount * fill_price * quote["fee_bps"] / _BPS
         paper_costs = {
@@ -114,7 +115,7 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
             "reference_price": mark,
             "fee_amount": fee,
             "fee_asset": "USDC",
-            **{k: quote.get(k) for k in (*_QUOTE_RATES, "fee_model", "slippage_model", "basis")},
+            **{k: quote.get(k) for k in (*_QUOTE_RATES, "floor_topup_bps", "fee_model", "slippage_model", "basis")},
         }
     else:
         paper_costs = {"source": PAPER_COST_SOURCE_FALLBACK, "reference_price": mark, "reason": missing}
