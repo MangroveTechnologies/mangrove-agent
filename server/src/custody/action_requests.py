@@ -17,13 +17,10 @@ class ActionRequests:
         self.db.commit()
 
     def propose_escrow(self, identifier, request):
-        from src.custody.batch import validate
+        from src.custody.batch import validate_escrow_request
         identifier = str(uuid.UUID(identifier))
-        if (not isinstance(request, dict) or set(request) != {'operation', 'arguments'}
-                or request['operation'] != 'sign_batch_payment'
-                or not isinstance(request['arguments'], dict)
-                or request['arguments'].get('primary_type') != 'ReceiveWithAuthorization'):
-            raise ValueError('Only an exact prepared escrow deposit can be reviewed')
+        if not isinstance(request, dict) or not isinstance(request.get('arguments'), dict):
+            raise ValueError('Invalid escrow proposal')
         revision = digest(request)
         prior = self.db.execute('SELECT revision,request FROM escrow_review_requests WHERE identifier=? ORDER BY rowid DESC LIMIT 1',
                                 (identifier,)).fetchone()
@@ -33,7 +30,7 @@ class ActionRequests:
         Allocation(self.policy).ensure_not_cancelled(request['arguments'])
         # A durable exact retry remains inspectable after expiry. New or
         # renewed terms must pass current validation before entering the queue.
-        validate(**request['arguments'])
+        validate_escrow_request(request)
         if prior:
             old = json.loads(prior[1])
             # A renewed deadline is allowed only after the old request expired.

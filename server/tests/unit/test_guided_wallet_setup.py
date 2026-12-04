@@ -448,3 +448,30 @@ def test_uncertain_setup_uses_expiry_recovery_never_submission(guided, monkeypat
     assert recover.call_args.args[0]['deposit_id'] == 'original'
     prepare.assert_not_called()
     submit.assert_not_called()
+
+
+def test_standalone_funding_preserves_disclosed_mode(guided):
+    snapshot, _, _, _, prepare, submit = guided
+    snapshot['plan']['summary'].update(funding_mode='standalone_funding', funding_charge_micro_usdc=1)
+    bridge.progress()
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='standalone_funding')
+    submit.assert_not_called()
+
+
+def test_uncertain_standalone_checks_original_receipt_without_resubmission(guided, monkeypatch):
+    from src.services import deposit_expiry_recovery
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['summary']['funding_mode'] = 'standalone_funding'
+    snapshot['plan'].update(state='needs_review', error_code='SUBMISSION_UNCERTAIN', deposit_id='original')
+    observe = Mock(return_value={'state': 'confirmed', 'transaction': 'tx'})
+    monkeypatch.setattr(batch, 'observe_deposit', observe)
+    recover = Mock()
+    monkeypatch.setattr(deposit_expiry_recovery, 'recover', recover)
+    bridge.progress()
+    observe.assert_called_once_with('original')
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'confirmed', 'deposit_id': 'original', 'transaction': 'tx'})
+    submit.assert_not_called()
+    prepare.assert_not_called()
+    recover.assert_not_called()
+    bridge.progress()
+    assert observe.call_count == 1  # Failed/stale UI polls cannot become busy RPC polling.

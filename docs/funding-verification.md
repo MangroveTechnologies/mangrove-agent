@@ -1,7 +1,8 @@
 # Verification-only funding diagnostic (macOS / Base Sepolia)
 
 This one-shot diagnostic tests a 6-USDC deposit with a real 0.000001-USDC
-funding-charge authorization. It does not implement the paid funding product.
+funding-charge authorization. It remains separate from the standalone funding
+product described in [human wallet approvals](human-wallet-approvals.md).
 It never submits a transaction, calls CDP settlement, records a bill, changes
 allowance, or modifies the original setup/deposit. The original request is not
 reused: this diagnostic has its own identity, channel salt, deposit nonce and

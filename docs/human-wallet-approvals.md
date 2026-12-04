@@ -3,10 +3,13 @@
 ## Shared allowance allocation
 
 Escrow funding allocates part of the active total allowance. A confirmed deposit
-is not a tool charge. For example, a 20-USDC wallet with a 10-USDC allowance can
-separately approve a 6-USDC deposit: wallet 14, tool charges 0, escrow allocation
-6, unallocated allowance 4. After verified tool charges of 2, the allocation is
-4 and the unallocated allowance remains 4. Collection does not charge it again.
+is not a tool charge. New standalone funding explicitly charges 0.000001 USDC
+within the deposit. For example, a 20-USDC wallet with an 11-USDC allowance can
+separately approve a 6-USDC deposit and that charge: after confirmation and
+billing, wallet 14, tool charges 0, funding charges 0.000001, escrow allocation
+5.999999, unallocated allowance 5. After verified tool charges of 0.10, the
+allocation is 5.899999 and unallocated allowance remains 5. Collection does not
+charge it again. These examples assume no other existing commitments.
 
 Custody enforces the shared allocation before signing, including direct payments
 outside escrow. Pending deposits hold capacity. Pending tools are included in
@@ -65,35 +68,58 @@ Fresh signed accounting is required before new guided deposits or direct-payment
 authorizations. During a backend outage, existing recovery identities are retained
 and new allocation fails closed.
 
-## Funding with the first paid tool
+## Standalone funding with a disclosed charge
 
-New setup plans prepare the exact deposit for the first real paid tool call.
-The human separately approves the total spending allowance and the exact escrow
-deposit. Completing setup in `funding_queued` does not move funds or run a tool.
-The first paid request binds the original approved deposit to one durable tool
-operation. Its SDK voucher authorizes the real quoted tool price within the
-existing per-payment limit; it does not invent a zero-price funding tool.
+New setup plans fund escrow before client handoff. The human separately approves
+(1) the total spending allowance and (2) the exact deposit with a 0.000001-USDC
+funding charge taken from that deposit. This is a real charge for funding, not a
+tool call. It does not increase the wallet debit beyond the approved deposit.
+The dedicated channel-deposit endpoint uses a positive cumulative SDK voucher;
+no tool dispatcher runs for this operation.
 
-Custody's existing finalized-chain confirmation requirement remains in force.
-The first tool therefore waits for verified funding before execution. Later tools
-use available escrow. Funding confirmation and tool completion are separate
-durable outcomes: a deposited amount is not itself a billed tool charge.
+The SDK voucher signs a channel and cumulative amount, not a charge category.
+The human app and normal service enforce fee disclosure; the dedicated backend
+endpoint records its purpose. Existing permission to sign ordinary vouchers
+remains subject to custody limits. This change does not add a cryptographic
+proof of fee-purpose consent for a malicious client bypassing the normal flow.
 
-For example, with an 11-USDC allowance and a separately approved 6-USDC deposit,
-5 USDC remains unallocated. A successful first tool priced at 0.10 USDC leaves
-0.10 spent, 5.90 allocated to escrow and 5 unallocated. A starting wallet balance
-of 20 becomes 14 after funding. The deposit and tool charge are not counted twice.
+The approval binds the deposit and fee terms. Custody checks the cumulative
+voucher against fresh verified billing plus the one-unit fee, channel rules and
+the existing per-payment limit. The backend independently confirms the exact
+finalized deposit transaction before recording the fee, atomically and once.
+A signed voucher or successful facilitator response alone is not a bill or final
+funding confirmation. The agent requires both exact chain evidence and the
+matching funding receipt before reporting completion.
 
-Approval currently expires ten minutes after preparation. An unused unsigned
-approval requires renewed exact human review; it is never silently extended.
-If signing may have started, the original authorization, operation and holds stay
-in recovery. Existing legacy requests retain their original mode and identity.
-An expired unused deposit does not by itself revoke a separately signed voucher.
+Signed accounting separates funding charges from tool charges; its total still
+includes both. Custody rejects decreases or inconsistent category totals.
+Funding fees consume escrow allocation, not an additional unallocated allowance.
+Later tools use available escrow under the unchanged payment guards.
 
-Deploy the compatible MangroveAI paid-funding lifecycle through the normal
-migration service before updating custody and the restricted client. The backend
-and client must both understand the intermediate funding states. Offline tests
-do not establish live facilitator acceptance or funded production readiness.
+Approval expires ten minutes after preparation. An uncertain submission retains
+its original identity, encrypted proof, recovery token and holds. Status recovery
+observes that operation without signing again or creating a replacement. An
+explicit authenticated not-found response may permit resending the identical
+saved proof while its authorization remains valid. Neither a timeout nor an
+expiry timestamp proves nonpayment. Finalized-unused recovery does not revoke a
+separately signed voucher or erase signing history.
+
+Existing saved first-paid-tool and older zero-price requests retain their mode,
+terms and recovery path; upgrades never attach this fee to an earlier approval.
+The verification-only diagnostic remains separate, including its retained holds.
+
+Unused escrow does not return automatically after 24 hours. The configured
+24-hour withdrawal wait starts when withdrawal is initiated, followed by a
+separate finalization transaction. A cooperative refund is another path, subject
+to outstanding charges and existing authorization exposure.
+
+Deploy the compatible MangroveAI backend and migrations 128 and 129 through the
+normal migration service before updating custody and the restricted client.
+Both sides must understand the funding states and categorized accounting.
+Local tests do not submit transactions. The earlier Base Sepolia diagnostic
+accepted the deposit-plus-fee at CDP verify and contract simulation, but neither
+proved live settlement. Controlled live funding remains a separate user test.
+This funding charge is not a statement about CDP transaction pricing or gas fees.
 
 ## Local payment recovery storage
 
@@ -206,7 +232,8 @@ request identity, revision and expiry before accepting a human decision.
    payment mode/limit without resetting usage or periods.
 5. If funding is needed, choose an amount. The prepared exact escrow request
    appears automatically in the human window. Each deposit needs its own review
-   and approval. New plans queue that same deposit ID for the first paid tool;
+   and approval, including the disclosed funding charge. New plans submit that same
+   deposit ID through the dedicated funding operation;
    rejection, expiry, interruption or unknown outcome never creates a replacement.
    Explicit prepare-only commands do not submit automatically.
 

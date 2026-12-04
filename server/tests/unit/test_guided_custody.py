@@ -57,7 +57,10 @@ def deposit(g, a, **changes):
                 message=dict(from_=a.wallet))
     args['message'] = {'from': a.wallet, 'to': ERC3009_DEPOSIT_COLLECTOR_ADDRESS, 'value': 5_000_000,
                        'validAfter': 0, 'validBefore': int(time.time())+300, 'nonce': build_erc3009_deposit_nonce(channel, salt)}
-    return ActionRequests(a.policy).propose_escrow(str(uuid.uuid4()), dict(operation='sign_batch_payment', arguments=args))
+    request = dict(operation='sign_batch_payment', arguments=args)
+    if g._load()['plan']['summary'].get('funding_mode') == 'standalone_funding':
+        request['funding_charge'] = dict(kind='escrow_funding', amount_micro_usdc=1, cumulative_micro_usdc=1)
+    return ActionRequests(a.policy).propose_escrow(str(uuid.uuid4()), request)
 
 
 def test_draft_has_no_authority_and_ready_skip_preserves_guards(guide):
@@ -180,6 +183,11 @@ def test_expired_unsigned_funding_keeps_id_for_new_review(guide, monkeypatch):
 def test_first_tool_approval_waits_without_submission_and_expiry_preserves_signing_history(guide, monkeypatch, signing_started):
     g, a = guide
     plan = start(g, 5_000_000)
+    # Existing saved plans keep their historical behavior after a code update.
+    saved = g._load()
+    saved['plan']['summary']['funding_mode'] = 'first_paid_tool'
+    g._save(saved)
+    plan = saved['plan']
     assert plan['summary']['funding_mode'] == 'first_paid_tool'
     record = deposit(g, a)
     g.report(plan['id'], 'prepared', record['identifier'])

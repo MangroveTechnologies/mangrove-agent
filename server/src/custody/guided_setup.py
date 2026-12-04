@@ -289,7 +289,8 @@ class GuidedSetup:
                    'receiver_authorizer': str(service['receiver_authorizer']).lower(),
                    'used_micro_usd': limits['used_micro_usd'], 'remaining_micro_usd': total-limits['used_micro_usd'],
                    'max_payment_micro_usd': per_payment, 'funding_micro_usd': funding,
-                   'funding_mode': 'first_paid_tool',
+                   'funding_mode': 'standalone_funding',
+                   'funding_charge_micro_usdc': 1 if funding else 0,
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
         return summary, enrollment
 
@@ -461,6 +462,9 @@ class GuidedSetup:
             args = review['request']['arguments']
             config = args['channel_config']
             summary = plan['summary']
+            fee = review['request'].get('funding_charge')
+            if (summary.get('funding_mode') == 'standalone_funding') != (fee is not None):
+                raise ReviewRefused('DEPOSIT_REVIEW_TERMS_INVALID', 'Funding price differs from saved setup')
             try:
                 comparisons = [
                     ('WALLET', args['wallet_address'].lower(), summary['wallet_address']),

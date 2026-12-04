@@ -49,7 +49,7 @@ def test_allowance_preserves_used_amount_and_does_not_offer_per_payment_edit():
 def test_unverified_balances_are_unavailable_even_if_stale_numbers_exist(state):
     text = funding_summary({'balance': {'state': state, 'wallet_micro_usd': 0, 'escrow_onchain_micro_usd': 1_000_000}})
     assert text.count('Unavailable') == 2
-    assert '0 USDC' not in text and '1 USDC' not in text
+    assert 'Selected wallet balance: 0 USDC' not in text and 'Unclaimed escrow on chain: 1 USDC' not in text
 
 
 def test_onchain_escrow_is_not_presented_as_available_tool_credit():

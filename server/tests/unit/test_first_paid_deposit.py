@@ -184,12 +184,12 @@ def test_expired_unsigned_review_renewal_requires_custody_evidence(storage, term
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    original = service.prepare_deposit(amount_usdc='6')
+    original = service.prepare_deposit(amount_usdc='6', funding_mode='first_paid_tool')
     deadline = original['approvalRequest']['arguments']['message']['validBefore']
     monkeypatch.setattr(service.time, 'time', lambda: deadline + 1)
     monkeypatch.setattr(service, 'deposit_approval_status', lambda _: {'signing_started': signing_started})
     if signing_started is False:
-        renewed = service.prepare_deposit(amount_usdc='6')
+        renewed = service.prepare_deposit(amount_usdc='6', funding_mode='first_paid_tool')
         assert renewed['depositId'] == original['depositId']
         new_args = renewed['approvalRequest']['arguments']
         old_args = original['approvalRequest']['arguments']
@@ -199,7 +199,7 @@ def test_expired_unsigned_review_renewal_requires_custody_evidence(storage, term
         assert new_args['deposit_salt'] == old_args['deposit_salt']
     else:
         with pytest.raises(ChannelUnavailable, match='may have been signed'):
-            service.prepare_deposit(amount_usdc='6')
+            service.prepare_deposit(amount_usdc='6', funding_mode='first_paid_tool')
         with spend_service._budget_transaction() as conn:
             record = payment_operations.unseal(conn.execute('SELECT request FROM x402_batch_deposits WHERE id=?',
                 (original['depositId'],)).fetchone()[0])

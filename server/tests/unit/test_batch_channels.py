@@ -143,7 +143,7 @@ def test_prepare_reuses_existing_funds_instead_of_depositing(storage, terms, mon
     monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    assert service.prepare_deposit() == {'state': 'ready', 'channelId': terms[2]['channelId'], 'availableAmount': '4670000'}
+    assert service.prepare_deposit(funding_mode=None) == {'state': 'ready', 'channelId': terms[2]['channelId'], 'availableAmount': '4670000'}
     with spend_service._budget_transaction() as conn:
         assert conn.execute('SELECT count(*) FROM x402_batch_deposits').fetchone()[0] == 0
 
@@ -155,7 +155,7 @@ def test_lost_server_state_with_existing_chain_money_does_not_deposit(storage, t
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     with pytest.raises(ChannelUnavailable, match='Existing on-chain escrow'):
-        service.prepare_deposit()
+        service.prepare_deposit(funding_mode=None)
 
 
 def test_failed_status_lookup_never_becomes_deposit_permission(storage, monkeypatch):
@@ -166,7 +166,7 @@ def test_failed_status_lookup_never_becomes_deposit_permission(storage, monkeypa
     monkeypatch.setattr(service, 'status', fail)
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: pytest.fail('Deposit terms requested after failed status'))
     with pytest.raises(ChannelUnavailable):
-        service.prepare_deposit()
+        service.prepare_deposit(funding_mode=None)
 
 
 @pytest.mark.parametrize('custody_state,exact,expected', [
@@ -181,7 +181,7 @@ def test_cancellation_requires_exact_custody_tombstone(storage, terms, monkeypat
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    prepared = service.prepare_deposit(amount_usdc='10')
+    prepared = service.prepare_deposit(funding_mode=None, amount_usdc='10')
     monkeypatch.setattr(runtime, '_active', False)
     monkeypatch.setattr(client, 'configured', lambda: True)
     monkeypatch.setattr(client, 'call', lambda *_: {'state': custody_state,
@@ -195,7 +195,7 @@ def test_cancellation_requires_exact_custody_tombstone(storage, terms, monkeypat
         # A late submission cannot sign or revive the canceled operation.
         monkeypatch.setattr(service.wallet_manager, 'sign_batch_payment', lambda **_: pytest.fail('must not sign'))
         assert service.submit_deposit(prepared['depositId'])['state'] == 'cancelled'
-        replacement = service.prepare_deposit(amount_usdc='6')
+        replacement = service.prepare_deposit(funding_mode=None, amount_usdc='6')
         assert replacement['depositId'] != prepared['depositId']
         assert replacement['approvalRequest']['arguments']['message']['value'] == 6_000_000
 
@@ -207,13 +207,13 @@ def test_deposit_preparation_survives_restart_without_new_nonce(storage, terms, 
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    first = service.prepare_deposit(amount_usdc=chosen)
+    first = service.prepare_deposit(funding_mode=None, amount_usdc=chosen)
     sqlite.reset_connection()
-    second = service.prepare_deposit()
+    second = service.prepare_deposit(funding_mode=None)
     assert first == second
     assert first['approvalRequest']['arguments']['message']['value'] == expected
     with pytest.raises(ChannelUnavailable, match='original amount'):
-        service.prepare_deposit(amount_usdc='21')
+        service.prepare_deposit(funding_mode=None, amount_usdc='21')
     with pytest.raises(ChannelUnavailable, match='pending escrow deposit'):
         storage.acquire(terms[2]['channelId'], 'operation', '0')
 
@@ -224,7 +224,7 @@ def test_invalid_deposit_amount_is_rejected_before_any_lookup(monkeypatch, value
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: pytest.fail('Invalid amount reached wallet lookup'))
     with pytest.raises(ChannelUnavailable):
-        service.prepare_deposit(amount_usdc=value)
+        service.prepare_deposit(funding_mode=None, amount_usdc=value)
 
 
 def test_deposit_respects_server_minimum(storage, terms, monkeypatch):
@@ -235,22 +235,22 @@ def test_deposit_respects_server_minimum(storage, terms, monkeypatch):
         {'extra': {'minDeposit': '10000000'}}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     with pytest.raises(ChannelUnavailable, match='server minimum'):
-        service.prepare_deposit(amount_usdc='5')
-    result = service.prepare_deposit(amount_usdc='10')
+        service.prepare_deposit(funding_mode=None, amount_usdc='5')
+    result = service.prepare_deposit(funding_mode=None, amount_usdc='10')
     assert result['approvalRequest']['arguments']['message']['value'] == 10000000
 
 
-def test_zero_price_deposit_requires_official_terms(monkeypatch, terms):
+def test_explicit_funding_price_requires_official_terms(monkeypatch, terms):
     from src.services import batch_payment_service as service
-    body = {'x402Version': 2, 'accepts': [{'scheme': 'batch-settlement', 'network': terms[0], 'amount': '0',
+    body = {'x402Version': 2, 'accepts': [{'scheme': 'batch-settlement', 'network': terms[0], 'amount': '1',
         'asset': terms[1]['token'], 'payTo': terms[1]['receiver'], 'maxTimeoutSeconds': 600,
-        'extra': {'receiverAuthorizer': terms[1]['receiverAuthorizer'], 'withdrawDelay': 86400, 'minDeposit': '5000000'}}]}
+        'extra': {'receiverAuthorizer': terms[1]['receiverAuthorizer'], 'withdrawDelay': 86400, 'minDeposit': '5000000', 'fundingMode': 'standalone_funding', 'fundingCharge': '1'}}]}
     monkeypatch.setattr(service, 'request', lambda *_: (402, body))
     _req, config, key = service._deposit_terms(terms[1]['payer'], terms[0])
     assert key == terms[2]['channelId']
     assert config == terms[1]
     body['accepts'][0]['amount'] = '1000'
-    with pytest.raises(ChannelUnavailable, match='must not charge'):
+    with pytest.raises(ChannelUnavailable, match='explicit'):
         service._deposit_terms(terms[1]['payer'], terms[0])
 
 
@@ -370,7 +370,7 @@ def test_exhausted_ready_channel_can_be_topped_up(storage, terms, monkeypatch):
     monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '5000000', 'withdrawRequestedAt': 0})
-    prepared = service.prepare_deposit(top_up=True)
+    prepared = service.prepare_deposit(funding_mode=None, top_up=True)
     assert prepared['state'] == 'approval_required'
     assert prepared['approvalRequest']['arguments']['message']['value'] == 5000000
 
@@ -491,7 +491,7 @@ def test_expire_deposit_requires_finalized_expiry_and_unused_nonce(storage, term
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    prepared = service.prepare_deposit()
+    prepared = service.prepare_deposit(funding_mode=None)
     proof = {'timestamp': int(time.time()), 'consumed': False}
     class RPC:
         def __init__(self, _url): pass
@@ -581,7 +581,7 @@ def test_deposit_review_status_binds_exact_persisted_request(storage, terms, mon
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    prepared = service.prepare_deposit(amount_usdc='5')
+    prepared = service.prepare_deposit(funding_mode=None, amount_usdc='5')
     sqlite.reset_connection()
     def review(method, arguments):
         assert method == 'escrow_review_status'

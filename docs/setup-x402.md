@@ -73,7 +73,8 @@ Continue in that app to:
 2. Display/save its backup and separately confirm it.
 3. Review the exact spending permission. It becomes active only after custody
    verifies MangroveAI's acknowledgment.
-4. Optionally prepare escrow funding and separately approve the exact deposit.
+4. Optionally prepare escrow funding and separately approve the exact deposit
+   plus its disclosed 0.000001-USDC funding charge, taken within the deposit.
 5. Inspect verified completion and current wallet status.
 
 The terminal offers **Observe wallet setup** or **Finish later**. Observation uses

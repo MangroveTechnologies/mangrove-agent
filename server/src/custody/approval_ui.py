@@ -69,7 +69,8 @@ def allocation_summary(snapshot):
         return 'Allocation accounting unavailable. Update the protected service before allocating more funds.'
     labels = [
         ('Total approved allowance', 'total_micro_usd'),
-        ('Actually spent on tools', 'actual_spent_micro_usd'),
+        ('Actually spent on tools', 'tool_spent_micro_usd' if 'tool_spent_micro_usd' in allocation else 'actual_spent_micro_usd'),
+        ('Funding charges', 'funding_charges_micro_usd'),
         ('Remaining allocated escrow', 'escrow_allocation_micro_usd'),
         ('Pending deposit allocation', 'pending_deposit_micro_usd'),
         ('Direct-payment authorization holds', 'direct_exposure_micro_usd'),
@@ -116,6 +117,7 @@ def funding_summary(snapshot, *, include_balances=True):
         '', 'Use Refresh balance after adding funds. Use USDC on the network shown above.',
         'Unclaimed escrow is not a promise of available tool credit; pending charges may still use it.',
         'Funding moves USDC into escrow only after your separate approval.',
+        'New standalone funding includes a separately disclosed 0.000001 USDC charge within the deposit.',
         'The deposit must fit within your unallocated allowance and all existing custody limits.',
         'Minimum new deposit: 5 USDC. Enter 0 for no new deposit; batch payments require existing escrow credit.',
         '', 'Escrow holds USDC for batch payments. Request unused funds back after outstanding charges settle. '
@@ -139,6 +141,9 @@ def guided_review_summary(plan, *, include_next_steps=True):
         'Requested deposit: ' + amount(terms['funding_micro_usd']),
         'Withdrawal waiting period: ' + str(terms['withdraw_delay_seconds']) + ' seconds',
     ]
+    if terms.get('funding_mode') == 'standalone_funding' and terms['funding_micro_usd']:
+        lines += ['Funding charge: 0.000001 USDC, taken from the deposited allocation after confirmed funding.',
+                  'Tool spending remains separate. Exact deposit and charge approval follows allowance approval.']
     if terms.get('funding_mode') == 'first_paid_tool' and terms['funding_micro_usd']:
         lines += ['Funding accompanies your first paid tool call after separate deposit approval.',
                   'The tool charge uses this allowance and stays within your per-payment limit.']
@@ -246,6 +251,10 @@ def escrow_summary(request):
     config = args['channel_config']
     return '\n'.join([
         'Deposit amount: ' + amount(message['value']),
+        *(['Funding charge: 0.000001 USDC within this deposit; billed once after confirmed funding.',
+           'Tool charge: 0 USDC. Remaining allocation after funding charge: ' + amount(message['value'] - 1),
+           'Cumulative payment authorization: ' + amount(request['funding_charge']['cumulative_micro_usdc'])]
+          if 'funding_charge' in request else []),
         'From wallet: ' + args['wallet_address'],
         'Network: ' + {84532: 'Base Sepolia (test funds)', 8453: 'Base Mainnet (real funds)'}.get(args['domain']['chainId'], str(args['domain']['chainId'])),
         'Deposit contract: ' + message['to'],
@@ -353,14 +362,8 @@ class HumanApprovals:
 
     @staticmethod
     def _validate_escrow(request):
-        if not isinstance(request, dict) or set(request) != {'operation', 'arguments'}:
-            raise ValueError('Expected a complete escrow request')
-        if request['operation'] != 'sign_batch_payment' or not isinstance(request['arguments'], dict):
-            raise ValueError('Only a separate escrow deposit can be approved here')
-        if request['arguments'].get('primary_type') != 'ReceiveWithAuthorization':
-            raise ValueError('Expected an exact escrow deposit')
-        from src.custody.batch import validate
-        validate(**request['arguments'])
+        from src.custody.batch import validate_escrow_request
+        validate_escrow_request(request)
 
     def approve_escrow(self, reviewed: ReviewedEscrow):
         runtime.require()
@@ -368,14 +371,16 @@ class HumanApprovals:
         if digest(request) != reviewed.revision:
             raise ValueError('Escrow terms changed')
         self._validate_escrow(request)
+        from src.custody.batch import validate_funding_charge
+        validate_funding_charge(self.policy, request)
         # Existing signer still checks independent policy, nonce, exact terms,
         # backup, limits and approval age before releasing a deposit signature.
         with self.policy.db:
             self.policy.db.execute('INSERT OR REPLACE INTO approvals VALUES(?,?)',
-                                   (reviewed.revision, int(time.time())))
+                                   (digest({'operation': request['operation'], 'arguments': request['arguments']}), int(time.time())))
             self.policy.db.execute('INSERT INTO human_action_events VALUES(?,?,?,?,?,?)',
                                    (str(uuid.uuid4()), str(uuid.uuid5(uuid.NAMESPACE_URL, 'mangrove-escrow:' + reviewed.revision)), int(time.time()), 'escrow_deposit',
-                                    'approved', canonical({'request_digest': reviewed.revision})))
+                                    'approved', canonical({'request_digest': reviewed.revision, **({'funding_charge': request['funding_charge']} if 'funding_charge' in request else {})})))
         return reviewed.revision
 
 

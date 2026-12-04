@@ -30,6 +30,8 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS allowance_charge_watermarks (
             channel_id TEXT PRIMARY KEY, charged TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS allowance_migration_unknown (replay_key TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS allowance_funding_watermarks (
+            channel_id TEXT PRIMARY KEY, charged TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS allowance_observed_channels (
             channel_id TEXT PRIMARY KEY, amount TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS allowance_confirmations (
@@ -286,6 +288,12 @@ class Allocation:
                 if not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]*', value) or len(value) > 39:
                     raise ValueError('Invalid accounting amount')
             charged = int(channel['chargedCumulativeAmount'])
+            fee, tools = charge_parts(channel)
+            old_fee = self.db.execute('SELECT charged FROM allowance_funding_watermarks WHERE channel_id=?', (key,)).fetchone()
+            old_total = self.db.execute('SELECT charged FROM allowance_charge_watermarks WHERE channel_id=?', (key,)).fetchone()
+            previous_fee = int(old_fee[0]) if old_fee else 0
+            if fee < previous_fee or (old_total and tools < int(old_total[0]) - previous_fee):
+                raise ValueError('Accounting charge category watermark moved backwards')
             old = self.db.execute('SELECT charged FROM allowance_charge_watermarks WHERE channel_id=?', (key,)).fetchone()
             if old and charged < int(old[0]):
                 raise ValueError('Accounting charge watermark moved backwards')
@@ -305,6 +313,8 @@ class Allocation:
             unexplained = max(0, max(int(channel['balance']), int(channel['chargedCumulativeAmount'])) - known)
             observed = max(unexplained, int(old[0]) if old else 0)
             self.db.execute('INSERT INTO allowance_observed_channels VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET amount=excluded.amount', (identifier, str(observed)))
+            self.db.execute('INSERT INTO allowance_funding_watermarks VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET charged=excluded.charged',
+                            (identifier, str(charge_parts(channel)[0])))
             self.db.execute('INSERT INTO allowance_charge_watermarks VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET charged=excluded.charged',
                             (channel['channelId'].lower(), channel['chargedCumulativeAmount']))
         self.db.execute('UPDATE allowance_accounting SET challenge=NULL,body=? WHERE id=1', (canonical(body),))
@@ -380,6 +390,8 @@ class Allocation:
         observed_channels = {item['channelId'].lower() for item in body['channels']} if fresh else set()
         if parts['direct'] or parts['external'] or not required_channels <= observed_channels:
             actual = None  # Batch evidence does not account for direct payments.
+        funding_charges = sum(charge_parts(item)[0] for item in body['channels']) if actual is not None else None
+        tool_spent = actual - funding_charges if actual is not None else None
         escrow = max(0, parts['confirmed'] - actual) if actual is not None and actual <= parts['confirmed'] else None
         state = 'verified' if escrow is not None else 'accounting_unavailable'
         if parts['committed'] > total:
@@ -389,5 +401,22 @@ class Allocation:
                     pending_deposit_micro_usd=parts['pending'], escrow_allocation_micro_usd=escrow,
                     direct_exposure_micro_usd=parts['direct'], actual_spent_micro_usd=actual,
                     exposure_hold_micro_usd=parts['legacy'] + parts['uncovered'] + parts['external'],
-                    reserved_micro_usd=reserved, gross_charges_micro_usd=actual, refunds_micro_usd=None,
+                    reserved_micro_usd=reserved, gross_charges_micro_usd=actual,
+                    tool_spent_micro_usd=tool_spent, funding_charges_micro_usd=funding_charges, refunds_micro_usd=None,
                     accounting_checked_at=body['issued_at'] if body else None)
+
+
+def charge_parts(channel):
+    """Historical snapshots contain only tool charges; new snapshots bind both categories."""
+    total = int(channel['chargedCumulativeAmount'])
+    fields = ('fundingChargedCumulativeAmount', 'toolChargedCumulativeAmount')
+    if not any(field in channel for field in fields):
+        return 0, total
+    for field in fields:
+        value = channel.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]*', value) or len(value) > 39:
+            raise ValueError('Invalid charge-category accounting')
+    fee, tools = (int(channel[field]) for field in fields)
+    if fee + tools != total:
+        raise ValueError('Funding and tool charges do not match total billing')
+    return fee, tools

@@ -222,6 +222,20 @@ def _progress_locked():
             _sync_accounting(snapshot, batch)
         if (plan.get('state') == 'needs_review'
                 and plan.get('error_code') == 'SUBMISSION_UNCERTAIN' and plan.get('deposit_id')):
+            if (plan.get('summary') or {}).get('funding_mode') == batch.STANDALONE_FUNDING:
+                now = time.monotonic()
+                deposit = plan['deposit_id']
+                if _FUNDING_OBSERVATION['deposit'] != deposit or now >= _FUNDING_OBSERVATION['after']:
+                    _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
+                    try:
+                        observed = batch.observe_deposit(deposit)
+                        if observed.get('state') == 'confirmed':
+                            _report(plan, 'confirmed', deposit_id=deposit, transaction=observed['transaction'])
+                            return status()
+                    except Exception:
+                        # Read-only recovery cannot justify releasing exposure.
+                        # The independently verified expiry job remains available.
+                        logging.getLogger(__name__).warning('Original funding observation unavailable; commitments retained')
             from src.services.deposit_expiry_recovery import recover
             recover(plan, _report)
             return status()
@@ -235,7 +249,9 @@ def _progress_locked():
                 return snapshot  # Custody verifies reuse of existing escrow itself.
             exact = f'{funding // 1_000_000}.{funding % 1_000_000:06d}'
             failure_code = 'PREPARATION_UNAVAILABLE'
-            funding_mode = 'first_paid_tool' if (plan.get('summary') or {}).get('funding_mode') == 'first_paid_tool' else None
+            funding_mode = (plan.get('summary') or {}).get('funding_mode')
+            if funding_mode not in {None, 'first_paid_tool', batch.STANDALONE_FUNDING}:
+                return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
             prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode)
             deposit = prepared.get('depositId')
             if (not isinstance(deposit, str)
@@ -275,6 +291,11 @@ def _progress_locked():
                 # Persist the recovery phase before signing/submission, including
                 # a crash before the service receives this first submission.
                 _report(plan, 'submitted', deposit_id=deposit)
+            if (plan.get('summary') or {}).get('funding_mode') == batch.STANDALONE_FUNDING:
+                now = time.monotonic()
+                if _FUNDING_OBSERVATION['deposit'] == deposit and now < _FUNDING_OBSERVATION['after']:
+                    return snapshot
+                _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
             result = batch.submit_deposit(deposit)
             phase = result.get('state')
             if phase in {'submitted', 'confirmed', 'expired'}:
