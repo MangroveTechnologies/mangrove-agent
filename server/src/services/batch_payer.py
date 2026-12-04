@@ -1,7 +1,7 @@
 """Official voucher client with durable admission and guarded custody signing.
 
-Deposits are an independently authorized onboarding operation. A tool challenge
-never triggers an automatic deposit, and unknown outcomes retain their exposure.
+Deposits require independent exact approval before a tool can use them. A tool
+challenge never prepares or approves funding; unknown outcomes retain exposure.
 """
 from __future__ import annotations
 
@@ -26,10 +26,12 @@ def is_mangrove_resource(resource):
 
 
 class VoucherSigner:
-    def __init__(self, parent, config, operation_id, context, requested, requirements):
+    def __init__(self, parent, config, operation_id, context, requested, requirements, funding=None):
         self.parent, self.config, self.operation_id = parent, config, operation_id
         self.context, self.requested = context, requested
         self.requirements = requirements
+        self.funding = funding
+        self.deposit_signature = None
 
     @property
     def address(self):
@@ -50,10 +52,13 @@ class VoucherSigner:
                                                     for k, v in message.items()}},
                     'accepted': self.requirements.model_dump(by_alias=True, mode='json'),
                     'transport': getattr(self.parent, '_transport_kind', 'http')}
+        if self.funding:
+            prepared['funding'] = {name: self.funding[name] for name in ('id', 'arguments')}
         encrypted = payment_operations.seal(prepared)
 
         def record(conn, reservation):
-            ClientChannelStorage().acquire_in_transaction(conn, key, self.operation_id, str(self.requested), self.context)
+            ClientChannelStorage().acquire_in_transaction(conn, key, self.operation_id, str(self.requested),
+                                                         self.context, self.funding)
             conn.execute('INSERT INTO x402_batch_authorizations(operation_id,channel_id,reservation_id,base_cumulative,'
                          'requested_amount,signed_ceiling,prepared,state,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
                          (self.operation_id, key, reservation, str(base), str(self.requested), str(ceiling),
@@ -67,8 +72,16 @@ class VoucherSigner:
         # original operation is recovered; do not guess that nothing was signed.
         from src.custody.client import CustodyRefused
         try:
+            if self.funding:
+                # Both original requests were journaled before either signature.
+                # The deposit signer independently enforces its exact approval.
+                self.deposit_signature = wallet_manager.sign_batch_payment(**self.funding['arguments'])
             signature = wallet_manager.sign_batch_payment(**args)
         except CustodyRefused:
+            if self.funding:
+                # A deposit may already be signed. Keep the linked operation
+                # and every hold until authoritative recovery resolves it.
+                raise
             def refused(conn):
                 conn.execute("UPDATE x402_batch_authorizations SET state='refused',updated_at=? WHERE operation_id=?",
                              (spend_service._now(), self.operation_id))
@@ -109,14 +122,31 @@ class GuardedBatchScheme(BatchSettlementEvmScheme):
         recover_channel_operation(key)
         inventory = batch_payment_service.status()
         current = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
-        if not current or current.get('state') != 'ready' or current.get('canAuthorize') is not True:
-            raise ChannelUnavailable('A ready funded channel is required. No deposit was made.')
         operation_id = payment_operations.current_operation.get()
+        with spend_service._budget_transaction() as conn:
+            pending_deposit = conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? "
+                "AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
+        funding = None
+        if pending_deposit:
+            funding = batch_payment_service.funding_for_tool(key, config.to_dict(), requirements, operation_id, current)
+        elif not current or current.get('state') != 'ready' or current.get('canAuthorize') is not True:
+            raise ChannelUnavailable('A ready funded channel is required. No deposit was made.')
         context = self._storage.get(key)
         if context is None:
             raise ChannelUnavailable("Channel metadata is missing.")
-        self._voucher_signer = VoucherSigner(self.parent, config.to_dict(), operation_id, context, amount(requirements.amount), requirements)
+        self._voucher_signer = VoucherSigner(self.parent, config.to_dict(), operation_id, context,
+                                            amount(requirements.amount), requirements, funding)
         try:
+            if funding:
+                # Use the SDK's real-request voucher builder, but never its
+                # automatic deposit authorizer (which would choose new terms).
+                ceiling = amount(context.charged_cumulative_amount) + amount(requirements.amount)
+                voucher = self._create_voucher_payload(key, str(ceiling), str(requirements.network), config)
+                payload = batch_payment_service.funded_payload(config.to_dict(), key, ceiling,
+                    bytes.fromhex(voucher['voucher']['signature'].removeprefix('0x')), funding,
+                    self._voucher_signer.deposit_signature)
+                batch_payment_service.save_funded_payload(funding, payload, operation_id)
+                return payload
             return super().create_payment_payload(requirements, extensions)
         except Exception:
             with spend_service._budget_transaction() as conn:
@@ -138,6 +168,8 @@ def restore_prepared_proof(operation_id):
         return
     prepared = payment_operations.unseal(row['prepared'])
     args = prepared['arguments']
+    funding = prepared.get('funding')
+    deposit_signature = wallet_manager.sign_batch_payment(**funding['arguments']) if funding else None
     signature = wallet_manager.sign_batch_payment(**args)  # Protected journal returns exact prior signature.
     storage = ClientChannelStorage()
     context = storage.get(row['channel_id'])
@@ -151,6 +183,10 @@ def restore_prepared_proof(operation_id):
     payload = {'x402Version': 2, 'accepted': prepared['accepted'], 'payload': {
         'type': 'voucher', 'channelConfig': args['channel_config'], 'voucher': {
             'channelId': row['channel_id'], 'maxClaimableAmount': str(ceiling), 'signature': '0x' + signature.hex()}}}
+    if funding:
+        payload['payload'] = batch_payment_service.funded_payload(args['channel_config'], row['channel_id'],
+            ceiling, signature, funding, deposit_signature)
+        batch_payment_service.save_funded_payload(funding, payload['payload'], operation_id)
     identity = payment_operations.identity_headers(operation_id)
     recovery = {'idempotency': 'v1', 'headers': {**identity, 'X-Payment-Operation-Id': operation_id,
         'PAYMENT-SIGNATURE': base64.b64encode(json.dumps(payload, separators=(',', ':')).encode()).decode()}}
@@ -161,7 +197,7 @@ def restore_prepared_proof(operation_id):
     payment_operations.save_headers(operation_id, recovery)
 
 
-def recover_channel_operation(key):
+def recover_channel_operation(key, operation_id=None):
     """Recover a prior accepted job before admitting another channel payment."""
     from dataclasses import asdict
 
@@ -169,9 +205,9 @@ def recover_channel_operation(key):
 
     with spend_service._budget_transaction() as conn:
         row = conn.execute('SELECT pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
-    if not row or not row['pending_operation']:
+    if not row or not (operation_id or row['pending_operation']):
         return
-    oid = row['pending_operation']
+    oid = operation_id or row['pending_operation']
     identity = payment_operations.identity_headers(oid)
     code, recovered = batch_payment_service.request('GET', 'operation-status', params={'operation_id': oid},
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
@@ -198,6 +234,28 @@ def recover_channel_operation(key):
             payment_scheme='batch-settlement', payment_state=x402_payer.settlement_payment_state(receipt))
         import json
         payment_operations.complete(oid, json.loads(json.dumps(asdict(value), default=lambda v: v.model_dump(by_alias=True))))
+
+
+def funded_replay_ready(operation_id):
+    """Poll first-tool funding before permitting the original immutable POST.
+
+    Unknown/confirming outcomes never cause another submission. The server's
+    explicit funded state is its finalized deposit barrier; prepared means its
+    durable one-shot submission barrier has not yet been crossed. An explicit
+    authoritative not_found permits recovery of a crash before the first POST;
+    authentication failures and unavailable status never mean not_found.
+    """
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT prepared FROM x402_batch_authorizations WHERE operation_id=?',
+                           (operation_id,)).fetchone()
+    if not row or not payment_operations.unseal(row['prepared']).get('funding'):
+        return True
+    identity = payment_operations.identity_headers(operation_id)
+    code, result = batch_payment_service.request('GET', 'operation-status',
+        params={'operation_id': operation_id},
+        headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
+    return (code == 200 and result.get('state') in {'funding_prepared', 'funded'}
+            or code == 404 and result.get('state') == 'not_found')
 
 
 def pending_authorization(*, operation_id=None, reservation_ids=None):
@@ -239,11 +297,18 @@ def accept_receipt(receipt, *, reservation_ids=None, operation_id=None, payer=No
                 or (payer and payer.lower() != row['wallet_address'].lower()) or (network and network != row['network'])):
             return None
         state = extra.get('channelState')
-        if not isinstance(state, dict) or state.get('channelId', '').lower() != row['channel_id']:
+        refused = (state is None and extra.get('verificationState') == 'refused'
+                   and extra.get('depositState') == 'unconfirmed' and not receipt.get('transaction')
+                   and bool(payment_operations.unseal(row['prepared']).get('funding')))
+        if not refused and (not isinstance(state, dict) or state.get('channelId', '').lower() != row['channel_id']):
             return None
         try:
             charged = amount(extra['chargedAmount'])
-            cumulative = amount(state['chargedCumulativeAmount'])
+            if refused and charged != 0:
+                return None
+            # This authenticated refusal says the original tool never ran. It
+            # supplies no new channel accounting; preserve the saved baseline.
+            cumulative = int(row['base_cumulative']) if refused else amount(state['chargedCumulativeAmount'])
             if charged > int(row['requested_amount']) or cumulative != int(row['base_cumulative']) + charged:
                 return None
             if row['state'] == 'complete' and int(row['charged_amount']) != charged:

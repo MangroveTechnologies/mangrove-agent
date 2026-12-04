@@ -44,6 +44,8 @@ def recovery_feedback(snapshot):
         return 'Waiting for the server to acknowledge the original spending approval.'
     if state == 'funding_review':
         return 'The original deposit is ready for separate review below.'
+    if state == 'funding_queued':
+        return 'The exact deposit is approved for the first paid tool call. Approval alone does not move funds; funding status updates separately.'
     return 'Setup status refreshed. Review the current state before continuing.'
 
 
@@ -137,6 +139,9 @@ def guided_review_summary(plan, *, include_next_steps=True):
         'Requested deposit: ' + amount(terms['funding_micro_usd']),
         'Withdrawal waiting period: ' + str(terms['withdraw_delay_seconds']) + ' seconds',
     ]
+    if terms.get('funding_mode') == 'first_paid_tool' and terms['funding_micro_usd']:
+        lines += ['Funding accompanies your first paid tool call after separate deposit approval.',
+                  'The tool charge uses this allowance and stays within your per-payment limit.']
     if include_next_steps:
         state = plan.get('state', 'draft')
         if state == 'draft':
@@ -144,7 +149,7 @@ def guided_review_summary(plan, *, include_next_steps=True):
                       'If funding is requested, review and approve the exact deposit separately before submission.']
         elif state == 'permissions_pending':
             lines += ['', 'Your allowance decision is recorded. Waiting for verified server acknowledgment; do not approve it again.']
-        elif state in {'funding_requested', 'funding_review', 'funding_submitting', 'needs_review'}:
+        elif state in {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'needs_review'}:
             lines += ['', 'These are the saved terms. Changing an input cannot change this pending request.',
                       'Recover the original request, or cancel only when custody verifies it has not been approved or signed.']
     lines += ['Previous spending and existing payment checks remain in force.']
@@ -1124,6 +1129,10 @@ def open_screen(controller):
         if not request or request['state'] != 'pending':
             return
         exact = escrow_summary(request['request'])
+        if plan['summary'].get('funding_mode') == 'first_paid_tool':
+            exact += ('\n\nThis deposit will accompany the first paid tool call. '
+                      'The tool price must fit your existing payment limits. '
+                      'This approval does not run a tool or move funds immediately.')
         identifier, revision = request['identifier'], request['revision']
         if confirm_review(root, 'Approve this exact deposit', exact,
                           details=json.dumps(request['request'], indent=2, sort_keys=True, ensure_ascii=True),
@@ -1132,7 +1141,7 @@ def open_screen(controller):
                 controller.approve_escrow_request(identifier, revision)
                 return controller.guided_status()
             task(approve_and_status, apply_snapshot,
-                 'Exact funding approval recorded. Waiting for submission and independent chain confirmation.')
+                 'Exact funding approval recorded. The original request and spending limits remain in force.')
 
     def decline_plan_funding():
         plan = (guide['snapshot'] or {}).get('plan')
@@ -1341,6 +1350,15 @@ def open_screen(controller):
                     alternate_button.configure(text='Decline funding', command=decline_plan_funding,
                                                state='disabled' if guide['busy'] else 'normal')
                     alternate_button.grid()
+                back('Back to payment guide', lambda: set_stage('wallet'))
+            elif state == 'funding_queued':
+                show_text(guide_details, 'Your exact deposit is approved for the first paid tool call.\n'
+                          'Approval alone does not move funds or charge a tool. Funding status is checked at most once a minute. The tool price must fit your '
+                          'existing allowance and per-payment limit.\n'
+                          'If the deposit approval expires before use, review the original request again.\n\n'
+                          + guided_review_summary(plan, include_next_steps=False)
+                          + '\n\n' + allocation_summary(snapshot))
+                action('Go to wallet overview', show_dashboard)
                 back('Back to payment guide', lambda: set_stage('wallet'))
             elif state == 'ready':
                 text = ('Your spending permission is active. You chose not to add escrow funds.\n'

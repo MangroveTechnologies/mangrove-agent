@@ -592,7 +592,7 @@ def test_deposit_review_status_binds_exact_persisted_request(storage, terms, mon
         with pytest.raises(ChannelUnavailable, match='exact prepared request'):
             service.deposit_approval_status(prepared['depositId'])
     else:
-        assert service.deposit_approval_status(prepared['depositId']) == {'depositId': prepared['depositId'], 'state': 'approved'}
+        assert service.deposit_approval_status(prepared['depositId']) == {'depositId': prepared['depositId'], 'state': 'approved', 'signing_started': None}
     with pytest.raises(ChannelUnavailable, match='not found'):
         service.deposit_approval_status('missing')
 
@@ -604,7 +604,7 @@ def test_confirmed_deposit_recovers_original_receipt_without_resubmission(storag
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
-    prepared = service.prepare_deposit()
+    prepared = service.prepare_deposit(funding_mode=None)
     identifier = prepared['depositId']
     with spend_service._budget_transaction() as conn:
         conn.execute("UPDATE x402_batch_deposits SET state='confirmed' WHERE id=?", (identifier,))

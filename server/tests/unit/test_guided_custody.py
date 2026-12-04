@@ -5,9 +5,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from src.custody import guided_setup, runtime
-from src.custody.action_requests import ActionRequests
-from src.custody.guided_setup import GuidedSetup
 from x402.mechanisms.evm.batch_settlement.constants import (
     ERC3009_DEPOSIT_COLLECTOR_ADDRESS,
     RECEIVE_AUTHORIZATION_TYPES,
@@ -16,6 +13,9 @@ from x402.mechanisms.evm.batch_settlement.encoding import build_erc3009_deposit_
 from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
 from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
 
+from src.custody import guided_setup, runtime
+from src.custody.action_requests import ActionRequests
+from src.custody.guided_setup import GuidedSetup
 from tests.unit.test_spending_approvals import approvals  # noqa: F401 -- shared synthetic crypto fixture
 
 READ_BALANCES = guided_setup.read_balances
@@ -176,6 +176,34 @@ def test_expired_unsigned_funding_keeps_id_for_new_review(guide, monkeypatch):
     assert resumed['state'] == 'funding_requested' and resumed['deposit_id'] == record['identifier']
 
 
+@pytest.mark.parametrize('signing_started', [False, True])
+def test_first_tool_approval_waits_without_submission_and_expiry_preserves_signing_history(guide, monkeypatch, signing_started):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    assert plan['summary']['funding_mode'] == 'first_paid_tool'
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    ActionRequests(a.policy).mark_escrow(record['identifier'], record['revision'], 'approved')
+    queued = g.status()['plan']
+    assert queued['state'] == 'funding_queued'
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+    if signing_started:
+        replay = a.policy.db.execute('SELECT replay_key FROM allowance_deposits WHERE identifier=?',
+                                     (record['identifier'],)).fetchone()[0]
+        with a.policy.db:
+            a.policy.db.execute('INSERT INTO signatures(replay_key,digest,policy_digest,result) VALUES(?,?,?,NULL)',
+                                (replay, 'synthetic-digest', 'synthetic-policy'))
+    monkeypatch.setattr(time, 'time', lambda: record['request']['arguments']['message']['validBefore'] + 1)
+    review = ActionRequests(a.policy).get_escrow(record['identifier'])
+    assert review['signing_started'] is signing_started
+    assert review['revision'] == record['revision']
+    assert g.status()['plan']['state'] == 'needs_review'
+    resumed = g.retry(plan['id'])['plan']
+    assert resumed['deposit_id'] == record['identifier']
+    assert resumed['state'] == ('funding_submitting' if signing_started else 'funding_requested')
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == int(signing_started)
+
+
 def test_readonly_rpc_refuses_wrong_chain(guide, monkeypatch):
     monkeypatch.setattr(guided_setup, 'PublicChain', lambda _: lambda method, params: '0x1')
     with pytest.raises(ValueError, match='identity'):
@@ -221,6 +249,7 @@ def test_deposit_ceiling_rechecked_after_usage_changes(guide):
 
 def test_public_balance_reads_exact_selected_wallet_and_token(guide, monkeypatch):
     from eth_abi import encode
+
     from src.custody.guided_setup import chain_context
     wallet = guide[1].wallet
     chain, token, _ = chain_context(wallet)

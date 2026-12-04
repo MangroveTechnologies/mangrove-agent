@@ -65,6 +65,36 @@ Fresh signed accounting is required before new guided deposits or direct-payment
 authorizations. During a backend outage, existing recovery identities are retained
 and new allocation fails closed.
 
+## Funding with the first paid tool
+
+New setup plans prepare the exact deposit for the first real paid tool call.
+The human separately approves the total spending allowance and the exact escrow
+deposit. Completing setup in `funding_queued` does not move funds or run a tool.
+The first paid request binds the original approved deposit to one durable tool
+operation. Its SDK voucher authorizes the real quoted tool price within the
+existing per-payment limit; it does not invent a zero-price funding tool.
+
+Custody's existing finalized-chain confirmation requirement remains in force.
+The first tool therefore waits for verified funding before execution. Later tools
+use available escrow. Funding confirmation and tool completion are separate
+durable outcomes: a deposited amount is not itself a billed tool charge.
+
+For example, with an 11-USDC allowance and a separately approved 6-USDC deposit,
+5 USDC remains unallocated. A successful first tool priced at 0.10 USDC leaves
+0.10 spent, 5.90 allocated to escrow and 5 unallocated. A starting wallet balance
+of 20 becomes 14 after funding. The deposit and tool charge are not counted twice.
+
+Approval currently expires ten minutes after preparation. An unused unsigned
+approval requires renewed exact human review; it is never silently extended.
+If signing may have started, the original authorization, operation and holds stay
+in recovery. Existing legacy requests retain their original mode and identity.
+An expired unused deposit does not by itself revoke a separately signed voucher.
+
+Deploy the compatible MangroveAI paid-funding lifecycle through the normal
+migration service before updating custody and the restricted client. The backend
+and client must both understand the intermediate funding states. Offline tests
+do not establish live facilitator acceptance or funded production readiness.
+
 ## Local payment recovery storage
 
 The restricted client needs a separate local encryption key for prepared
@@ -176,7 +206,7 @@ request identity, revision and expiry before accepting a human decision.
    payment mode/limit without resetting usage or periods.
 5. If funding is needed, choose an amount. The prepared exact escrow request
    appears automatically in the human window. Each deposit needs its own review
-   and approval. Interactive setup resumes that same deposit ID after approval;
+   and approval. New plans queue that same deposit ID for the first paid tool;
    rejection, expiry, interruption or unknown outcome never creates a replacement.
    Explicit prepare-only commands do not submit automatically.
 

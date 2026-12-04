@@ -364,7 +364,7 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     reason, correlation = _safe_uncertain_metadata(structured)
     receipt = metadata.get(MCP_PAYMENT_RESPONSE_META_KEY)
     settlement = None
-    if reservations and valid_settlement(receipt, payer=payer, network=get_network()):
+    if reservations and not _batch_receipt(receipt) and valid_settlement(receipt, payer=payer, network=get_network()):
         settlement = {key: receipt[key] for key in ("success", "transaction", "payer", "network")}
     elif reservations:
         from src.services.batch_payer import accept_receipt
@@ -996,6 +996,13 @@ def _translate_payment_error(
     )
 
 
+def _batch_receipt(receipt):
+    # A first-tool receipt can carry the funding transaction. That transaction
+    # proves escrow funding, not collection of the tool's billed amount.
+    return isinstance(receipt, dict) and (receipt.get('scheme') == 'batch-settlement'
+        or isinstance(receipt.get('extra'), dict) and bool({'channelState', 'depositState'} & receipt['extra'].keys()))
+
+
 def decode_settlement(response: httpx.Response, *, payer: str | None = None,
                       network: str | None = None, operation_id: str | None = None) -> dict | None:
     """Return a validated server receipt, or None for an uncertain outcome."""
@@ -1008,7 +1015,7 @@ def decode_settlement(response: httpx.Response, *, payer: str | None = None,
     except (ValueError, RecursionError):
         _log.warning("x402.settlement.undecodable")
         return None
-    if not valid_settlement(decoded, payer=payer, network=network):
+    if _batch_receipt(decoded) or not valid_settlement(decoded, payer=payer, network=network):
         from src.services.batch_payer import accept_receipt
         batch = accept_receipt(decoded, operation_id=operation_id, payer=payer, network=network)
         if batch is not None:

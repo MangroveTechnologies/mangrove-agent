@@ -108,7 +108,7 @@ class ClientChannelStorage:
         with spend_service._budget_transaction() as conn:
             return self.acquire_in_transaction(conn, key, operation_id, request_amount)
 
-    def acquire_in_transaction(self, conn, key, operation_id, request_amount, expected=None):
+    def acquire_in_transaction(self, conn, key, operation_id, request_amount, expected=None, funding=None):
         """Claim admission atomically with budget and the recoverable signing request."""
         key = bytes32(key)
         request_amount = amount(request_amount)
@@ -117,8 +117,22 @@ class ClientChannelStorage:
         row = conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if row is None or row['state'] != 'active' or int(time.time()) - row['observed_at'] > 60:
             raise ChannelUnavailable('Refresh channel status before authorizing another payment.')
-        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone():
-            raise ChannelUnavailable('Finish or reconcile the pending escrow deposit before a paid call.')
+        deposit = conn.execute("SELECT * FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
+        funding_amount = 0
+        if deposit:
+            if (funding is None or funding['id'] != deposit['id'] or deposit['state'] != 'approval_required'
+                    or deposit['payload'] is not None or deposit['request'] != funding['saved_request']):
+                raise ChannelUnavailable('Finish or reconcile the pending escrow deposit before a paid call.')
+            record = payment_operations.unseal(deposit['request'])
+            if (record.get('fundingMode') != 'first_paid_tool'
+                    or record.get('toolOperationId') not in (None, operation_id)
+                    or record['approval']['arguments'] != funding['arguments']):
+                raise ChannelUnavailable('The original deposit cannot be rebound to another tool.')
+            funding_amount = record['approval']['arguments']['message']['value']
+            if type(funding_amount) is not int or funding_amount <= 0 or request_amount <= 0:
+                raise ChannelUnavailable('Funding requires a positive real tool request.')
+        elif funding is not None:
+            raise ChannelUnavailable('Approved deposit is no longer pending.')
         if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending escrow refund before another payment.')
         if row['pending_operation'] and row['pending_operation'] != operation_id:
@@ -128,11 +142,15 @@ class ClientChannelStorage:
                 or context.get('signedMaxClaimable', '0') != (expected.signed_max_claimable or '0')):
             raise ChannelUnavailable('Channel changed while preparing the payment; refresh first.')
         spent = amount(context['chargedCumulativeAmount']) + amount(context.get('reservedAmount', '0'))
-        available = amount(context['balance']) - spent
+        available = amount(context['balance']) + funding_amount - spent
         if request_amount > available:
             raise ChannelUnavailable('Insufficient escrow funds. An authorized top-up is required.')
         conn.execute('UPDATE x402_batch_channels SET pending_operation=?,updated_at=? WHERE channel_id=?',
                      (operation_id, spend_service._now(), key))
+        if funding is not None:
+            record['toolOperationId'] = operation_id
+            conn.execute('UPDATE x402_batch_deposits SET request=?,updated_at=? WHERE id=?',
+                         (payment_operations.seal(record), spend_service._now(), funding['id']))
         return BatchSettlementClientContext.from_dict(context)
     def finish(self, key, operation_id):
         """Release admission only after the original operation has a known outcome."""

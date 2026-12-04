@@ -208,7 +208,10 @@ class GuidedSetup:
         if plan and plan.get('deposit_id'):
             request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
             plan['funding_request'] = request
-            if request['state'] in {'rejected', 'expired', 'cancelled'} and plan['state'] == 'funding_review':
+            if (request['state'] == 'approved' and plan['state'] == 'funding_review'
+                    and plan['summary'].get('funding_mode') == 'first_paid_tool'):
+                plan.update(state='funding_queued', error_code=None)
+            if request['state'] in {'rejected', 'expired', 'cancelled'} and plan['state'] in {'funding_review', 'funding_queued'}:
                 plan.update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED')
         if plan:
             plan['can_cancel'] = self._can_cancel(plan)
@@ -286,6 +289,7 @@ class GuidedSetup:
                    'receiver_authorizer': str(service['receiver_authorizer']).lower(),
                    'used_micro_usd': limits['used_micro_usd'], 'remaining_micro_usd': total-limits['used_micro_usd'],
                    'max_payment_micro_usd': per_payment, 'funding_micro_usd': funding,
+                   'funding_mode': 'first_paid_tool',
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
         return summary, enrollment
 
@@ -396,6 +400,14 @@ class GuidedSetup:
                 return self.status()
         if plan['state'] == 'needs_review' and plan['error_code'] == 'FUNDING_REVIEW_REQUIRED' and plan.get('deposit_id'):
             request = ActionRequests(self.policy).get_escrow(plan['deposit_id'])
+            if (plan['summary'].get('funding_mode') == 'first_paid_tool' and request['state'] == 'expired'
+                    and request.get('signing_started') is False):
+                # Renew only unsigned terms for a new, separate human review.
+                # A lost signing response leaves a journal row and cannot enter
+                # this branch; the original signed request remains recoverable.
+                plan.update(state='funding_requested', error_code=None)
+                self._save(value)
+                return self.status()
             row = self.db.execute('SELECT state FROM escrow_review_requests WHERE identifier=? AND revision=?',
                                   (plan['deposit_id'], request['revision'])).fetchone()
             if row and row[0] == 'approved':

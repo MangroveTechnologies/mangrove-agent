@@ -141,6 +141,48 @@ def test_deposit_and_tool_charge_count_once_with_trusted_actuals(allocation):
     assert a._usage('x402') == 2_000_000
 
 
+@pytest.mark.parametrize('billed', [0, 100_000])
+def test_first_tool_pending_funding_and_real_voucher_share_allocation_with_accounting_guard(allocation, billed, monkeypatch):
+    a, channel, key = allocation
+    # Activate the same fresh-accounting guard as guided enrollment.
+    a.policy._base_settings['enrollment_revision'] = 'synthetic-enrollment'
+    approved = {'wallet_address': channel[0].address.lower(), 'chain_id': 84532,
+                'total_limit_micro_usd': 10_000_000}
+    with a.db:
+        a.db.execute('INSERT INTO spending_requests VALUES(?,?,?,?,?,?,?)',
+                     ('first-tool-fixture', canonical(approved), digest(approved),
+                      digest(a.policy.approval_base_settings), 'active', None, None))
+        a.db.execute('INSERT INTO spending_active VALUES(?,?)',
+                     (channel[0].address.lower() + ':84532', 'first-tool-fixture'))
+    with pytest.raises(ValueError, match='Verified server accounting'):
+        prepare(a, channel)
+    accept(a, channel, empty_receipt(a, channel, key))
+    args, record = prepare(a, channel)
+    sign(a, args)
+    signed_args = voucher(channel, 100_000)
+    a.policy.sign('sign_batch_payment', signed_args,
+                  lambda: test_batch_custody.signed(channel[0], signed_args))
+    pending = a.snapshot()
+    assert pending['pending_deposit_micro_usd'] == 6_000_000
+    assert pending['committed_micro_usd'] == 6_000_000
+    assert pending['unallocated_micro_usd'] == 4_000_000
+    history = a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall()
+    with a.db:
+        a.confirmed(record['identifier'], 100)
+    later = time.time() + 51
+    monkeypatch.setattr(time, 'time', lambda: later)
+    accept(a, channel, receipt(a, channel, key, charged=billed))
+    result = a.snapshot()
+    assert result['state'] == 'verified'
+    assert result['actual_spent_micro_usd'] == billed
+    assert result['escrow_allocation_micro_usd'] == 6_000_000 - billed
+    assert result['unallocated_micro_usd'] == 4_000_000
+    assert result['committed_micro_usd'] == 6_000_000
+    # Failed execution's zero bill does not erase its signed claim authority.
+    assert a._usage('x402') == 100_000
+    assert a.db.execute('SELECT * FROM signatures ORDER BY digest').fetchall() == history
+
+
 def test_direct_payments_cannot_spend_escrow_allocation(allocation):
     a, channel, _ = allocation
     prepare(a, channel)

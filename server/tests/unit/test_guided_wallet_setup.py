@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from src.services import batch_payment_service as batch
 from src.services import guided_wallet_setup as bridge
 
@@ -28,6 +29,7 @@ def guided(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, '_config_path', lambda: config)
     monkeypatch.setattr(bridge, 'status', lambda: copy.deepcopy(snapshot))
     monkeypatch.setattr(bridge, '_ACCOUNTING_RETRY', {'challenge': None, 'attempts': 0, 'after': 0.0})
+    monkeypatch.setattr(bridge, '_FUNDING_OBSERVATION', {'deposit': None, 'after': 0.0})
     monkeypatch.setattr(bridge.wallet_setup, 'status', lambda _: readiness)
     for key in ('X402_PAYER_WALLET', 'X402_SPEND_CAP_USD', 'X402_BATCH_ENABLED'):
         monkeypatch.setattr(bridge.app_config, key, None)
@@ -43,13 +45,83 @@ def guided(monkeypatch, tmp_path):
 def test_exact_human_funding_prepares_but_does_not_submit(guided):
     _, _, config, report, prepare, submit = guided
     bridge.progress()
-    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456')
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode=None)
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared', 'deposit_id': 'deposit-original'})
     submit.assert_not_called()
     saved = json.loads(config.read_text())
     assert saved['unrelated_usage'] == 7 and saved['API_KEYS'] == ['synthetic']
     assert saved['X402_SPEND_CAP_USD'] == 25 and saved['X402_PAYER_WALLET'] == ADDRESS
     assert config.stat().st_mode & 0o777 == 0o600
+
+
+def test_first_paid_tool_funding_prepares_explicit_mode_without_submission(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['summary']['funding_mode'] = 'first_paid_tool'
+    bridge.progress()
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='first_paid_tool')
+    assert report.call_args.args[1]['phase'] == 'prepared'
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize('state', ['funding_review', 'funding_queued', 'funding_submitting'])
+def test_first_paid_tool_setup_only_observes_original_deposit(guided, monkeypatch, state):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['summary']['funding_mode'] = 'first_paid_tool'
+    snapshot['plan'].update(state=state, deposit_id='deposit-original',
+                            funding_request={'identifier': 'deposit-original', 'state': 'approved'})
+    observe = Mock(return_value={'state': 'awaiting_tool'})
+    monkeypatch.setattr(batch, 'observe_deposit', observe, raising=False)
+    bridge.progress()
+    observe.assert_called_once_with('deposit-original')
+    submit.assert_not_called()
+    prepare.assert_not_called()
+    report.assert_not_called()
+
+
+def test_first_paid_tool_confirmation_reports_only_original_deposit(guided, monkeypatch):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['summary']['funding_mode'] = 'first_paid_tool'
+    snapshot['plan'].update(state='funding_queued', deposit_id='deposit-original')
+    transaction = '0x' + '22' * 32
+    monkeypatch.setattr(batch, 'observe_deposit', Mock(return_value={'state': 'confirmed', 'transaction': transaction}), raising=False)
+    bridge.progress()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'confirmed',
+                                                          'deposit_id': 'deposit-original', 'transaction': transaction})
+    submit.assert_not_called()
+    prepare.assert_not_called()
+
+
+def test_first_tool_funding_observation_waits_a_minute_without_releasing_or_submitting(guided, monkeypatch):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan']['summary']['funding_mode'] = 'first_paid_tool'
+    snapshot['plan'].update(state='funding_queued', deposit_id='deposit-original')
+    clock = [100.0]
+    monkeypatch.setattr(bridge.time, 'monotonic', lambda: clock[0])
+    observe = Mock(return_value={'state': 'awaiting_tool'})
+    monkeypatch.setattr(batch, 'observe_deposit', observe)
+    bridge.progress()
+    clock[0] = 159.0
+    bridge.progress()
+    assert observe.call_count == 1
+    clock[0] = 160.0
+    bridge.progress()
+    assert observe.call_count == 2
+    report.assert_not_called()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_setup_can_finish_with_approved_first_tool_funding_without_claiming_it_moved(monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location('queued_funding_cli', Path(__file__).resolve().parents[3] / 'scripts/setup_support.py')
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    monkeypatch.setattr(setup, 'choose', lambda *args: '1')
+    monkeypatch.setattr(setup, 'read_config', lambda: {'X402_BATCH_ENABLED': True})
+    monkeypatch.setattr(setup, 'request', lambda *args, **kwargs: pytest.fail('Approved queued setup must not wait for a tool'))
+    cfg = {}
+    setup.guided_onboard(cfg, {'plan': {'state': 'funding_queued'}, 'settings_synced': True})
+    assert cfg['X402_BATCH_ENABLED'] is True
+    assert 'Approval alone does not move funds' in ' '.join(capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize('state', ['draft', 'permissions_pending'])

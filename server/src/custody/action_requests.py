@@ -61,6 +61,11 @@ class ActionRequests:
         request = json.loads(row[1])
         state = ('expired' if row[2] not in {'cancelled', 'rejected'} and request['arguments']['message']['validBefore'] <= int(time.time()) else row[2])
         result = dict(identifier=identifier, revision=row[0], request=request, state=state)
+        # A journal row with no returned signature still means signing may
+        # have occurred. Never infer safe renewal from a missing client proof.
+        result['signing_started'] = self.db.execute(
+            'SELECT 1 FROM signatures s JOIN allowance_deposits d ON s.replay_key=d.replay_key '
+            'WHERE d.identifier=?', (identifier,)).fetchone() is not None
         if state == 'rejected' and self.db.execute("SELECT 1 FROM allowance_deposits WHERE identifier=? AND state='cancelled'", (identifier,)).fetchone():
             result['cancellation_proven'] = True
         return result

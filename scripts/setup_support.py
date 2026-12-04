@@ -1041,9 +1041,12 @@ def guided_onboard(cfg, snapshot):
         if state != previous:
             flow_text('Wallet setup: ' + state.replace('_', ' '))
             previous = state
-        if state == 'ready' and snapshot.get('settings_synced') is True:
+        if state in {'ready', 'funding_queued'} and snapshot.get('settings_synced') is True:
             cfg.update(read_config())
             flow_success('Human-approved wallet settings connected.')
+            if state == 'funding_queued':
+                flow_text('The exact deposit is approved for the first paid tool call. Approval alone does not move funds. '
+                          'An expired approval requires a fresh human review before funding.')
             return
         time.sleep(2)
         snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup', timeout=15)

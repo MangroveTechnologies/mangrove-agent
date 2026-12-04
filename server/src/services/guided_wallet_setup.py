@@ -23,8 +23,9 @@ from src.services import wallet_setup
 from src.shared.errors import SigningError
 
 _LOCK = threading.Lock()
-_ACTIVE = {'funding_requested', 'funding_review', 'funding_submitting', 'ready'}
+_ACTIVE = {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'ready'}
 _ACCOUNTING_RETRY = {'challenge': None, 'attempts': 0, 'after': 0.0}
+_FUNDING_OBSERVATION = {'deposit': None, 'after': 0.0}
 
 
 def _background_tick():
@@ -234,7 +235,8 @@ def _progress_locked():
                 return snapshot  # Custody verifies reuse of existing escrow itself.
             exact = f'{funding // 1_000_000}.{funding % 1_000_000:06d}'
             failure_code = 'PREPARATION_UNAVAILABLE'
-            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact)
+            funding_mode = 'first_paid_tool' if (plan.get('summary') or {}).get('funding_mode') == 'first_paid_tool' else None
+            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode)
             deposit = prepared.get('depositId')
             if (not isinstance(deposit, str)
                     or (plan.get('deposit_id') and deposit != plan['deposit_id'])):
@@ -244,12 +246,29 @@ def _progress_locked():
                 code = public_review_code(prepared.get('approval_delivery_error')) or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
                 return _retain_failure(snapshot, code)
             _report(plan, 'prepared', deposit_id=deposit)
-        elif plan.get('state') in {'funding_review', 'funding_submitting'}:
+        elif plan.get('state') in {'funding_review', 'funding_queued', 'funding_submitting'}:
             failure_code = 'SUBMISSION_UNCERTAIN'
             review = plan.get('funding_request') or {}
             deposit = plan.get('deposit_id')
             if not deposit:
                 return snapshot
+            if (plan.get('summary') or {}).get('funding_mode') == 'first_paid_tool':
+                # Setup never submits a zero-charge deposit. Only the original
+                # paid tool operation may use a separately approved deposit.
+                now = time.monotonic()
+                if _FUNDING_OBSERVATION['deposit'] == deposit and now < _FUNDING_OBSERVATION['after']:
+                    return snapshot
+                # A bounded local throttle, not evidence of financial state.
+                # Failed observations also wait; existing commitments stay held.
+                _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
+                result = batch.observe_deposit(deposit)
+                phase = result.get('state')
+                if phase in {'submitted', 'confirmed', 'expired'}:
+                    details = {'deposit_id': deposit}
+                    if result.get('transaction') is not None:
+                        details['transaction'] = result['transaction']
+                    _report(plan, phase, **details)
+                return status()
             if plan['state'] == 'funding_review':
                 if review.get('identifier') != deposit or review.get('state') != 'approved':
                     return snapshot
