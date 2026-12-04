@@ -262,3 +262,73 @@ def test_failed_paper_exit_does_not_hide_other_protection_or_dispatch_entry(ledg
     with store.connection() as conn:
         assert dict(conn.execute("SELECT id,status FROM positions")) == {"p1": "open", "p2": "closed"}
         assert conn.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 3
+
+
+QUOTE = dict(fee_bps=10.0, slippage_bps=3.0, floor_topup_bps=2.0, fee_model="venue_schedule",
+             slippage_model="volume", basis="reference_notional")
+
+
+def quoted_fill(action="enter", key="entry", pid="p", qty=2, quote=QUOTE):
+    order = intent(action, key, pid, qty).model_copy(update=dict(execution_cost_quote=quote))
+    return paper.fill("s", "eval", order, template(pid), confirmed.snapshot_revision("s"))
+
+
+def test_quoted_stateless_fills_charge_cash_and_net_pnl_and_stay_complete(ledger, monkeypatch):
+    assert quoted_fill()
+    entry_fill = 100 * 1.0003
+    entry_spend = 2 * entry_fill * 1.001
+    state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 100)
+    assert complete and state["cash_balance"] == pytest.approx(1000 - entry_spend)
+    assert positions[0]["entry_price"] == pytest.approx(entry_fill)
+    monkeypatch.setattr(paper.order_executor, "_fetch_mark_price", lambda _: 110)
+    assert quoted_fill("exit", "exit")
+    exit_proceeds = 2 * 110 * 0.9997 * 0.999
+    state, _, closes, complete = paper.inputs("s", service._get_row("s"), 110)
+    assert complete and state["cash_balance"] == pytest.approx(1000 - entry_spend + exit_proceeds)
+    assert closes[0]["realized_pnl"] == pytest.approx(exit_proceeds - entry_spend)
+    assert closes[0]["entry_notional"] == pytest.approx(2 * entry_fill)
+    assert closes[0]["exit_notional"] == pytest.approx(2 * 110 * 0.9997)
+    with store.connection() as conn:
+        sources = [json.loads(r[0])["paper_costs"]["source"] for r in conn.execute("SELECT fees_json FROM trades")]
+    assert sources == ["execution_cost_quote", "execution_cost_quote"]
+
+
+def test_unquoted_stateless_fill_keeps_mark_price_flags_fallback_and_stays_complete(ledger):
+    assert quoted_fill(quote=None)
+    state, positions, _, complete = paper.inputs("s", service._get_row("s"), 100)
+    assert complete and state["cash_balance"] == 800 and positions[0]["entry_price"] == 100
+    with store.connection() as conn:
+        fees = json.loads(conn.execute("SELECT fees_json FROM trades").fetchone()[0])
+    assert fees["paper_costs"]["source"] == "fallback_mark_no_quote"
+
+
+def test_unknown_fee_entry_still_marks_the_paper_history_incomplete(ledger):
+    assert fill()
+    with store.connection() as conn:
+        conn.execute("""UPDATE trades SET fees_json='{"gas": 1}'""")
+    assert not paper.inputs("s", service._get_row("s"), 100)[3]
+
+
+def test_stateless_paper_tick_asks_for_paper_costs_and_applies_the_returned_quote(ledger, monkeypatch):
+    orders = [dict(order_id="entry", asset="BTC", side="enter_long", status="filled", position_size=2,
+                   price=100, position_id="p", execution_cost_quote=QUOTE)]
+    data = dict(success=True, new_orders=orders, open_positions=[], proposed_positions=[template()],
+                execution_state=dict(risk_state=dict(close_history_bootstrapped=True)))
+    sdk = MagicMock()
+    sdk.execution.evaluate_by_object.return_value = SimpleNamespace(new_orders=orders, model_dump=lambda: data)
+    monkeypatch.setattr(service, "mangrove_ai_client", lambda: sdk)
+    paper.tick("s")
+    sent = sdk.execution.evaluate_by_object.call_args.args[0]
+    assert (sent["trading_mode"], sent["execution_venue"]) == ("paper", "onchain")
+    with store.connection() as conn:
+        price, fees = conn.execute("SELECT fill_price,fees_json FROM trades").fetchone()
+    assert price == pytest.approx(100 * 1.0003)
+    assert json.loads(fees)["paper_costs"]["source"] == "execution_cost_quote"
+
+
+def test_engine_order_mapping_carries_the_quote_and_its_absence_reason():
+    base = dict(order_id="o", asset="BTC-USD", side="enter_long", status="filled", position_size=1, price=100, position_id="p")
+    mapped = service._map_engine_order({**base, "execution_cost_quote": QUOTE})
+    assert mapped["execution_cost_quote"] == QUOTE and mapped["execution_cost_quote_reason"] is None
+    absent = service._map_engine_order({**base, "execution_cost_quote_reason": "no_volume"})
+    assert absent["execution_cost_quote"] is None and absent["execution_cost_quote_reason"] == "no_volume"

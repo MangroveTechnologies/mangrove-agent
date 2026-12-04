@@ -72,20 +72,70 @@ def _fetch_mark_price(symbol: str) -> float:
     )
 
 
+_BPS = 10_000.0
+# slippage_bps already includes the per-fill floor top-up; floor_topup_bps is informational.
+_QUOTE_RATES = ("fee_bps", "slippage_bps")
+PAPER_COST_SOURCE_QUOTE = "execution_cost_quote"
+PAPER_COST_SOURCE_FALLBACK = "fallback_mark_no_quote"
+
+
+def _usable_cost_quote(intent: OrderIntent) -> tuple[dict | None, str | None]:
+    """The engine's per-fill cost quote, or None and why it cannot price this fill."""
+    quote = intent.execution_cost_quote
+    if not isinstance(quote, dict):
+        return None, intent.execution_cost_quote_reason or "execution_cost_quote absent"
+    if not all(k in quote for k in _QUOTE_RATES):
+        return None, intent.execution_cost_quote_reason or "execution_cost_quote has no rates"
+    if quote.get("basis") != "reference_notional":
+        return None, f"execution_cost_quote basis {quote.get('basis')!r} is not reference_notional"
+    rates = {}
+    for key in _QUOTE_RATES:
+        value = quote[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            return None, f"execution_cost_quote {key} is not a non-negative number"
+        rates[key] = float(value)
+    return {**quote, **rates}, None
+
+
 def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None, *, record: bool = True) -> Trade:
-    """Simulate a paper fill at the current mark price."""
+    """Simulate a paper fill at the current mark price, priced with the engine's cost quote when present.
+
+    Without a usable quote the fill keeps the bare mark price and no fee, and
+    the journal says so; an absent quote is never booked as zero costs.
+    """
     mark = _fetch_mark_price(intent.symbol)
+    quote, missing = _usable_cost_quote(intent)
+    fill_price, fee = mark, 0.0
+    if quote is not None:
+        adverse = quote["slippage_bps"] / _BPS
+        fill_price = mark * (1 + adverse) if intent.side == "buy" else mark * (1 - adverse)
+        fee = intent.amount * fill_price * quote["fee_bps"] / _BPS
+        paper_costs = {
+            "source": PAPER_COST_SOURCE_QUOTE,
+            "reference_price": mark,
+            "fee_amount": fee,
+            "fee_asset": "USDC",
+            **{k: quote.get(k) for k in (*_QUOTE_RATES, "floor_topup_bps", "fee_model", "slippage_model", "basis")},
+        }
+    else:
+        paper_costs = {"source": PAPER_COST_SOURCE_FALLBACK, "reference_price": mark, "reason": missing}
+        _log.warning(
+            "order.paper.cost_quote_missing",
+            strategy_id=strategy_id,
+            symbol=intent.symbol,
+            side=intent.side,
+            reason=missing,
+        )
     # Convention: "buy" spends USDC for the asset; "sell" does the reverse.
-    # For paper we're not actually moving funds; we just record what the fill
-    # would have looked like.
+    # The fee is paid in USDC: added to a buy's spend, taken from a sell's proceeds.
     if intent.side == "buy":
         input_token, output_token = "USDC", intent.symbol
-        input_amount = intent.amount * mark
+        input_amount = intent.amount * fill_price + fee
         output_amount = intent.amount
     else:
         input_token, output_token = intent.symbol, "USDC"
         input_amount = intent.amount
-        output_amount = intent.amount * mark
+        output_amount = intent.amount * fill_price - fee
 
     trade = Trade(
         id=str(uuid.uuid4()),
@@ -98,8 +148,8 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
         input_amount=input_amount,
         output_token=output_token,
         output_amount=output_amount,
-        fill_price=mark,
-        fees={},
+        fill_price=fill_price,
+        fees={"paper_costs": paper_costs},
         status="simulated",
         executed_at=trade_log.now_utc(),
     )
@@ -113,7 +163,10 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
             symbol=intent.symbol,
             side=intent.side,
             amount=intent.amount,
-            fill_price=mark,
+            fill_price=fill_price,
+            reference_price=mark,
+            fee=fee,
+            cost_source=paper_costs["source"],
         )
     return trade
 
@@ -603,7 +656,11 @@ def _maintain_position(trade: Trade, strategy_id: str) -> None:
         closed_fraction = min(exit_amount / position.entry_amount, 1.0) if position.entry_amount else 1.0
         entry_cost = position.entry_price * position.entry_amount * closed_fraction
         exit_proceeds = trade.fill_price * exit_amount
-        trade_log.set_trade_pnl(trade.id, exit_proceeds - entry_cost)
+        pnl = exit_proceeds - entry_cost
+        if trade.mode == "paper":
+            entry_fees = trade_log.get_trade_fees(position.entry_trade_id)
+            pnl -= _paper_fee(trade.fees) + _paper_fee(entry_fees) * closed_fraction
+        trade_log.set_trade_pnl(trade.id, pnl)
     except Exception as e:  # noqa: BLE001
         _log.error(
             "position.bookkeeping.errored",
@@ -611,6 +668,10 @@ def _maintain_position(trade: Trade, strategy_id: str) -> None:
             trade_id=trade.id,
             exception=str(e),
         )
+
+
+def _paper_fee(fees: dict) -> float:
+    return float(((fees or {}).get("paper_costs") or {}).get("fee_amount") or 0.0)
 
 
 def execute_many(

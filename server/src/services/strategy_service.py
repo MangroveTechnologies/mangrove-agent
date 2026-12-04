@@ -190,6 +190,8 @@ def _map_engine_order(o: dict) -> dict | None:
         "engine_order_id": o.get("order_id"),
         "stop_loss": o.get("stop_loss_price"),
         "take_profit": o.get("take_profit_price"),
+        "execution_cost_quote": o.get("execution_cost_quote"),
+        "execution_cost_quote_reason": o.get("execution_cost_quote_reason"),
     }
 
 
@@ -330,6 +332,10 @@ def _resolve_evaluation_lane(row: Any) -> str:
         except (KeyError, IndexError, TypeError):
             lane = None
     return lane or getattr(app_config, "EVALUATION_LANE", None) or "server"
+
+
+# Asks MangroveAI to price a paper evaluation's orders for this agent's live venue: DEX wallet swaps.
+PAPER_EVALUATION_FIELDS = {"trading_mode": "paper", "execution_venue": "onchain"}
 
 
 def _stateless_strategy_dict(row: Any) -> dict[str, Any]:
@@ -677,8 +683,11 @@ def _tick_locked(strategy_id: str) -> None:
                 # from our SQLite (persisted below after every tick) and the
                 # engine writes nothing server-side. Triggered exits arrive
                 # in new_orders as status='filled', same as the by-id lane.
+                payload = _stateless_strategy_dict(row)
+                if mode == "paper":
+                    payload.update(PAPER_EVALUATION_FIELDS)
                 sdk_resp = mangrove_ai_client().execution.evaluate_by_object(
-                    _stateless_strategy_dict(row),
+                    payload,
                     persist=False,
                     open_positions=json.loads(row["open_positions_json"] or "[]"),
                 )

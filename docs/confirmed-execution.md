@@ -11,10 +11,31 @@ separate paper journal records the paper executor's simulated fill price and
 amounts atomically with the position, prospective bracket template, order dedup
 key and book revision. The next tick supplies that actual simulated book and
 one net close per fully closed paper position. An engine exit estimate cannot
-advance paper risk until the simulated fill is recorded and delivered. Paper
-fills have no venue fees; their net PnL uses actual simulated entry and exit
-prices. Historical paper fills without complete journal evidence hold entries
+advance paper risk until the simulated fill is recorded and delivered.
+Historical paper fills without complete journal evidence hold entries
 while recorded protective templates remain available.
+
+## Paper execution costs
+
+Paper evaluations by object send `trading_mode: "paper"` and
+`execution_venue: "onchain"`, the venue this agent's LIVE strategies trade on;
+LIVE evaluations send neither. Each paper order MangroveAI returns carries the
+engine's per-fill `execution_cost_quote` (`fee_bps`, `slippage_bps`,
+`floor_topup_bps`, `fee_model`, `slippage_model`,
+`basis: "reference_notional"`). Both paper lanes price a fill with it: the mark
+price moves against the order by `slippage_bps`, which already includes the
+per-fill floor (`floor_topup_bps` is recorded, not added), and a USDC fee of
+`fee_bps` of the fill notional is added to a buy's spend or taken from a sell's
+proceeds. On-chain quotes carry `fee_bps` 0 because DEX fees sit in the swap
+price. Engine-owned paper evaluates by id and sends no request fields. Paper cash
+and close PnL are net of both fills' fees, and paper closes report their entry
+and exit notionals for the engine's volume fee tier.
+
+An order without a usable quote fills at the bare mark price with no fee. The
+trade's `fees.paper_costs.source` records `execution_cost_quote` or
+`fallback_mark_no_quote` (with the engine's `execution_cost_quote_reason`), and
+the fallback logs `order.paper.cost_quote_missing`. A missing quote is never
+booked as zero costs. LIVE fills never read the quote.
 
 Paper opening capital is immutable after adoption. Paper risk, receipts and
 cash remain separate from LIVE history. A closed LIVE position does not poison
