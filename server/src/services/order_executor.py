@@ -74,6 +74,18 @@ def _fetch_mark_price(symbol: str) -> float:
     )
 
 
+def _fetch_usd_mark_price(symbol: str) -> float:
+    """Explicit USD reading for new USD paper books; never assume a selected pair."""
+    response = mangrove_ai_client().crypto_assets.get_market_data(symbol, provider="coingecko")
+    if getattr(response, "quote_token", None) != "USD" or getattr(response, "price_stale", None) is True:
+        raise SdkError("Paper USD book requires a current explicitly USD market reading.")
+    data = getattr(response, "data", None) or {}
+    price = data.get("current_price")
+    if isinstance(price, bool) or not isinstance(price, (float, int)) or not math.isfinite(price) or price <= 0:
+        raise SdkError("Paper USD market reading has no finite positive price.")
+    return float(price)
+
+
 _BPS = 10_000.0
 # slippage_bps already includes the per-fill floor top-up; floor_topup_bps is informational.
 _QUOTE_RATES = ("fee_bps", "slippage_bps")
@@ -235,7 +247,7 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
     from src.services import paper_network_fees
 
     currency = paper_network_fees.book_currency(strategy_id)
-    mark = _fetch_mark_price(intent.symbol)
+    mark = _fetch_usd_mark_price(intent.symbol) if currency == "USD" else _fetch_mark_price(intent.symbol)
     quoted_at = None
     fresh = {}
     try:

@@ -234,7 +234,10 @@ def tick(strategy_id):
 
     row = service._get_row(strategy_id)
     revision = confirmed.snapshot_revision(strategy_id)
-    state, positions, closes, complete = inputs(strategy_id, row, order_executor._fetch_mark_price(row["asset"]))
+    from src.services.paper_network_fees import book_currency
+
+    mark_reader = order_executor._fetch_usd_mark_price if book_currency(strategy_id) == "USD" else order_executor._fetch_mark_price
+    state, positions, closes, complete = inputs(strategy_id, row, mark_reader(row["asset"]))
     state["allow_entries"] = bool(complete and row["status"] == "paper")
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     payload = service._stateless_strategy_dict(row)

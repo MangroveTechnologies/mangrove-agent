@@ -88,9 +88,9 @@ def estimate(strategy_id, intent, mark) -> dict:
     route = PaperExecutionContext.model_validate(route)
     client = mangrove_markets_client()
     started = datetime.now(timezone.utc)
-    from src.services.order_executor import _fetch_mark_price
+    from src.services.order_executor import _fetch_usd_mark_price
 
-    usdc_usd = _positive(_fetch_mark_price("USDC"))
+    usdc_usd = _positive(_fetch_usd_mark_price("USDC"))
     for address, symbol in ((route.base_token_address, intent.symbol), (route.quote_token_address, "USDC")):
         token = client.dex.token_info(chain_id=route.chain_id, address=address)
         if (token.address.lower() != address.lower() or token.symbol.upper() != symbol.upper()

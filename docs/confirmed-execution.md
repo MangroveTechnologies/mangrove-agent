@@ -144,7 +144,9 @@ Each fill obtains the provider's approximate gas units, current medium
 `maxFeePerGas`, the configured USDC spot price in native wei, and a fresh USDC/USD
 market price. The ratio produces route USDC gas, then converts it to book USD.
 Likewise, the route buy quote converts the desired USD notional into USDC. Core
-marks, targets and account values remain USD. This uses read-only
+marks, targets and account values remain USD. New-book marks and USDC conversion
+explicitly request an aggregate USD provider and reject a different or missing
+quote currency and any reported stale price. This uses read-only
 Markets calls and requires its quote response to expose `estimated_gas`.
 [1inch gas-price units](https://business.1inch.com/portal/documentation/apis/gas-price/quick-start/)
 and [spot-price units](https://business.1inch.com/portal/documentation/apis/spot-price/methods/v1.1/chainId/addresses/method/get)
@@ -162,4 +164,3 @@ The timestamp is rechecked after acquiring the booking lock. TP, SIGNAL and
 TIME_WIN closes require current known costs and nonnegative proceeds after all
 entry/exit fees and gas. A held profit-taking order leaves its position open;
 protective and manual exits remain available.
-

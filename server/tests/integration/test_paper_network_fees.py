@@ -102,7 +102,7 @@ def test_context_never_infers_chain_and_gas_uses_actual_quote_currency(ledger, m
     # Native wei per ONE USDC. No dollar-peg or per-base-unit interpretation.
     client.dex.spot_price.return_value = SimpleNamespace(chain_id=8453, prices={QUOTE: "500000000000000"})
     monkeypatch.setattr(gas, "mangrove_markets_client", lambda: client)
-    monkeypatch.setattr(paper.order_executor, "_fetch_mark_price", lambda symbol: 0.8 if symbol == "USDC" else 100)
+    monkeypatch.setattr(paper.order_executor, "_fetch_usd_mark_price", lambda symbol: 0.8 if symbol == "USDC" else 100)
     quote = MagicMock(return_value={"estimated_gas": "200000"})
     monkeypatch.setattr(gas.dex_service, "get_quote", quote)
     result = gas.estimate("s", intent(), 100)
@@ -135,6 +135,20 @@ def test_cex_gas_true_does_not_call_estimator_or_debit_gas(ledger, monkeypatch):
     assert amount == 0 and receipt["reason"] == "network_fees_not_applicable"
     assert fill()
     assert paper.inputs("s", service._get_row("s"), 100)[0]["cash_balance"] == pytest.approx(799.9)
+
+
+def test_new_usd_book_refuses_an_unlabeled_different_currency_or_stale_mark(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(paper.order_executor, "mangrove_ai_client", lambda: client)
+    for currency, stale in [(None, False), ("USDT", False), ("USD", True)]:
+        client.crypto_assets.get_market_data.return_value = SimpleNamespace(
+            quote_token=currency, price_stale=stale, data={"current_price": 0.8})
+        with pytest.raises(SdkError, match="explicitly USD"):
+            paper.order_executor._fetch_usd_mark_price("USDC")
+    client.crypto_assets.get_market_data.return_value = SimpleNamespace(
+        quote_token="USD", price_stale=False, data={"current_price": 0.8})
+    assert paper.order_executor._fetch_usd_mark_price("USDC") == 0.8
+    client.crypto_assets.get_market_data.assert_called_with("USDC", provider="coingecko")
 
 
 @pytest.mark.parametrize("reason", ["TP", "SIGNAL", "TIME_WIN"])
