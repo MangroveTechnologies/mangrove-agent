@@ -381,8 +381,10 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     if isinstance(recovery, dict) and recovery.get('state') == 'pending' and settlement is None:
         from src.services.batch_payer import pending_authorization
         if pending_authorization(reservation_ids=reservations):
-            result.payment_scheme, result.payment_state = 'batch-settlement', 'pending'
-            return result  # Accepted job result; retain authorization and recovery identity.
+            from dataclasses import replace
+            # PaymentResult is frozen. Preserve accepted pending status without
+            # converting it into an exception; keep the original reservation.
+            return replace(result, payment_scheme='batch-settlement', payment_state='pending')
     from types import SimpleNamespace
     try:
         _reconcile_budget(SimpleNamespace(reservations=reservations), result, settlement=settlement, url=resource)

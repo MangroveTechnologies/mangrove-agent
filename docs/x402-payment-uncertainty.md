@@ -161,3 +161,22 @@ intact; refunds cannot top up a newer period. `x402_spend_status` includes refun
 status. Uncertain authorizations still require payment reconciliation rather
 than a refund. Failures whose recovery credentials were already cleared are
 not imported into the observer.
+
+
+## Batch voucher recovery
+
+A payment error is not permission for the model to issue a fresh paid call.
+Recover the same operation with its original ID and unchanged tool arguments.
+The client checks authenticated operation status before replaying a saved batch
+voucher: a completed result is recovered through receipt validation; pending,
+review, unavailable status, authentication failure, and an unstructured 404 keep
+the channel locked. Only an explicit `404` with `state: not_found` permits replay
+of the original stored proof and identity. This does not release any hold or
+create new signing authority. First-tool funding retains its separate prepared
+and finalized-funding replay barriers.
+
+Other channels and independent work remain subject to their own capacity and
+server admission health. A pending cumulative voucher can block its own channel;
+there is no safe generic skip or refund based solely on absence of a server row.
+Once server admission is repaired, recovering the original request can replay
+that existing authorization. No new allowance, deposit, or voucher is needed.

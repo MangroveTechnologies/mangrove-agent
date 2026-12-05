@@ -254,7 +254,7 @@ def test_explicit_funding_price_requires_official_terms(monkeypatch, terms):
         service._deposit_terms(terms[1]['payer'], terms[0])
 
 
-@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge'])
+@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay'])
 def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(storage, terms, monkeypatch, tmp_path, failure):
     from eth_account import Account
     from eth_account.messages import encode_typed_data
@@ -299,6 +299,8 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
     token = payment_operations.current_operation.set(operation['id'])
     try:
         parent = x402_payer.CustodialSigner(account.address, resource='https://mangrove.example/mcp')
+        if failure == 'mcp_replay':
+            parent._transport_kind = 'mcp'
         client = x402_payer.build_sync_payment_client(account.address, signer=parent)
         batch = PaymentRequirements(scheme='batch-settlement', network=terms[0], amount='1000',
             asset=terms[1]['token'], pay_to=terms[1]['receiver'], max_timeout_seconds=600,
@@ -337,6 +339,71 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
         encoded = encode_typed_data(domain_data=get_batch_settlement_eip712_domain(84532), message_types=VOUCHER_TYPES,
             message_data={'channelId': key, 'maxClaimableAmount': 1000})
         assert Account.recover_message(encoded, signature=payload['voucher']['signature']) == account.address
+        if failure in {'replay', 'mcp_replay'}:
+            # A pre-admission 503 leaves a real signed voucher. Recovery must
+            # reuse it, never manufacture another operation or free its hold.
+            import asyncio
+            import base64
+            import httpx
+            batch_payer.restore_prepared_proof(operation['id'])
+            signing_calls_before_replay = len(calls)
+            monkeypatch.setattr(x402_payer, 'resolve_payer_wallet', lambda _: account.address)
+            url = 'https://mangrove.example/tool'
+            content = json.dumps({'name': 'get_market_data', 'arguments': {'symbol': 'BTC'}}, sort_keys=True, separators=(',', ':')).encode()
+            digest = payment_operations.fingerprint(account.address, terms[0],
+                'MCP:get_market_data' if failure == 'mcp_replay' else 'POST', url,
+                content if failure == 'mcp_replay' else b'{}')
+            with spend_service._budget_transaction() as conn:
+                conn.execute('UPDATE x402_operations SET fingerprint=? WHERE id=?', (digest, operation['id']))
+                original_headers = conn.execute('SELECT payment_headers FROM x402_operations WHERE id=?', (operation['id'],)).fetchone()[0]
+            posts = []
+            class Client:
+                def __init__(self, **kwargs): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *args): pass
+                async def request(self, method, resource, **kwargs):
+                    posts.append((method, resource, kwargs))
+                    return httpx.Response(202, headers={'X-Payment-Operation-State': 'pending'}, json={})
+            monkeypatch.setattr(httpx, 'AsyncClient', Client)
+            @payment_operations.tracked_payment
+            async def request(url, method='POST', content=b'{}', headers=None, timeout=30, operation_id=None):
+                pytest.fail('Recovery must not create a new signature')
+            class Session:
+                async def initialize(self): pass
+                async def call_tool(self, **kwargs):
+                    from mcp.types import CallToolResult
+                    posts.append(kwargs)
+                    result = CallToolResult(content=[])
+                    result.meta = {'mangrove/payment': {'state': 'pending'}}
+                    return result
+            if failure == 'mcp_replay':
+                @payment_operations.tracked_payment
+                async def request(resource, name='get_market_data', arguments=None, session=None, operation_id=None):
+                    pytest.fail('Recovery must not create a new signature')
+            for code, body, count in [(503, {}, 0), (401, {}, 0), (404, {}, 0),
+                                      (200, {'state': 'pending'}, 0),
+                                      (404, {'state': 'not_found'}, 1)]:
+                monkeypatch.setattr(batch_payment_service, 'request', lambda *a, **k: (code, body))
+                kwargs = {'arguments': {'symbol': 'BTC'}, 'session': Session()} if failure == 'mcp_replay' else {}
+                result = asyncio.run(request(url, operation_id=operation['id'], **kwargs))
+                assert result.payment_state == 'pending'
+                assert len(posts) == count
+                with spend_service._budget_transaction() as conn:
+                    assert conn.execute('SELECT pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()[0] == operation['id']
+                    assert conn.execute('SELECT payment_headers FROM x402_operations WHERE id=?', (operation['id'],)).fetchone()[0] == original_headers
+                    assert conn.execute('SELECT count(*) FROM x402_batch_authorizations').fetchone()[0] == 1
+                    assert conn.execute('SELECT state FROM x402_payments WHERE id=?', (parent.reservations[0],)).fetchone()[0] != 'released'
+            assert len(calls) == signing_calls_before_replay
+            if failure == 'mcp_replay':
+                assert posts[0]['meta']['mangrove/payment']['operation_id'] == operation['id']
+                assert posts[0]['arguments'] == {'symbol': 'BTC'}
+                proof = posts[0]['meta']['x402/payment']
+            else:
+                assert posts[0][2]['headers']['X-Payment-Operation-Id'] == operation['id']
+                proof = json.loads(base64.b64decode(posts[0][2]['headers']['PAYMENT-SIGNATURE']))
+            assert proof['payload'] == payload
+            with pytest.raises(ChannelUnavailable):
+                storage.acquire(key, 'different-operation', '1000')
         receipt = {'success': True, 'transaction': '', 'payer': account.address, 'network': terms[0], 'extra': {
             'operationId': operation['id'], 'state': 'complete', 'chargedAmount': '1000',
             'channelState': {'channelId': key, 'chargedCumulativeAmount': '1000'}}}
@@ -353,6 +420,15 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
             assert payment['state'] == 'authorized'  # exposure retained, not falsely called on-chain settled
         assert storage.get(key).charged_cumulative_amount == ('0' if failure == 'zero_charge' else '1000')
         assert x402_payer.settlement_payment_state(accepted) == ('not_charged' if failure == 'zero_charge' else 'charged')
+        if failure in {'replay', 'mcp_replay'}:
+            response = {'content': [{'type': 'text', 'text': 'saved BTC result'}]} if failure == 'mcp_replay' else {
+                'status': 200, 'content_type': 'application/json', 'body': base64.b64encode(b'{}').decode()}
+            monkeypatch.setattr(batch_payment_service, 'request', lambda *a, **k: (
+                200, {'state': 'complete', 'receipt': receipt, 'response': response}))
+            recovered, fresh = payment_operations.begin(digest, operation['id'])
+            assert not fresh and recovered['response'] is not None
+            assert recovered['id'] == operation['id']
+            assert len(posts) == 1  # Completion polling never re-executes the tool.
         receipt['extra']['chargedAmount'] = '1001'
         assert batch_payer.accept_receipt(receipt, reservation_ids=parent.reservations) is None
         receipt['extra']['chargedAmount'] = '1000'

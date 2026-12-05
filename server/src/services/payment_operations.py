@@ -57,7 +57,7 @@ def _recover_pending(digest: str, operation_id: str | None) -> str | None:
             with spend_service._budget_transaction() as conn:
                 batch = conn.execute('SELECT channel_id,prepared FROM x402_batch_authorizations WHERE operation_id=?',
                                      (row['id'],)).fetchone()
-            if batch and unseal(batch['prepared']).get('funding'):
+            if batch:
                 from src.services.batch_payer import recover_channel_operation
                 recover_channel_operation(batch['channel_id'], operation_id=row['id'])
                 return row['id']

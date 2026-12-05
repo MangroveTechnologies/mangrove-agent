@@ -237,24 +237,28 @@ def recover_channel_operation(key, operation_id=None):
 
 
 def funded_replay_ready(operation_id):
-    """Poll first-tool funding before permitting the original immutable POST.
+    """Check batch status before permitting the original immutable POST.
 
     Unknown/confirming outcomes never cause another submission. The server's
     explicit funded state is its finalized deposit barrier; prepared means its
     durable one-shot submission barrier has not yet been crossed. An explicit
     authoritative not_found permits recovery of a crash before the first POST;
     authentication failures and unavailable status never mean not_found.
+    Ordinary vouchers may replay only an explicitly missing operation, using
+    the existing saved proof and identity. This never releases the channel lock
+    or authorization exposure and cannot authorize a replacement payment.
     """
     with spend_service._budget_transaction() as conn:
         row = conn.execute('SELECT prepared FROM x402_batch_authorizations WHERE operation_id=?',
                            (operation_id,)).fetchone()
-    if not row or not payment_operations.unseal(row['prepared']).get('funding'):
+    if not row:
         return True
+    funding = bool(payment_operations.unseal(row['prepared']).get('funding'))
     identity = payment_operations.identity_headers(operation_id)
     code, result = batch_payment_service.request('GET', 'operation-status',
         params={'operation_id': operation_id},
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
-    return (code == 200 and result.get('state') in {'funding_prepared', 'funded'}
+    return (funding and code == 200 and result.get('state') in {'funding_prepared', 'funded'}
             or code == 404 and result.get('state') == 'not_found')
 
 

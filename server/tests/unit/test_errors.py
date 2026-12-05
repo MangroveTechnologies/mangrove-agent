@@ -117,3 +117,15 @@ def test_handler_returns_error_response_body():
     r = client.get("/raise-sdk")
     assert r.status_code == 502
     assert r.json()["code"] == "SDK_ERROR"
+
+
+@pytest.mark.parametrize("state", ["unresolved", "settled", "released"])
+def test_uncertain_payment_never_invites_automatic_fresh_retry(state):
+    from src.shared.errors import X402PaymentUncertain
+    error = X402PaymentUncertain(operation_id="original-operation")
+    error.payment_state = state
+    result = error.to_dict()
+    assert result["retry_payment"] is False
+    assert "Do not automatically retry" in result["suggestion"]
+    assert "channel availability" in result["suggestion"]
+    assert "fresh call to the same tool" not in result["suggestion"]
