@@ -19,23 +19,37 @@ while recorded protective templates remain available.
 
 Paper evaluations by object send `trading_mode: "paper"` and
 `execution_venue: "onchain"`, the venue this agent's LIVE strategies trade on;
-LIVE evaluations send neither. Each paper order MangroveAI returns carries the
-engine's per-fill `execution_cost_quote` (`fee_bps`, `slippage_bps`,
-`floor_topup_bps`, `fee_model`, `slippage_model`,
-`basis: "reference_notional"`). Both paper lanes price a fill with it: the mark
-price moves against the order by `slippage_bps`, which already includes the
-per-fill floor (`floor_topup_bps` is recorded, not added), and a USDC fee of
-`fee_bps` of the fill notional is added to a buy's spend or taken from a sell's
-proceeds. On-chain quotes carry `fee_bps` 0 because DEX fees sit in the swap
-price. Engine-owned paper evaluates by id and sends no request fields. Paper cash
-and close PnL are net of both fills' fees, and paper closes report their entry
-and exit notionals for the engine's volume fee tier.
+LIVE evaluations send neither. Before every simulated fill, including protective
+and manual exits, the agent requests `execution.paper_cost_quote` with the current
+mark, size, execution venue and complete pre-fill rolling volume. Evaluation-time
+quotes are informative; they cannot substitute for this fresh request.
 
-An order without a usable quote fills at the bare mark price with no fee. The
-trade's `fees.paper_costs.source` records `execution_cost_quote` or
-`fallback_mark_no_quote` (with the engine's `execution_cost_quote_reason`), and
-the fallback logs `order.paper.cost_quote_missing`. A missing quote is never
-booked as zero costs. LIVE fills never read the quote.
+The fresh `execution_cost_quote` carries fee and slippage rates, model identities
+and `basis: "reference_notional"`. Slippage moves price against the order and
+already includes the per-fill floor; `floor_topup_bps` is informational. The fee
+applies to the resulting fill notional. On-chain quotes use zero separate venue
+fee because DEX fees sit in the swap price. Booked entry spend is returned as
+`entry_cash_flow`; complete rolling volume is independent of the risk-close
+acknowledgment cursor. Cash and PnL use actual booked amounts exactly once.
+
+If fresh pricing is unavailable or invalid, a new entry is refused before any
+fill, position or reservation is booked. An exit still executes with explicitly
+flagged `fallback_exit_no_fresh_quote`: 25 bps adverse slippage plus the last
+known engine-quoted fee, if available. Its fee source, timestamp, age and failure
+reason are recorded; absent fee evidence is explicitly `fee_known: false` and
+`fee_source: "unknown"`. Old slippage is never reused. This is degraded exit
+pricing, not a current venue quote. A normal engine quote with unavailable
+liquidity already includes its own 25 bps slippage fallback plus venue fees.
+
+Every new simulated fill enforces at least 5 bps combined realized fee and
+slippage cost on the reference notional, including explicitly configured zero
+fees. Fee rates are preserved and slippage covers any floor shortfall, with
+fee-on-fill arithmetic accounted for separately for buys and sells. Historical
+fills and stored settings are unchanged. LIVE receipts are unchanged.
+
+This path requires the SDK release containing `execution.paper_cost_quote` and
+the matching engine deployment. A source candidate does not establish either;
+the consumer pin must advance to that actual release before rollout.
 
 Paper opening capital is immutable after adoption. Paper risk, receipts and
 cash remain separate from LIVE history. A closed LIVE position does not poison

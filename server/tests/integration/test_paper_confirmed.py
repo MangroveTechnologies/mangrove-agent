@@ -25,6 +25,11 @@ def ledger(tmp_path, monkeypatch):
         conn.execute("UPDATE strategies SET status='paper',evaluation_lane='stateless',execution_config_json=? WHERE id='s'",
                      (json.dumps(dict(initial_balance=1000, position_size_calc="v2")),))
     monkeypatch.setattr(paper.order_executor, "_fetch_mark_price", lambda _: 100)
+    default_quote = dict(fee_bps=0.0, slippage_bps=5.0, floor_topup_bps=5.0,
+                         fee_model="fixture", slippage_model="fixture", basis="reference_notional")
+    monkeypatch.setattr(paper.order_executor, "_fresh_paper_cost_quote", lambda intent, *_: {
+        "quoted_at": "2026-12-05T20:00:00+00:00",
+        "execution_cost_quote": intent.execution_cost_quote or default_quote})
     paper.inputs("s", service._get_row("s"), 100)
     yield
     db.reset_connection()
@@ -48,15 +53,17 @@ def test_entry_activation_actual_cash_close_pnl_and_duplicate_fill(ledger, monke
     assert fill()
     assert not fill()
     state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 110)
-    assert complete and state["cash_balance"] == 800 and state["account_value"] == 1020
-    assert len(positions) == 1 and positions[0]["entry_price"] == 100 and positions[0]["position_size"] == 2
+    assert complete and state["cash_balance"] == pytest.approx(799.9) and state["account_value"] == pytest.approx(1019.9)
+    assert len(positions) == 1 and positions[0]["entry_price"] == pytest.approx(100.05) and positions[0]["position_size"] == 2
     assert positions[0]["orders"][0]["status"] == "pending" and closes == []
+    assert positions[0]["entry_cash_flow"] == pytest.approx(-200.1)
+    assert paper.prior_30d_quote_volume("s") == pytest.approx(200.1)
     monkeypatch.setattr(paper.order_executor, "_fetch_mark_price", lambda _: 90)
     assert fill("exit", "exit")
     assert not fill("exit", "exit")
     state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 110)
-    assert complete and positions == [] and state["cash_balance"] == 980
-    assert len(closes) == 1 and closes[0]["realized_pnl"] == -20
+    assert complete and positions == [] and state["cash_balance"] == pytest.approx(979.81)
+    assert len(closes) == 1 and closes[0]["realized_pnl"] == pytest.approx(-20.19)
     db.reset_connection()
     with store.connection() as conn:
         entered = conn.execute("SELECT entry_time FROM positions WHERE id='p'").fetchone()[0]
@@ -293,13 +300,28 @@ def test_quoted_stateless_fills_charge_cash_and_net_pnl_and_stay_complete(ledger
     assert sources == ["execution_cost_quote", "execution_cost_quote"]
 
 
-def test_unquoted_stateless_fill_keeps_mark_price_flags_fallback_and_stays_complete(ledger):
-    assert quoted_fill(quote=None)
-    state, positions, _, complete = paper.inputs("s", service._get_row("s"), 100)
-    assert complete and state["cash_balance"] == 800 and positions[0]["entry_price"] == 100
+def test_unpriced_entry_has_no_fill_or_reservation_and_exit_fallback_is_booked(ledger, monkeypatch):
+    monkeypatch.setattr(paper.order_executor, "_fresh_paper_cost_quote", lambda *_: {
+        "execution_cost_quote_reason": "temporary outage"})
+    with pytest.raises(SdkError, match="Paper entry refused"):
+        quoted_fill()
     with store.connection() as conn:
-        fees = json.loads(conn.execute("SELECT fees_json FROM trades").fetchone()[0])
-    assert fees["paper_costs"]["source"] == "fallback_mark_no_quote"
+        assert conn.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM positions").fetchone()[0] == 0
+    monkeypatch.setattr(paper.order_executor, "_fresh_paper_cost_quote", lambda *_: {
+        "quoted_at": "2026-12-05T20:00:00+00:00", "execution_cost_quote": QUOTE})
+    assert quoted_fill()
+    monkeypatch.setattr(paper.order_executor, "_fresh_paper_cost_quote", lambda *_: {
+        "execution_cost_quote_reason": "temporary outage"})
+    assert quoted_fill("exit", "exit")
+    state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 100)
+    assert complete and not positions
+    expected = 2 * 100 * .9975 * .999 - 2 * 100 * 1.0003 * 1.001
+    assert closes[0]["realized_pnl"] == pytest.approx(expected)
+    with store.connection() as conn:
+        fees = json.loads(conn.execute("SELECT fees_json FROM trades WHERE p_and_l IS NOT NULL").fetchone()[0])
+    assert fees["paper_costs"]["source"] == "fallback_exit_no_fresh_quote"
+    assert fees["paper_costs"]["fee_source_age_seconds"] >= 0
 
 
 def test_unknown_fee_entry_still_marks_the_paper_history_incomplete(ledger):
@@ -332,3 +354,28 @@ def test_engine_order_mapping_carries_the_quote_and_its_absence_reason():
     assert mapped["execution_cost_quote"] == QUOTE and mapped["execution_cost_quote_reason"] is None
     absent = service._map_engine_order({**base, "execution_cost_quote_reason": "no_volume"})
     assert absent["execution_cost_quote"] is None and absent["execution_cost_quote_reason"] == "no_volume"
+
+
+def test_rolling_volume_skips_corrupt_nonfinite_future_and_boundary_receipts(ledger, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    at = datetime(2026, 12, 5, 20, tzinfo=timezone.utc)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at
+    monkeypatch.setattr(paper, 'datetime', Clock)
+    with store.connection() as conn:
+        rows = [
+            ('valid', '{"side":"buy"}', 100, 2, at.isoformat()),
+            ('bad-json', 'broken', 100000, 100000, at.isoformat()),
+            ('bad-shape', '[]', 100000, 100000, at.isoformat()),
+            ('bad-time', '{"side":"sell"}', 100000, 100000, 'not-time'),
+            ('bad-amount', '{"side":"sell"}', float('inf'), 100000, at.isoformat()),
+            ('future', '{"side":"buy"}', 100000, 100000, (at+timedelta(seconds=1)).isoformat()),
+            ('boundary', '{"side":"buy"}', 100000, 100000, (at-timedelta(days=30)).isoformat()),
+        ]
+        for id_, intent_, price, qty, timestamp in rows:
+            conn.execute("INSERT INTO trades(id,strategy_id,order_intent_json,mode,input_token,output_token,input_amount,output_amount,fill_price,fees_json,status,executed_at) "
+                         "VALUES (?,'s',?,'paper','USDC','BTC',?,?,?,'{}','simulated',?)",
+                         (id_, intent_, qty, qty, price, timestamp))
+    assert paper.prior_30d_quote_volume('s') == 200

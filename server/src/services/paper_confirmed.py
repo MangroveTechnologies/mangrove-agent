@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import uuid
+import math
+from datetime import datetime, timedelta, timezone
 
 from src.models.domain import Evaluation
 from src.services import broker_store as store
@@ -86,7 +88,10 @@ def inputs(strategy_id, row, mark):
             template = templates.get(position["id"], {})
             if not template:
                 complete = False
-            opened.append(confirmed.activate_template(template, dict(position)))
+            active = confirmed.activate_template(template, dict(position))
+            # Already booked spend, including entry slippage and fees: do not price twice.
+            active["entry_cash_flow"] = -float(entry["input_amount"])
+            opened.append(active)
         else:
             exit_fill = by_id.get(position["exit_trade_id"])
             if not exit_fill or exit_fill["p_and_l"] is None or exit_fill["template_json"] is None:
@@ -174,6 +179,46 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
     return True
 
 
+def prior_30d_quote_volume(strategy_id):
+    """Known completed paper legs; malformed history cannot improve a fee tier."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=30)
+    total = 0.0
+    with store.connection() as conn:
+        # Bound valid history in SQL, widening by a second for SQLite timestamp
+        # precision. Python applies the exact open/closed interval below. Invalid
+        # timestamps remain visible so corrupt history is logged, never trusted.
+        rows = conn.execute(
+            "SELECT id,order_intent_json,input_amount,output_amount,fill_price,executed_at FROM trades "
+            "WHERE strategy_id=? AND mode='paper' AND status='simulated' "
+            "AND (julianday(executed_at) IS NULL OR julianday(executed_at) BETWEEN julianday(?) AND julianday(?))",
+            (strategy_id, (since - timedelta(seconds=1)).isoformat(),
+             (now + timedelta(seconds=1)).isoformat()),
+        )
+        for row in rows:
+            try:
+                at = datetime.fromisoformat(row["executed_at"].replace("Z", "+00:00"))
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if not since < at <= now:
+                    continue
+                intent = json.loads(row["order_intent_json"])
+                if not isinstance(intent, dict) or intent.get("side") not in {"buy", "sell"}:
+                    raise ValueError("invalid fill side")
+                quantity = row["output_amount"] if intent["side"] == "buy" else row["input_amount"]
+                price = row["fill_price"]
+                if any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value <= 0 for value in (quantity, price)):
+                    raise ValueError("invalid fill amount")
+                notional = quantity * price
+                if not math.isfinite(notional) or not math.isfinite(total + notional):
+                    raise ValueError("non-finite fill notional")
+                total += notional
+            except (ValueError, TypeError, AttributeError):
+                _log.warning("paper.volume.invalid_receipt", strategy_id=strategy_id, trade_id=row["id"])
+    return total
+
+
 def tick(strategy_id):
     from src.services import strategy_service as service
 
@@ -184,6 +229,7 @@ def tick(strategy_id):
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     payload = service._stateless_strategy_dict(row)
     payload.update(execution_state=state, closed_positions=delivered, closed_positions_bootstrap_complete=bootstrap,
+                   prior_30d_quote_volume=prior_30d_quote_volume(strategy_id),
                    **service.PAPER_EVALUATION_FIELDS)
     payload["execution_config"].update(initial_balance=state["reference_capital"], initial_cash_balance=state["reference_capital"])
     response = service.mangrove_ai_client().execution.evaluate_by_object(payload, persist=False, open_positions=positions)

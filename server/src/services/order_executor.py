@@ -30,6 +30,8 @@ from __future__ import annotations
 import math
 import time
 import uuid
+import json
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from src.config import app_config
@@ -76,7 +78,9 @@ _BPS = 10_000.0
 # slippage_bps already includes the per-fill floor top-up; floor_topup_bps is informational.
 _QUOTE_RATES = ("fee_bps", "slippage_bps")
 PAPER_COST_SOURCE_QUOTE = "execution_cost_quote"
-PAPER_COST_SOURCE_FALLBACK = "fallback_mark_no_quote"
+PAPER_COST_SOURCE_FALLBACK = "fallback_exit_no_fresh_quote"
+PAPER_EXIT_FALLBACK_SLIPPAGE_BPS = 25.0
+PAPER_COST_FLOOR_BPS = 5.0
 
 
 def _usable_cost_quote(intent: OrderIntent) -> tuple[dict | None, str | None]:
@@ -94,38 +98,123 @@ def _usable_cost_quote(intent: OrderIntent) -> tuple[dict | None, str | None]:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             return None, f"execution_cost_quote {key} is not a non-negative number"
         rates[key] = float(value)
+        if value >= _BPS:
+            return None, f"execution_cost_quote {key} must be below 10000"
+    topup = quote.get("floor_topup_bps", 0.0)
+    if isinstance(topup, bool) or not isinstance(topup, (int, float)) or not math.isfinite(topup) or topup < 0:
+        return None, "execution_cost_quote floor_topup_bps is not a non-negative number"
     return {**quote, **rates}, None
 
 
-def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None, *, record: bool = True) -> Trade:
-    """Simulate a paper fill at the current mark price, priced with the engine's cost quote when present.
+def _fresh_paper_cost_quote(intent: OrderIntent, strategy_id: str, mark: float) -> dict:
+    """Ask the canonical engine at fill time, independently of an evaluation quote."""
+    from src.services import strategy_service, paper_confirmed
 
-    Without a usable quote the fill keeps the bare mark price and no fee, and
-    the journal says so; an absent quote is never booked as zero costs.
-    """
+    row = strategy_service._get_row(strategy_id)
+    strategy = strategy_service._stateless_strategy_dict(row)
+    strategy.update(strategy_service.PAPER_EVALUATION_FIELDS)
+    strategy["prior_30d_quote_volume"] = paper_confirmed.prior_30d_quote_volume(strategy_id)
+    response = mangrove_ai_client().execution.paper_cost_quote({
+        "strategy": strategy, "side": intent.side, "reference_price": mark,
+        "quantity": intent.amount,
+    })
+    data = response if isinstance(response, dict) else response.model_dump(exclude_none=True)
+    if not isinstance(data, dict):
+        raise SdkError("Fresh paper quote response was not an object.")
+    return data
+
+
+def _last_quoted_paper_fee(strategy_id: str) -> dict:
+    """A known earlier engine fee is evidence, never a current venue schedule."""
+    from src.services import broker_store
+
+    now = datetime.now(timezone.utc)
+    with broker_store.connection() as conn:
+        rows = conn.execute("SELECT id,fees_json,executed_at FROM trades WHERE strategy_id=? "
+                            "AND mode='paper' AND status='simulated' ORDER BY julianday(executed_at) DESC,id DESC",
+                            (strategy_id,))
+        for row in rows:
+            try:
+                fees = json.loads(row["fees_json"] or "{}")
+                if not isinstance(fees, dict):
+                    raise ValueError("invalid fee receipt")
+                costs = fees.get("paper_costs") or {}
+                if not isinstance(costs, dict):
+                    raise ValueError("invalid fee receipt")
+                fee = costs.get("fee_bps")
+                if costs.get("source") != PAPER_COST_SOURCE_QUOTE:
+                    continue
+                if (isinstance(fee, bool) or not isinstance(fee, (int, float))
+                        or not math.isfinite(fee) or not 0 <= fee < _BPS):
+                    raise ValueError("invalid recorded fee")
+                quoted_at = costs.get("quoted_at") or row["executed_at"]
+                at = datetime.fromisoformat(quoted_at.replace("Z", "+00:00"))
+                booked_at = datetime.fromisoformat(row["executed_at"].replace("Z", "+00:00"))
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if booked_at.tzinfo is None:
+                    booked_at = booked_at.replace(tzinfo=timezone.utc)
+                if at > now or booked_at > now:
+                    raise ValueError("future fee receipt")
+                age = (now - at).total_seconds()
+            except (ValueError, TypeError, AttributeError):
+                _log.warning("paper.fee.invalid_receipt", strategy_id=strategy_id, trade_id=row["id"])
+                continue
+            return {"fee_bps": fee, "fee_known": True, "fee_source": "last_engine_quote",
+                    "fee_source_quoted_at": quoted_at, "fee_source_age_seconds": age}
+
+    return {"fee_bps": 0.0, "fee_known": False, "fee_source": "unknown",
+            "fee_source_quoted_at": None, "fee_source_age_seconds": None}
+
+
+def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None, *, record: bool = True) -> Trade:
+    """Fresh engine pricing for entries; protective exits retain a flagged fallback."""
     mark = _fetch_mark_price(intent.symbol)
-    quote, missing = _usable_cost_quote(intent)
-    fill_price, fee = mark, 0.0
-    if quote is not None:
-        adverse = quote["slippage_bps"] / _BPS
-        fill_price = mark * (1 + adverse) if intent.side == "buy" else mark * (1 - adverse)
-        fee = intent.amount * fill_price * quote["fee_bps"] / _BPS
-        paper_costs = {
-            "source": PAPER_COST_SOURCE_QUOTE,
-            "reference_price": mark,
-            "fee_amount": fee,
-            "fee_asset": "USDC",
-            **{k: quote.get(k) for k in (*_QUOTE_RATES, "floor_topup_bps", "fee_model", "slippage_model", "basis")},
-        }
-    else:
-        paper_costs = {"source": PAPER_COST_SOURCE_FALLBACK, "reference_price": mark, "reason": missing}
-        _log.warning(
-            "order.paper.cost_quote_missing",
-            strategy_id=strategy_id,
-            symbol=intent.symbol,
-            side=intent.side,
-            reason=missing,
-        )
+    quoted_at = None
+    try:
+        fresh = _fresh_paper_cost_quote(intent, strategy_id, mark)
+        quoted_at = fresh.get("quoted_at")
+        quoted_intent = intent.model_copy(update={
+            "execution_cost_quote": fresh.get("execution_cost_quote"),
+            "execution_cost_quote_reason": fresh.get("execution_cost_quote_reason"),
+        })
+        quote, missing = _usable_cost_quote(quoted_intent)
+    except Exception as exc:
+        quote, missing = None, "fresh_quote_failed: " + type(exc).__name__ + ": " + str(exc)[:200]
+    source = PAPER_COST_SOURCE_QUOTE
+    fallback = {}
+    if quote is None:
+        if intent.action != "exit":
+            raise SdkError("Paper entry refused: fresh execution cost quote unavailable: " + str(missing))
+        fallback = _last_quoted_paper_fee(strategy_id)
+        quote = {"fee_bps": fallback["fee_bps"], "slippage_bps": PAPER_EXIT_FALLBACK_SLIPPAGE_BPS,
+                 "floor_topup_bps": 0.0, "fee_model": "last_known_or_unknown",
+                 "slippage_model": "exit_fallback_25bps", "basis": "reference_notional"}
+        source = PAPER_COST_SOURCE_FALLBACK
+        _log.warning("order.paper.cost_quote_missing", strategy_id=strategy_id,
+                     symbol=intent.symbol, side=intent.side, reason=missing)
+    # The fee is charged on the slipped price. Solve the combined floor on the
+    # reference notional, separately for buys and sells; the rates do not just add.
+    fee_rate = quote["fee_bps"] / _BPS
+    required_slip = max(0.0, (PAPER_COST_FLOOR_BPS / _BPS - fee_rate)
+                        / (1 + fee_rate if intent.side == "buy" else 1 - fee_rate))
+    floor_added = max(0.0, required_slip * _BPS - quote["slippage_bps"])
+    quote = {**quote, "slippage_bps": quote["slippage_bps"] + floor_added,
+             "floor_topup_bps": float(quote.get("floor_topup_bps") or 0.0) + floor_added}
+    adverse = quote["slippage_bps"] / _BPS
+    fill_price = mark * (1 + adverse) if intent.side == "buy" else mark * (1 - adverse)
+    fee = intent.amount * fill_price * quote["fee_bps"] / _BPS
+    paper_costs = {
+        "source": source,
+        "reference_price": mark,
+        "quoted_at": quoted_at if source == PAPER_COST_SOURCE_QUOTE else None,
+        **fallback,
+        "fee_amount": fee,
+        "fee_asset": "USDC",
+        **{k: quote.get(k) for k in (*_QUOTE_RATES, "floor_topup_bps", "fee_model", "slippage_model", "basis")},
+    }
+    if missing is not None:
+        paper_costs["reason"] = missing
     # Convention: "buy" spends USDC for the asset; "sell" does the reverse.
     # The fee is paid in USDC: added to a buy's spend, taken from a sell's proceeds.
     if intent.side == "buy":
