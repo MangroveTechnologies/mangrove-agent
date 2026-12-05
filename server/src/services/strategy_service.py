@@ -190,6 +190,9 @@ def _map_engine_order(o: dict) -> dict | None:
         "engine_order_id": o.get("order_id"),
         "stop_loss": o.get("stop_loss_price"),
         "take_profit": o.get("take_profit_price"),
+        "execution_cost_quote": o.get("execution_cost_quote"),
+        "execution_cost_quote_reason": o.get("execution_cost_quote_reason"),
+        "exit_reason": o.get("exit_reason") or ("TP" if o.get("order_type") == "take_profit" else None),
     }
 
 
@@ -298,6 +301,7 @@ class StrategyDetailResponse(BaseModel):
     exit: list[dict[str, Any]]
     execution_config: dict[str, Any]
     market_context: StrategyMarketContext | None = None
+    paper_execution_context: dict[str, Any] | None = None
     execution_venue: ExecutionVenueResponse | None = None
     generation_report: dict[str, Any] | None = None
     created_at: datetime
@@ -330,6 +334,10 @@ def _resolve_evaluation_lane(row: Any) -> str:
         except (KeyError, IndexError, TypeError):
             lane = None
     return lane or getattr(app_config, "EVALUATION_LANE", None) or "server"
+
+
+# Asks MangroveAI to price a paper evaluation's orders for this agent's live venue: DEX wallet swaps.
+PAPER_EVALUATION_FIELDS = {"trading_mode": "paper", "execution_venue": "onchain"}
 
 
 def _stateless_strategy_dict(row: Any) -> dict[str, Any]:
@@ -378,6 +386,8 @@ def configure_market(strategy_id: str, market: StrategyMarketContext) -> Strateg
             raise StrategyInvalidStatusTransition("Market configuration requires an inactive stateless strategy.")
         if market.base_token != row["asset"]:
             raise SdkError("Market base token must match the strategy asset.")
+        if row["paper_execution_context_json"] and market.quote_token != "USD":
+            raise SdkError("An explicit USD paper book must keep a USD evaluation market.")
         conn = get_connection()
         for table in ("trades", "broker_orders", "positions"):
             if conn.execute(f"SELECT 1 FROM {table} WHERE strategy_id=? LIMIT 1", (strategy_id,)).fetchone():
@@ -410,6 +420,7 @@ def _row_to_response(row: Any) -> StrategyDetailResponse:
         exit=json.loads(row["exit_json"] or "[]"),
         execution_config=json.loads(row["execution_config_json"] or "{}"),
         market_context=_market_context(row) or None,
+        paper_execution_context=json.loads(row["paper_execution_context_json"] or "null") if "paper_execution_context_json" in row.keys() else None,
         execution_venue=ExecutionVenueResponse(**dict(route)) if route else None,
         generation_report=json.loads(row["generation_report_json"]) if row["generation_report_json"] else None,
         created_at=datetime.fromisoformat(row["created_at"]),
@@ -677,8 +688,11 @@ def _tick_locked(strategy_id: str) -> None:
                 # from our SQLite (persisted below after every tick) and the
                 # engine writes nothing server-side. Triggered exits arrive
                 # in new_orders as status='filled', same as the by-id lane.
+                payload = _stateless_strategy_dict(row)
+                if mode == "paper":
+                    payload.update(PAPER_EVALUATION_FIELDS)
                 sdk_resp = mangrove_ai_client().execution.evaluate_by_object(
-                    _stateless_strategy_dict(row),
+                    payload,
                     persist=False,
                     open_positions=json.loads(row["open_positions_json"] or "[]"),
                 )

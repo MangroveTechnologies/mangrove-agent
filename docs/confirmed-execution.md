@@ -11,10 +11,45 @@ separate paper journal records the paper executor's simulated fill price and
 amounts atomically with the position, prospective bracket template, order dedup
 key and book revision. The next tick supplies that actual simulated book and
 one net close per fully closed paper position. An engine exit estimate cannot
-advance paper risk until the simulated fill is recorded and delivered. Paper
-fills have no venue fees; their net PnL uses actual simulated entry and exit
-prices. Historical paper fills without complete journal evidence hold entries
+advance paper risk until the simulated fill is recorded and delivered.
+Historical paper fills without complete journal evidence hold entries
 while recorded protective templates remain available.
+
+## Paper execution costs
+
+Paper evaluations by object send `trading_mode: "paper"` and
+`execution_venue: "onchain"`, the venue this agent's LIVE strategies trade on;
+LIVE evaluations send neither. Before every simulated fill, including protective
+and manual exits, the agent requests `execution.paper_cost_quote` with the current
+mark, size, execution venue and complete pre-fill rolling volume. Evaluation-time
+quotes are informative; they cannot substitute for this fresh request.
+
+The fresh `execution_cost_quote` carries fee and slippage rates, model identities
+and `basis: "reference_notional"`. Slippage moves price against the order and
+already includes the per-fill floor; `floor_topup_bps` is informational. The fee
+applies to the resulting fill notional. On-chain quotes use zero separate venue
+fee because DEX fees sit in the swap price. Booked entry spend is returned as
+`entry_cash_flow`; complete rolling volume is independent of the risk-close
+acknowledgment cursor. Cash and PnL use actual booked amounts exactly once.
+
+If fresh pricing is unavailable or invalid, a new entry is refused before any
+fill, position or reservation is booked. An exit still executes with explicitly
+flagged `fallback_exit_no_fresh_quote`: 25 bps adverse slippage plus the last
+known engine-quoted fee, if available. Its fee source, timestamp, age and failure
+reason are recorded; absent fee evidence is explicitly `fee_known: false` and
+`fee_source: "unknown"`. Old slippage is never reused. This is degraded exit
+pricing, not a current venue quote. A normal engine quote with unavailable
+liquidity already includes its own 25 bps slippage fallback plus venue fees.
+
+Every new simulated fill enforces at least 5 bps combined realized fee and
+slippage cost on the reference notional, including explicitly configured zero
+fees. Fee rates are preserved and slippage covers any floor shortfall, with
+fee-on-fill arithmetic accounted for separately for buys and sells. Historical
+fills and stored settings are unchanged. LIVE receipts are unchanged.
+
+This path requires the SDK release containing `execution.paper_cost_quote` and
+the matching engine deployment. A source candidate does not establish either;
+the consumer pin must advance to that actual release before rollout.
 
 Paper opening capital is immutable after adoption. Paper risk, receipts and
 cash remain separate from LIVE history. A closed LIVE position does not poison
@@ -91,3 +126,45 @@ newly recorded entry time is. Ingestion failures and incomplete deliveries
 always resend it. Existing halts are not cleared by this replay. This optional field is backward compatible with
 older engines; the corrected accounting requires MangroveAI
 https://github.com/MangroveTechnologies/MangroveAI/pull/1682.
+## Paper network gas
+
+Paper gas stays off unless the saved execution config explicitly sets
+`network_fees_enabled=true`. Gas-enabled entries need an explicit route:
+`PATCH /strategies/{id}/paper-execution-context` accepts `chain_id`,
+`base_token_address`, and `quote_token_address` while the strategy is inactive
+and has no execution history. The quote address must resolve to USDC on that
+chain; the base address must match the strategy asset. Only the stateless lane
+with an explicitly recorded USD evaluation market is supported; another tape
+quote currency is refused. This configures simulation and grants no live or
+wallet authority. New explicit contexts set
+`settlement_currency="USD"`: cash, marks, engine inputs, stops, entry receipts and
+P&L all use the engine's USD unit. Existing books without a context retain their
+historical USDC labels and USD/USDC parity assumption; they are never silently
+converted. A context cannot be added to a book with execution history.
+
+Each fill obtains the provider's approximate gas units, current medium
+`maxFeePerGas`, the configured USDC spot price in native wei, and that exact token
+address's fresh USD price on the same chain. The ratio produces route USDC gas,
+then converts it to book USD; a matching ticker alone cannot authorize FX identity.
+Likewise, the route buy quote converts the desired USD notional into USDC. Core
+marks, targets and account values remain USD. New-book asset marks explicitly
+request an aggregate USD provider and reject a different or missing quote currency
+and any reported stale price. Address-bound gas conversion explicitly requests
+USD from Markets and refuses a missing currency acknowledgement. This uses read-only
+Markets calls and requires its quote response to expose `estimated_gas`.
+[1inch gas-price units](https://business.1inch.com/portal/documentation/apis/gas-price/quick-start/)
+and [spot-price units](https://business.1inch.com/portal/documentation/apis/spot-price/methods/v1.1/chainId/addresses/method/get)
+define this conversion. The max fee is a conservative simulation estimate, not
+a mined transaction's actual gas price.
+
+The estimate travels separately from engine venue fees/slippage and is booked
+once in entry spend or exit proceeds. Recorded entry cash flow includes gas;
+rolling venue-tier notional excludes it. Default-off makes no gas-provider call.
+Missing context, provider estimates, conversion prices or stale/future estimates
+refuse an entry before reservation. Protective exits remain available with
+`network_fee.known=false` when gas cannot be valued; that receipt never claims
+zero-cost network execution. Unknown gas amounts are not reconstructed later.
+The timestamp is rechecked after acquiring the booking lock. TP, SIGNAL and
+TIME_WIN closes require current known costs and nonnegative proceeds after all
+entry/exit fees and gas. A held profit-taking order leaves its position open;
+protective and manual exits remain available.

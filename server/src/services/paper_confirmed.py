@@ -7,7 +7,9 @@ paper executor's cash, positions, templates and delivered close receipts.
 from __future__ import annotations
 
 import json
+import math
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from src.models.domain import Evaluation
 from src.services import broker_store as store
@@ -58,7 +60,8 @@ def inputs(strategy_id, row, mark):
             response = json.loads(fill["sdk_response_json"] or "{}")
             for template in response.get("proposed_positions") or []:
                 templates.setdefault(template["id"], template)
-        if fill["status"] != "simulated" or fill["template_json"] is None or json.loads(fill["fees_json"] or "{}"):
+        # Paper costs are already inside input/output amounts; any other fee entry is unknown to this ledger.
+        if fill["status"] != "simulated" or fill["template_json"] is None or set(json.loads(fill["fees_json"] or "{}")) - {"paper_costs"}:
             complete = False
             continue
         intent = json.loads(fill["order_intent_json"])
@@ -85,16 +88,24 @@ def inputs(strategy_id, row, mark):
             template = templates.get(position["id"], {})
             if not template:
                 complete = False
-            opened.append(confirmed.activate_template(template, dict(position)))
+            active = confirmed.activate_template(template, dict(position))
+            # Already booked spend, including entry slippage and fees: do not price twice.
+            active["entry_cash_flow"] = -float(entry["input_amount"])
+            opened.append(active)
         else:
             exit_fill = by_id.get(position["exit_trade_id"])
             if not exit_fill or exit_fill["p_and_l"] is None or exit_fill["template_json"] is None:
                 complete = False
                 continue
-            closes.append(dict(position_id=position["id"], asset=row["asset"],
-                               entry_timestamp=position["entry_time"],
-                               exit_timestamp=position["exit_time"], booked_at=exit_fill["executed_at"],
-                               realized_pnl=float(exit_fill["p_and_l"]), exit_type="paper_fill"))
+            close = dict(position_id=position["id"], asset=row["asset"],
+                         entry_timestamp=position["entry_time"],
+                         exit_timestamp=position["exit_time"], booked_at=exit_fill["executed_at"],
+                         realized_pnl=float(exit_fill["p_and_l"]), exit_type="paper_fill")
+            # Traded notionals feed MangroveAI's 30-day volume fee tier; omitted, never zero, when unknown.
+            for side in ("entry", "exit"):
+                if position[f"{side}_price"] is not None and position[f"{side}_amount"] is not None:
+                    close[f"{side}_notional"] = float(position[f"{side}_price"] * position[f"{side}_amount"])
+            closes.append(close)
     state.update(cash_balance=float(cash), account_value=float(cash) + sum(p["position_size"] * mark for p in opened),
                  num_open_positions=len(opened), total_trades=len(closes),
                  reference_capital=float(capital), cumulative_deposits=float(capital))
@@ -118,6 +129,7 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
         raise SdkError("Paper fill price must be positive.")
     with store.connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        order_executor._recheck_paper_gas_at_booking(trade)
         row = conn.execute("SELECT status,exit_only_mode,execution_revision,book_revision FROM strategies WHERE id=?", (strategy_id,)).fetchone()
         if not row or tuple(row[k] for k in ("execution_revision", "book_revision")) != tuple(revision):
             raise SdkError("Paper book changed before fill; no fill booked.")
@@ -137,21 +149,31 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
             for prior in conn.execute("SELECT t.* FROM trades t JOIN paper_fills f ON f.trade_id=t.id WHERE f.strategy_id=?", (strategy_id,)):
                 action = json.loads(prior["order_intent_json"])["action"]
                 cash += confirmed.decimal(prior["output_amount"]) if action == "exit" else -confirmed.decimal(prior["input_amount"])
-            if quantity * price > cash:
+            if confirmed.decimal(trade.input_amount) > cash:
                 raise SdkError("Paper fill exceeds confirmed cash.")
         else:
             if row["status"] != "paper" and row["exit_only_mode"] != "paper":
                 raise SdkError("Paper exit monitor is inactive.")
             if not position or position["strategy_id"] != strategy_id or position["status"] != "open":
                 raise SdkError("Paper exit does not own an open position.")
-            entry = conn.execute("SELECT mode,status FROM trades WHERE id=?", (position["entry_trade_id"],)).fetchone()
-            if not entry or tuple(entry) != ("paper", "simulated") or quantity != confirmed.decimal(position["entry_amount"]):
+            entry = conn.execute("SELECT mode,status,input_amount FROM trades WHERE id=?", (position["entry_trade_id"],)).fetchone()
+            if not entry or (entry["mode"], entry["status"]) != ("paper", "simulated") or quantity != confirmed.decimal(position["entry_amount"]):
                 raise SdkError("Paper exit requires the exact paper-owned quantity.")
-            pnl = float(quantity * (price - confirmed.decimal(position["entry_price"])))
+            # Net of both fills' costs: proceeds after the exit fee less the entry's spend including its fee.
+            pnl = float(confirmed.decimal(trade.output_amount) - confirmed.decimal(entry["input_amount"]))
+            if intent.exit_reason in {"TP", "SIGNAL", "TIME_WIN"}:
+                costs = trade.fees.get("paper_costs", {})
+                known = (costs.get("source") == order_executor.PAPER_COST_SOURCE_QUOTE
+                         and costs.get("network_fee", {}).get("known") is True)
+                if pnl < 0 or not known:
+                    _log.info("paper.profit_exit.held", strategy_id=strategy_id,
+                              position_id=position["id"], reason=intent.exit_reason,
+                              net_pnl=pnl, current_costs_known=known)
+                    return False
         conn.execute(
             "INSERT INTO trades(id,strategy_id,evaluation_id,order_intent_json,mode,input_token,input_amount,output_token,output_amount,fill_price,fees_json,status,executed_at,p_and_l) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (trade.id, strategy_id, evaluation_id, intent.model_dump_json(), "paper", trade.input_token,
-             trade.input_amount, trade.output_token, trade.output_amount, trade.fill_price, "{}", "simulated", trade.executed_at.isoformat(), pnl),
+             trade.input_amount, trade.output_token, trade.output_amount, trade.fill_price, json.dumps(trade.fees), "simulated", trade.executed_at.isoformat(), pnl),
         )
         if intent.action == "enter":
             conn.execute(
@@ -167,16 +189,61 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
     return True
 
 
+def prior_30d_quote_volume(strategy_id):
+    """Known completed paper legs; malformed history cannot improve a fee tier."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=30)
+    total = 0.0
+    with store.connection() as conn:
+        # Bound valid history in SQL, widening by a second for SQLite timestamp
+        # precision. Python applies the exact open/closed interval below. Invalid
+        # timestamps remain visible so corrupt history is logged, never trusted.
+        rows = conn.execute(
+            "SELECT id,order_intent_json,input_amount,output_amount,fill_price,executed_at FROM trades "
+            "WHERE strategy_id=? AND mode='paper' AND status='simulated' "
+            "AND (julianday(executed_at) IS NULL OR julianday(executed_at) BETWEEN julianday(?) AND julianday(?))",
+            (strategy_id, (since - timedelta(seconds=1)).isoformat(),
+             (now + timedelta(seconds=1)).isoformat()),
+        )
+        for row in rows:
+            try:
+                at = datetime.fromisoformat(row["executed_at"].replace("Z", "+00:00"))
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if not since < at <= now:
+                    continue
+                intent = json.loads(row["order_intent_json"])
+                if not isinstance(intent, dict) or intent.get("side") not in {"buy", "sell"}:
+                    raise ValueError("invalid fill side")
+                quantity = row["output_amount"] if intent["side"] == "buy" else row["input_amount"]
+                price = row["fill_price"]
+                if any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value <= 0 for value in (quantity, price)):
+                    raise ValueError("invalid fill amount")
+                notional = quantity * price
+                if not math.isfinite(notional) or not math.isfinite(total + notional):
+                    raise ValueError("non-finite fill notional")
+                total += notional
+            except (ValueError, TypeError, AttributeError):
+                _log.warning("paper.volume.invalid_receipt", strategy_id=strategy_id, trade_id=row["id"])
+    return total
+
+
 def tick(strategy_id):
     from src.services import strategy_service as service
 
     row = service._get_row(strategy_id)
     revision = confirmed.snapshot_revision(strategy_id)
-    state, positions, closes, complete = inputs(strategy_id, row, order_executor._fetch_mark_price(row["asset"]))
+    from src.services.paper_network_fees import book_currency
+
+    mark_reader = order_executor._fetch_usd_mark_price if book_currency(strategy_id) == "USD" else order_executor._fetch_mark_price
+    state, positions, closes, complete = inputs(strategy_id, row, mark_reader(row["asset"]))
     state["allow_entries"] = bool(complete and row["status"] == "paper")
     delivered, bootstrap = confirmed.close_delivery(state, closes, complete=complete)
     payload = service._stateless_strategy_dict(row)
-    payload.update(execution_state=state, closed_positions=delivered, closed_positions_bootstrap_complete=bootstrap)
+    payload.update(execution_state=state, closed_positions=delivered, closed_positions_bootstrap_complete=bootstrap,
+                   prior_30d_quote_volume=prior_30d_quote_volume(strategy_id),
+                   **service.PAPER_EVALUATION_FIELDS)
     payload["execution_config"].update(initial_balance=state["reference_capital"], initial_cash_balance=state["reference_capital"])
     response = service.mangrove_ai_client().execution.evaluate_by_object(payload, persist=False, open_positions=positions)
     data = response.model_dump()
