@@ -57,6 +57,7 @@ class OrderIntent(BaseModel):
     # it; live never reads it. None means the engine sent no usable quote.
     execution_cost_quote: dict | None = None
     execution_cost_quote_reason: str | None = None
+    exit_reason: str | None = None
 
 
 class Evaluation(BaseModel):

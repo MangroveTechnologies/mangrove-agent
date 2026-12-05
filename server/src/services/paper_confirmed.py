@@ -129,6 +129,7 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
         raise SdkError("Paper fill price must be positive.")
     with store.connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        order_executor._recheck_paper_gas_at_booking(trade)
         row = conn.execute("SELECT status,exit_only_mode,execution_revision,book_revision FROM strategies WHERE id=?", (strategy_id,)).fetchone()
         if not row or tuple(row[k] for k in ("execution_revision", "book_revision")) != tuple(revision):
             raise SdkError("Paper book changed before fill; no fill booked.")
@@ -160,6 +161,15 @@ def fill(strategy_id, evaluation_id, intent, template, revision):
                 raise SdkError("Paper exit requires the exact paper-owned quantity.")
             # Net of both fills' costs: proceeds after the exit fee less the entry's spend including its fee.
             pnl = float(confirmed.decimal(trade.output_amount) - confirmed.decimal(entry["input_amount"]))
+            if intent.exit_reason in {"TP", "SIGNAL", "TIME_WIN"}:
+                costs = trade.fees.get("paper_costs", {})
+                known = (costs.get("source") == order_executor.PAPER_COST_SOURCE_QUOTE
+                         and costs.get("network_fee", {}).get("known") is True)
+                if pnl < 0 or not known:
+                    _log.info("paper.profit_exit.held", strategy_id=strategy_id,
+                              position_id=position["id"], reason=intent.exit_reason,
+                              net_pnl=pnl, current_costs_known=known)
+                    return False
         conn.execute(
             "INSERT INTO trades(id,strategy_id,evaluation_id,order_intent_json,mode,input_token,input_amount,output_token,output_amount,fill_price,fees_json,status,executed_at,p_and_l) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (trade.id, strategy_id, evaluation_id, intent.model_dump_json(), "paper", trade.input_token,

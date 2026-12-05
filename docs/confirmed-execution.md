@@ -126,3 +126,40 @@ newly recorded entry time is. Ingestion failures and incomplete deliveries
 always resend it. Existing halts are not cleared by this replay. This optional field is backward compatible with
 older engines; the corrected accounting requires MangroveAI
 https://github.com/MangroveTechnologies/MangroveAI/pull/1682.
+## Paper network gas
+
+Paper gas stays off unless the saved execution config explicitly sets
+`network_fees_enabled=true`. Gas-enabled entries need an explicit route:
+`PATCH /strategies/{id}/paper-execution-context` accepts `chain_id`,
+`base_token_address`, and `quote_token_address` while the strategy is inactive
+and has no execution history. The quote address must resolve to USDC on that
+chain; the base address must match the strategy asset. This sets simulation
+context only and grants no live or wallet authority. New explicit contexts set
+`settlement_currency="USD"`: cash, marks, engine inputs, stops, entry receipts and
+P&L all use the engine's USD unit. Existing books without a context retain their
+historical USDC labels and USD/USDC parity assumption; they are never silently
+converted. A context cannot be added to a book with execution history.
+
+Each fill obtains the provider's approximate gas units, current medium
+`maxFeePerGas`, the configured USDC spot price in native wei, and a fresh USDC/USD
+market price. The ratio produces route USDC gas, then converts it to book USD.
+Likewise, the route buy quote converts the desired USD notional into USDC. Core
+marks, targets and account values remain USD. This uses read-only
+Markets calls and requires its quote response to expose `estimated_gas`.
+[1inch gas-price units](https://business.1inch.com/portal/documentation/apis/gas-price/quick-start/)
+and [spot-price units](https://business.1inch.com/portal/documentation/apis/spot-price/methods/v1.1/chainId/addresses/method/get)
+define this conversion. The max fee is a conservative simulation estimate, not
+a mined transaction's actual gas price.
+
+The estimate travels separately from engine venue fees/slippage and is booked
+once in entry spend or exit proceeds. Recorded entry cash flow includes gas;
+rolling venue-tier notional excludes it. Default-off makes no gas-provider call.
+Missing context, provider estimates, conversion prices or stale/future estimates
+refuse an entry before reservation. Protective exits remain available with
+`network_fee.known=false` when gas cannot be valued; that receipt never claims
+zero-cost network execution. Unknown gas amounts are not reconstructed later.
+The timestamp is rechecked after acquiring the booking lock. TP, SIGNAL and
+TIME_WIN closes require current known costs and nonnegative proceeds after all
+entry/exit fees and gas. A held profit-taking order leaves its position open;
+protective and manual exits remain available.
+

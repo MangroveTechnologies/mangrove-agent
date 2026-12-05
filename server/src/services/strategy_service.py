@@ -192,6 +192,7 @@ def _map_engine_order(o: dict) -> dict | None:
         "take_profit": o.get("take_profit_price"),
         "execution_cost_quote": o.get("execution_cost_quote"),
         "execution_cost_quote_reason": o.get("execution_cost_quote_reason"),
+        "exit_reason": o.get("exit_reason") or ("TP" if o.get("order_type") == "take_profit" else None),
     }
 
 
@@ -300,6 +301,7 @@ class StrategyDetailResponse(BaseModel):
     exit: list[dict[str, Any]]
     execution_config: dict[str, Any]
     market_context: StrategyMarketContext | None = None
+    paper_execution_context: dict[str, Any] | None = None
     execution_venue: ExecutionVenueResponse | None = None
     generation_report: dict[str, Any] | None = None
     created_at: datetime
@@ -416,6 +418,7 @@ def _row_to_response(row: Any) -> StrategyDetailResponse:
         exit=json.loads(row["exit_json"] or "[]"),
         execution_config=json.loads(row["execution_config_json"] or "{}"),
         market_context=_market_context(row) or None,
+        paper_execution_context=json.loads(row["paper_execution_context_json"] or "null") if "paper_execution_context_json" in row.keys() else None,
         execution_venue=ExecutionVenueResponse(**dict(route)) if route else None,
         generation_report=json.loads(row["generation_report_json"]) if row["generation_report_json"] else None,
         created_at=datetime.fromisoformat(row["created_at"]),
