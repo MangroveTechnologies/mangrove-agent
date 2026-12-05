@@ -94,6 +94,11 @@ def test_context_never_infers_chain_and_gas_uses_actual_quote_currency(ledger, m
         gas.configure("s", value)
     with store.connection() as conn:
         conn.execute("UPDATE strategies SET status='inactive' WHERE id='s'")
+    with pytest.raises(SdkError, match="explicitly recorded USD"):
+        gas.configure("s", value)
+    with store.connection() as conn:
+        conn.execute("UPDATE strategies SET market_context_json=? WHERE id='s'", (json.dumps({
+            "base_token": "BTC", "quote_token": "USD", "market_data_venue": "KRAKEN"}),))
     gas.configure("s", value)
     client = MagicMock()
     client.dex.token_info.side_effect = lambda chain_id, address: SimpleNamespace(
@@ -101,6 +106,10 @@ def test_context_never_infers_chain_and_gas_uses_actual_quote_currency(ledger, m
     client.dex.gas_price.return_value = SimpleNamespace(chain_id=8453, gas={"medium": {"maxFeePerGas": "1000000000"}})
     # Native wei per ONE USDC. No dollar-peg or per-base-unit interpretation.
     client.dex.spot_price.return_value = SimpleNamespace(chain_id=8453, prices={QUOTE: "500000000000000"})
+    client.call_tool_result.return_value.result.is_error = False
+    client.call_tool_result.return_value.result.data.return_value = {
+        "chain_id": 8453, "currency": "USD", "prices": {QUOTE: "0.8"},
+    }
     monkeypatch.setattr(gas, "mangrove_markets_client", lambda: client)
     monkeypatch.setattr(paper.order_executor, "_fetch_usd_mark_price", lambda symbol: 0.8 if symbol == "USDC" else 100)
     quote = MagicMock(return_value={"estimated_gas": "200000"})

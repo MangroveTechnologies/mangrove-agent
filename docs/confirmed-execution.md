@@ -133,20 +133,24 @@ Paper gas stays off unless the saved execution config explicitly sets
 `PATCH /strategies/{id}/paper-execution-context` accepts `chain_id`,
 `base_token_address`, and `quote_token_address` while the strategy is inactive
 and has no execution history. The quote address must resolve to USDC on that
-chain; the base address must match the strategy asset. This sets simulation
-context only and grants no live or wallet authority. New explicit contexts set
+chain; the base address must match the strategy asset. Only the stateless lane
+with an explicitly recorded USD evaluation market is supported; another tape
+quote currency is refused. This configures simulation and grants no live or
+wallet authority. New explicit contexts set
 `settlement_currency="USD"`: cash, marks, engine inputs, stops, entry receipts and
 P&L all use the engine's USD unit. Existing books without a context retain their
 historical USDC labels and USD/USDC parity assumption; they are never silently
 converted. A context cannot be added to a book with execution history.
 
 Each fill obtains the provider's approximate gas units, current medium
-`maxFeePerGas`, the configured USDC spot price in native wei, and a fresh USDC/USD
-market price. The ratio produces route USDC gas, then converts it to book USD.
+`maxFeePerGas`, the configured USDC spot price in native wei, and that exact token
+address's fresh USD price on the same chain. The ratio produces route USDC gas,
+then converts it to book USD; a matching ticker alone cannot authorize FX identity.
 Likewise, the route buy quote converts the desired USD notional into USDC. Core
-marks, targets and account values remain USD. New-book marks and USDC conversion
-explicitly request an aggregate USD provider and reject a different or missing
-quote currency and any reported stale price. This uses read-only
+marks, targets and account values remain USD. New-book asset marks explicitly
+request an aggregate USD provider and reject a different or missing quote currency
+and any reported stale price. Address-bound gas conversion explicitly requests
+USD from Markets and refuses a missing currency acknowledgement. This uses read-only
 Markets calls and requires its quote response to expose `estimated_gas`.
 [1inch gas-price units](https://business.1inch.com/portal/documentation/apis/gas-price/quick-start/)
 and [spot-price units](https://business.1inch.com/portal/documentation/apis/spot-price/methods/v1.1/chainId/addresses/method/get)

@@ -386,6 +386,8 @@ def configure_market(strategy_id: str, market: StrategyMarketContext) -> Strateg
             raise StrategyInvalidStatusTransition("Market configuration requires an inactive stateless strategy.")
         if market.base_token != row["asset"]:
             raise SdkError("Market base token must match the strategy asset.")
+        if row["paper_execution_context_json"] and market.quote_token != "USD":
+            raise SdkError("An explicit USD paper book must keep a USD evaluation market.")
         conn = get_connection()
         for table in ("trades", "broker_orders", "positions"):
             if conn.execute(f"SELECT 1 FROM {table} WHERE strategy_id=? LIMIT 1", (strategy_id,)).fetchone():
