@@ -180,3 +180,56 @@ server admission health. A pending cumulative voucher can block its own channel;
 there is no safe generic skip or refund based solely on absence of a server row.
 Once server admission is repaired, recovering the original request can replay
 that existing authorization. No new allowance, deposit, or voucher is needed.
+
+## Explicit separate test channel
+
+For Base Sepolia, the independent human custody interface can select a separate
+channel for the same wallet. New deposit preparation and new tool vouchers read
+that exact public selection from custody; an agent-writable configuration value
+cannot silently choose it. A saved setup binds its channel salt, and preparation
+refuses if the human selection no longer matches. Legacy setups retain the zero
+salt. No tool call generates a replacement channel or authorizes its funding.
+
+Selecting a channel does not transfer existing escrow, increase an allowance,
+clear holds, or resolve an old operation. The new channel requires separate exact
+funding approval and sufficient unallocated allowance under all existing custody
+limits. Old deposit/voucher recovery uses the saved channel configuration and
+proof, even after selection changes. Refund preparation remains bound to the
+explicit existing channel rather than the currently selected test channel.
+
+A fresh test request must be deliberately distinct from recovery of the old
+request. Pending request fingerprints remain deduplicated across channel
+selection; selecting another channel must not turn an automatic retry of the
+same BTC lookup into another payment. Use an independently requested operation
+with its own explicit operation ID, or a different requested tool input, after
+the new channel is confirmed ready. The old request and its holds remain intact.
+
+The installed human terminal entry point is:
+
+```bash
+/Library/MangroveCustody/app/.venv/bin/python -I \
+  /Library/MangroveCustody/app/scripts/custody-test-channel.py \
+  --action select --request-id ad3886b3-0058-45d5-90d4-32ddce45a929
+```
+
+Run as the enrolled human desktop account, not the restricted agent or root.
+The command displays the current wallet and service and requires the exact
+`CREATE TEST CHANNEL` confirmation. Reuse the same request ID after interruption;
+do not generate a replacement ID to bypass a pending setup. Selection is public
+metadata, not an on-chain deposit. It preserves the previous setup in custody's
+selection history and cannot approve funding or change allowance/deposit caps.
+Use `--action status` to inspect the current public selection without changing it.
+
+After selection, use Wallet approvals to review the total allowance and exact
+funding separately. A test channel starts empty: it cannot spend the old channel's
+escrow. The minimum deposit remains 5 USDC, with the separately disclosed
+0.000001-USDC funding charge inside the allocation. Existing commitments and
+diagnostic holds still count against the wallet-wide allowance. If either that
+allowance or custody's deposit ceiling is insufficient, stop at the diagnostic;
+never reset usage or history to make a test fit.
+
+Return reconciliation uses each retained deposit's original channel terms, not
+the current selection. Each balance refresh checks at most one confirmed channel
+with the existing RPC deadline, advancing a durable cursor so a failing channel
+does not starve the others. Only finalized return evidence for that exact channel
+may release its allocation; selecting a new empty channel releases nothing.

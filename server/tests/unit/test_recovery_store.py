@@ -46,16 +46,16 @@ def test_first_remote_deposit_uses_real_encryption_and_survives_restart(store, m
     channel = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     monkeypatch.setattr(batch, '_identity', lambda: (config['payer'], network))
     monkeypatch.setattr(batch, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(batch, '_deposit_terms', lambda *_: ({'amount': '0'}, config, channel))
+    monkeypatch.setattr(batch, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, config, channel))
     monkeypatch.setattr(batch, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     monkeypatch.setattr(batch, 'reconcile_cancelled_deposits', lambda: None)
-    first = batch._prepare_deposit(top_up=True, amount_usdc='10')
+    first = batch._prepare_deposit(top_up=True, amount_usdc='10', funding_mode=None)
     stored = sqlite.get_connection().execute('SELECT request FROM x402_batch_deposits').fetchone()[0]
     assert json.loads(Fernet(key_before).decrypt(stored))['approval'] == first['approvalRequest']
     sqlite.reset_connection()
     fernet.reset_master_key_cache()
     recovery_store.initialize()
-    second = batch._prepare_deposit(top_up=True, amount_usdc='10')
+    second = batch._prepare_deposit(top_up=True, amount_usdc='10', funding_mode=None)
     assert second == first
     assert (store / 'master.key').read_bytes() == key_before
     assert (store / 'master.key').stat().st_mode & 0o777 == 0o600

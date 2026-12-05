@@ -39,6 +39,38 @@ from src.shared.x402.siwx import SIWX_HEADER, build_siwx_header
 MINIMUM_DEPOSIT = 5_000_000
 FUNDING_CHARGE = 1
 STANDALONE_FUNDING = 'standalone_funding'
+LEGACY_CHANNEL_SALT = '0x' + '00' * 32
+
+
+def selected_channel_salt(wallet, network, *, expected=None):
+    """Read human-selected channel identity, never generate it from a tool call.
+
+    This selection is public metadata owned by custody. All old deposit and
+    voucher recovery paths continue using their saved exact channel config.
+    """
+    from src.custody import client
+    salt = LEGACY_CHANNEL_SALT
+    if client.configured():
+        snapshot = client.call('guided_setup_status', {})
+        endpoint = httpx.URL(_endpoint('channel-status'))
+        if not isinstance(snapshot, dict):
+            raise ChannelUnavailable('Protected channel selection is unavailable.')
+        try:
+            origin = httpx.URL(snapshot.get('service_origin') or '')
+        except (httpx.InvalidURL, TypeError):
+            raise ChannelUnavailable('Protected channel selection has an invalid service identity.') from None
+        if (str(snapshot.get('selected_wallet', '')).lower() != wallet.lower()
+                or f"eip155:{snapshot.get('chain_id')}" != network
+                or (origin.scheme, origin.host, origin.port) != (endpoint.scheme, endpoint.host, endpoint.port)):
+            raise ChannelUnavailable('Protected channel selection does not match this wallet and service.')
+        salt = snapshot.get('channel_salt', LEGACY_CHANNEL_SALT)
+    if not isinstance(salt, str) or not re.fullmatch(r'0x[0-9a-f]{64}', salt):
+        raise ChannelUnavailable('Protected channel selection is invalid.')
+    if salt != LEGACY_CHANNEL_SALT and network != 'eip155:84532':
+        raise ChannelUnavailable('Separate test channels are restricted to Base Sepolia.')
+    if expected is not None and expected != salt:
+        raise ChannelUnavailable('Channel selection changed; recover the saved setup without replacing it.')
+    return salt
 
 
 def deposit_amount(value):
@@ -196,7 +228,11 @@ def status():
     return {'enabled': True, **body, 'pendingDeposits': pending}
 
 
-def _deposit_terms(wallet, network, endpoint="channel-deposit"):
+def _deposit_terms(wallet, network, endpoint="channel-deposit", *, channel_salt=None):
+    # Refunds target the explicit existing channel, even after human selection
+    # moves to another channel. The caller checks the complete computed ID.
+    salt = (bytes32(channel_salt or LEGACY_CHANNEL_SALT) if endpoint == 'channel-refund' else
+            selected_channel_salt(wallet, network, expected=channel_salt))
     code, body = request('GET', endpoint)
     accepts = body.get('accepts')
     if code != 402 or body.get('x402Version') != 2 or not isinstance(accepts, list):
@@ -216,7 +252,7 @@ def _deposit_terms(wallet, network, endpoint="channel-deposit"):
         raise ChannelUnavailable('Unsupported escrow authorization method.')
     config = dict(payer=wallet, payerAuthorizer=wallet, receiver=to_checksum_address(terms['payTo']),
                   receiverAuthorizer=to_checksum_address(extra['receiverAuthorizer']), token=to_checksum_address(terms['asset']),
-                  withdrawDelay=extra['withdrawDelay'], salt='0x' + '00' * 32)
+                  withdrawDelay=extra['withdrawDelay'], salt=salt)
     key = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     validate(domain=get_batch_settlement_eip712_domain(int(network.split(':')[1])), types=VOUCHER_TYPES,
              primary_type='Voucher', message={'channelId': key, 'maxClaimableAmount': 0},
@@ -265,8 +301,9 @@ def reconcile_cancelled_deposits():
                          (spend_service._now(), row['id'], row['request']))
 
 
-def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING):
-    result = _prepare_deposit(top_up=top_up, amount_usdc=amount_usdc, funding_mode=funding_mode)
+def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):
+    result = _prepare_deposit(top_up=top_up, amount_usdc=amount_usdc, funding_mode=funding_mode,
+                              channel_salt=channel_salt)
     if result.get('state') != 'approval_required':
         return result
     from src.custody import client, runtime
@@ -288,14 +325,14 @@ def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_F
     return result
 
 
-def _prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING):
+def _prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):
     if funding_mode not in {None, 'first_paid_tool', STANDALONE_FUNDING}:
         raise ChannelUnavailable('Unsupported funding mode.')
     requested = deposit_amount(amount_usdc)
     wallet, network = _identity()
     reconcile_cancelled_deposits()
     inventory = status()  # Never convert failure or missing server state into zero funds.
-    terms, config, key = _deposit_terms(wallet, network)
+    terms, config, key = _deposit_terms(wallet, network, channel_salt=channel_salt)
     matching = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
     chain = channel_chain_state(key, network)
     if chain['withdrawRequestedAt']:
@@ -726,7 +763,8 @@ def prepare_refund(channel_id):
     unused = amount(current['availableAmount'])
     if unused <= 0:
         raise ChannelUnavailable('No unused escrow funds are available.')
-    terms, config, expected_key = _deposit_terms(wallet, network, 'channel-refund')
+    refund_salt = current['channelConfig']['salt']
+    terms, config, expected_key = _deposit_terms(wallet, network, 'channel-refund', channel_salt=refund_salt)
     if expected_key != key:
         raise ChannelUnavailable('Refund terms do not match the existing channel.')
     cumulative = amount(current['chargedCumulativeAmount'])

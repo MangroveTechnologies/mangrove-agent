@@ -168,6 +168,9 @@ def guided_review_summary(plan, *, include_next_steps=True):
     if terms.get('funding_mode') == 'standalone_funding' and terms['funding_micro_usd']:
         lines += ['Funding charge: 0.000001 USDC, taken from the deposited allocation after confirmed funding.',
                   'Tool spending remains separate. Exact deposit and charge approval follows allowance approval.']
+    if terms.get('channel_salt', '0x' + '00' * 32) != '0x' + '00' * 32:
+        lines += ['Separate test channel: ' + terms.get('channel_id', terms['channel_salt']),
+                  'Existing channels and their pending payments remain preserved.']
     if terms.get('funding_mode') == 'first_paid_tool' and terms['funding_micro_usd']:
         lines += ['Funding accompanies your first paid tool call after separate deposit approval.',
                   'The tool charge uses this allowance and stays within your per-payment limit.']

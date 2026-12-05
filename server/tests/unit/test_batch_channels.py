@@ -141,7 +141,7 @@ def test_prepare_reuses_existing_funds_instead_of_depositing(storage, terms, mon
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '4670000', 'canAuthorize': True}
     monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     assert service.prepare_deposit(funding_mode=None) == {'state': 'ready', 'channelId': terms[2]['channelId'], 'availableAmount': '4670000'}
     with spend_service._budget_transaction() as conn:
@@ -152,7 +152,7 @@ def test_lost_server_state_with_existing_chain_money_does_not_deposit(storage, t
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     with pytest.raises(ChannelUnavailable, match='Existing on-chain escrow'):
         service.prepare_deposit(funding_mode=None)
@@ -164,7 +164,7 @@ def test_failed_status_lookup_never_becomes_deposit_permission(storage, monkeypa
     def fail():
         raise ChannelUnavailable('Cannot verify existing funds')
     monkeypatch.setattr(service, 'status', fail)
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: pytest.fail('Deposit terms requested after failed status'))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: pytest.fail('Deposit terms requested after failed status'))
     with pytest.raises(ChannelUnavailable):
         service.prepare_deposit(funding_mode=None)
 
@@ -179,7 +179,7 @@ def test_cancellation_requires_exact_custody_tombstone(storage, terms, monkeypat
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(funding_mode=None, amount_usdc='10')
     monkeypatch.setattr(runtime, '_active', False)
@@ -205,7 +205,7 @@ def test_deposit_preparation_survives_restart_without_new_nonce(storage, terms, 
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     first = service.prepare_deposit(funding_mode=None, amount_usdc=chosen)
     sqlite.reset_connection()
@@ -231,7 +231,7 @@ def test_deposit_respects_server_minimum(storage, terms, monkeypatch):
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: (
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: (
         {'extra': {'minDeposit': '10000000'}}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     with pytest.raises(ChannelUnavailable, match='server minimum'):
@@ -254,7 +254,81 @@ def test_explicit_funding_price_requires_official_terms(monkeypatch, terms):
         service._deposit_terms(terms[1]['payer'], terms[0])
 
 
-@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay'])
+@pytest.fixture
+def protected_channel_selection(monkeypatch, terms):
+    from src.custody import client
+    from src.services import batch_payment_service as service
+    snapshot = {'selected_wallet': terms[1]['payer'], 'chain_id': 84532,
+                'service_origin': 'https://example.com', 'channel_salt': '0x' + 'a1' * 32}
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    monkeypatch.setattr(client, 'call', lambda operation, arguments: dict(snapshot))
+    monkeypatch.setattr(service, '_endpoint', lambda _: 'https://example.com/api/v1/x402/channel-status')
+    return snapshot
+
+
+def test_selected_channel_is_protected_metadata_and_legacy_default(monkeypatch, terms, protected_channel_selection):
+    from src.services import batch_payment_service as service
+    snapshot = protected_channel_selection
+    assert service.selected_channel_salt(terms[1]['payer'], terms[0]) == snapshot['channel_salt']
+    with pytest.raises(ChannelUnavailable, match='selection changed'):
+        service.selected_channel_salt(terms[1]['payer'], terms[0], expected=service.LEGACY_CHANNEL_SALT)
+    snapshot.pop('channel_salt')
+    assert service.selected_channel_salt(terms[1]['payer'], terms[0]) == service.LEGACY_CHANNEL_SALT
+
+
+@pytest.mark.parametrize('field,value', [
+    ('channel_salt', '0x1234'), ('channel_salt', None),
+    ('selected_wallet', '0x' + '99' * 20), ('chain_id', 8453),
+    ('service_origin', 'https://untrusted.example'),
+])
+def test_selected_channel_rejects_changed_identity(terms, protected_channel_selection, field, value):
+    from src.services import batch_payment_service as service
+    protected_channel_selection[field] = value
+    with pytest.raises(ChannelUnavailable):
+        service.selected_channel_salt(terms[1]['payer'], terms[0])
+
+
+def test_new_deposit_uses_selected_channel_without_repricing_or_extra_fee(monkeypatch, terms, protected_channel_selection):
+    from src.services import batch_payment_service as service
+    body = {'x402Version': 2, 'accepts': [{'scheme': 'batch-settlement', 'network': terms[0], 'amount': '1',
+        'asset': terms[1]['token'], 'payTo': terms[1]['receiver'], 'maxTimeoutSeconds': 600,
+        'extra': {'receiverAuthorizer': terms[1]['receiverAuthorizer'], 'withdrawDelay': 86400,
+                  'fundingMode': 'standalone_funding', 'fundingCharge': '1'}}]}
+    monkeypatch.setattr(service, 'request', lambda *_: (402, body))
+    req, config, key = service._deposit_terms(terms[1]['payer'], terms[0],
+        channel_salt=protected_channel_selection['channel_salt'])
+    assert req['amount'] == '1'
+    assert config == {**terms[1], 'salt': protected_channel_selection['channel_salt']}
+    assert key != terms[2]['channelId']
+    assert key == compute_channel_id(ChannelConfig.from_dict(config), terms[0]).lower()
+    body['accepts'][0]['amount'] = '0'
+    old_req, old_config, old_key = service._deposit_terms(terms[1]['payer'], terms[0], 'channel-refund')
+    assert old_key == terms[2]['channelId']  # Old channel stays refundable after selection changes.
+    assert old_config == terms[1]
+
+
+def test_paid_sdk_selects_new_channel_without_touching_old_pending_operation(monkeypatch, terms, protected_channel_selection):
+    from types import SimpleNamespace
+    from x402.schemas import PaymentRequirements
+    from src.services import batch_payer
+    selected = []
+    def recover(key):
+        selected.append(key)
+        raise ChannelUnavailable('Synthetic stop before inventory or signing')
+    monkeypatch.setattr(batch_payer, 'recover_channel_operation', recover)
+    parent = SimpleNamespace(address=terms[1]['payer'], _resource='https://example.com/api/v1/market')
+    scheme = batch_payer.GuardedBatchScheme(parent)
+    req = PaymentRequirements(scheme='batch-settlement', network=terms[0], amount='100000',
+        asset=terms[1]['token'], pay_to=terms[1]['receiver'], max_timeout_seconds=300,
+        extra={'receiverAuthorizer': terms[1]['receiverAuthorizer'], 'withdrawDelay': 86400})
+    with pytest.raises(ChannelUnavailable, match='Synthetic stop'):
+        scheme.create_payment_payload(req)
+    expected = {**terms[1], 'salt': protected_channel_selection['channel_salt']}
+    assert selected == [compute_channel_id(ChannelConfig.from_dict(expected), terms[0]).lower()]
+    assert terms[2]['channelId'] not in selected
+
+
+@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay', 'separate_channel'])
 def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(storage, terms, monkeypatch, tmp_path, failure):
     from eth_account import Account
     from eth_account.messages import encode_typed_data
@@ -272,6 +346,17 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
         monkeypatch.setattr(app_config, 'X402_SPEND_CAP_USD', 0)
     account = Account.create()
     terms[1].update(payer=account.address, payerAuthorizer=account.address)
+    old_row = None
+    if failure == 'separate_channel':
+        old_key = compute_channel_id(ChannelConfig.from_dict(terms[1]), terms[0]).lower()
+        storage.reconcile(terms[0], dict(terms[1]), {**terms[2], 'channelId': old_key})
+        old_operation, _ = payment_operations.begin('preserved-old-request')
+        with spend_service._budget_transaction() as conn:
+            conn.execute('UPDATE x402_batch_channels SET pending_operation=? WHERE channel_id=?',
+                         (old_operation['id'], old_key))
+            old_row = dict(conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (old_key,)).fetchone())
+        terms[1]['salt'] = '0x' + 'a1' * 32
+        monkeypatch.setattr(batch_payment_service, 'selected_channel_salt', lambda *_: terms[1]['salt'])
     key = compute_channel_id(ChannelConfig.from_dict(terms[1]), terms[0]).lower()
     terms[2]['channelId'] = key
     terms[2]['chargedCumulativeAmount'] = '0'
@@ -345,6 +430,8 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
             import asyncio
             import base64
             import httpx
+            # A later human channel selection must not rewrite this proof.
+            monkeypatch.setattr(batch_payment_service, 'selected_channel_salt', lambda *_: '0x' + 'a1' * 32)
             batch_payer.restore_prepared_proof(operation['id'])
             signing_calls_before_replay = len(calls)
             monkeypatch.setattr(x402_payer, 'resolve_payer_wallet', lambda _: account.address)
@@ -433,6 +520,10 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
         assert batch_payer.accept_receipt(receipt, reservation_ids=parent.reservations) is None
         receipt['extra']['chargedAmount'] = '1000'
         assert batch_payer.accept_receipt(receipt, operation_id='other-operation') is None
+        if old_row is not None:
+            with spend_service._budget_transaction() as conn:
+                assert dict(conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (old_key,)).fetchone()) == old_row
+                assert conn.execute('SELECT state FROM x402_operations WHERE id=?', (old_operation['id'],)).fetchone()[0] == 'pending'
     finally:
         payment_operations.current_operation.reset(token)
 
@@ -444,7 +535,7 @@ def test_exhausted_ready_channel_can_be_topped_up(storage, terms, monkeypatch):
     entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '0', 'canAuthorize': False}
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '5000000', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(funding_mode=None, top_up=True)
     assert prepared['state'] == 'approval_required'
@@ -490,7 +581,7 @@ def test_refund_retries_identical_operation_until_finalized(storage, terms, monk
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '4670000', 'canAuthorize': True}
     monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     prepared = service.prepare_refund(terms[2]['channelId'])
     with pytest.raises(ChannelUnavailable, match='refund'):
         storage.acquire(terms[2]['channelId'], 'another', '0')
@@ -565,7 +656,7 @@ def test_expire_deposit_requires_finalized_expiry_and_unused_nonce(storage, term
     monkeypatch.setattr(service, 'get_payer_wallet', lambda: terms[1]['payer'])
     monkeypatch.setattr(service, 'get_network', lambda: terms[0])
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(funding_mode=None)
     proof = {'timestamp': int(time.time()), 'consumed': False}
@@ -655,7 +746,7 @@ def test_deposit_review_status_binds_exact_persisted_request(storage, terms, mon
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(funding_mode=None, amount_usdc='5')
     sqlite.reset_connection()
@@ -678,7 +769,7 @@ def test_confirmed_deposit_recovers_original_receipt_without_resubmission(storag
     from src.services import batch_payment_service as service
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(funding_mode=None)
     identifier = prepared['depositId']

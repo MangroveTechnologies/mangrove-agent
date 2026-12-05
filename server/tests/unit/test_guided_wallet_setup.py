@@ -45,7 +45,7 @@ def guided(monkeypatch, tmp_path):
 def test_exact_human_funding_prepares_but_does_not_submit(guided):
     _, _, config, report, prepare, submit = guided
     bridge.progress()
-    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode=None)
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode=None, channel_salt=batch.LEGACY_CHANNEL_SALT)
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared', 'deposit_id': 'deposit-original'})
     submit.assert_not_called()
     saved = json.loads(config.read_text())
@@ -58,7 +58,7 @@ def test_first_paid_tool_funding_prepares_explicit_mode_without_submission(guide
     snapshot, _, _, report, prepare, submit = guided
     snapshot['plan']['summary']['funding_mode'] = 'first_paid_tool'
     bridge.progress()
-    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='first_paid_tool')
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='first_paid_tool', channel_salt=batch.LEGACY_CHANNEL_SALT)
     assert report.call_args.args[1]['phase'] == 'prepared'
     submit.assert_not_called()
 
@@ -454,8 +454,28 @@ def test_standalone_funding_preserves_disclosed_mode(guided):
     snapshot, _, _, _, prepare, submit = guided
     snapshot['plan']['summary'].update(funding_mode='standalone_funding', funding_charge_micro_usdc=1)
     bridge.progress()
-    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='standalone_funding')
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode='standalone_funding', channel_salt=batch.LEGACY_CHANNEL_SALT)
     submit.assert_not_called()
+
+
+def test_separate_channel_preparation_is_bound_to_saved_plan(guided):
+    snapshot, _, _, _, prepare, submit = guided
+    selected = '0x' + 'ab' * 32
+    snapshot['channel_salt'] = selected
+    snapshot['plan']['summary']['channel_salt'] = selected
+    bridge.progress()
+    prepare.assert_called_once_with(top_up=True, amount_usdc='5.123456', funding_mode=None,
+                                    channel_salt=selected)
+    submit.assert_not_called()
+
+
+def test_changed_channel_selection_cannot_rewrite_existing_plan(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['channel_salt'] = '0x' + 'ab' * 32
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+    assert report.call_args.args[1]['error_code'] == 'SETUP_POLICY_UNAVAILABLE'
 
 
 def test_uncertain_standalone_checks_original_receipt_without_resubmission(guided, monkeypatch):

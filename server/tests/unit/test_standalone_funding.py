@@ -21,7 +21,7 @@ def funding(storage, terms, monkeypatch):
                       'receiverAuthorizer': config['receiverAuthorizer'], 'withdrawDelay': 86400}}
     monkeypatch.setattr(service, '_identity', lambda: (config['payer'], network))
     monkeypatch.setattr(service, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: (wire, config, snapshot['channelId']))
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: (wire, config, snapshot['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     monkeypatch.setattr(service, 'deposit_approval_status', lambda _: {'state': 'approved'})
     signs = []
@@ -167,7 +167,7 @@ def test_topup_fee_advances_existing_cumulative_history_by_only_one(storage, ter
     storage.reconcile(*terms)
     monkeypatch.setattr(service, '_identity', lambda: (config['payer'], network))
     monkeypatch.setattr(service, 'status', lambda: {'channels': [{**snapshot, 'availableAmount': '4670000'}]})
-    monkeypatch.setattr(service, '_deposit_terms', lambda *_: (
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: (
         {'amount': '1', 'extra': {'fundingCharge': '1', 'fundingMode': 'standalone_funding'}}, config, snapshot['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '5000000', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     result = service.prepare_deposit(amount_usdc='6', top_up=True)

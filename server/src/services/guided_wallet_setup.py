@@ -65,10 +65,19 @@ def _settings_match(snapshot):
     summary = plan.get('summary') or {}
     total = (snapshot.get('limits') or {}).get('total_micro_usd')
     return (plan.get('state') in _ACTIVE and type(total) is int
+            and _plan_channel_matches(snapshot)
             and (plan.get('state') == 'ready' or summary.get('total_limit_micro_usd') == total)
             and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot.get('selected_wallet')
             and getattr(app_config, 'X402_SPEND_CAP_USD', None) == total / 1_000_000
             and getattr(app_config, 'X402_BATCH_ENABLED', False) is True)
+
+
+def _plan_channel_matches(snapshot):
+    legacy = '0x' + '00' * 32
+    selected = snapshot.get('channel_salt', legacy)
+    planned = ((snapshot.get('plan') or {}).get('summary') or {}).get('channel_salt', legacy)
+    return (isinstance(selected, str) and re.fullmatch(r'0x[0-9a-f]{64}', selected) is not None
+            and selected == planned)
 
 
 def _config_path():
@@ -116,6 +125,8 @@ def _mirror(snapshot):
     plan = snapshot.get('plan') or {}
     active = plan.get('state') in _ACTIVE and readiness.get('payment_policy') in {'configured', 'limit_reached'}
     if active:
+        if not _plan_channel_matches(snapshot):
+            return False
         limits = readiness.get('limits') or {}
         total = limits.get('lifetime_micro_usd')
         summary = plan.get('summary') or {}
@@ -252,7 +263,9 @@ def _progress_locked():
             funding_mode = (plan.get('summary') or {}).get('funding_mode')
             if funding_mode not in {None, 'first_paid_tool', batch.STANDALONE_FUNDING}:
                 return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
-            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode)
+            channel_salt = (plan.get('summary') or {}).get('channel_salt', batch.LEGACY_CHANNEL_SALT)
+            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode,
+                                             channel_salt=channel_salt)
             deposit = prepared.get('depositId')
             if (not isinstance(deposit, str)
                     or (plan.get('deposit_id') and deposit != plan['deposit_id'])):

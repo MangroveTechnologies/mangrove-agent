@@ -60,6 +60,7 @@ class HumanBroker:
         if isinstance(request['operation'], str) and request['operation'].startswith('guided_'):
             guide = self._guide()
             methods.update(guided_status=guide.status, guided_select=guide.select,
+                           guided_new_channel=guide.new_channel,
                            guided_balance=guide.balance, guided_plan=guide.plan,
                            guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
         method = methods.get(request['operation']) if isinstance(request['operation'], str) else None

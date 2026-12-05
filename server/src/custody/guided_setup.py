@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import time
 import uuid
 
@@ -21,6 +22,7 @@ from src.custody.spending_approvals import MAX_LIMIT, SpendingApprovals
 from src.custody.wallet_enrollment import Enrollment
 
 DEFAULT_PAYMENT = 1_000_000
+DEFAULT_CHANNEL_SALT = '0x' + '00' * 32
 RPC_DEFAULTS = {84532: 'https://sepolia.base.org', 8453: 'https://mainnet.base.org'}
 ERRORS = {'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE',
           'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} | REVIEW_FAILURES.keys()
@@ -79,7 +81,7 @@ def chain_context(wallet, service_terms=None):
     token = TOKENS[network]
     config = dict(payer=to_checksum_address(wallet), payerAuthorizer=to_checksum_address(wallet), receiver=payee,
                   receiverAuthorizer=authorizer, token=to_checksum_address(token),
-                  withdrawDelay=int(selected['withdraw_delay_seconds']), salt='0x' + '00' * 32)
+                  withdrawDelay=int(selected['withdraw_delay_seconds']), salt=selected.get('channel_salt', DEFAULT_CHANNEL_SALT))
     channel = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     return chain, token, channel
 
@@ -120,6 +122,8 @@ class GuidedSetup:
         self.policy, self.db = policy, policy.db
         self.spending = SpendingApprovals(policy)
         self.db.execute('CREATE TABLE IF NOT EXISTS guided_wallet_setup (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS guided_channel_selections '
+                        '(identifier TEXT PRIMARY KEY, selection TEXT NOT NULL, previous_plan TEXT, created_at INTEGER NOT NULL)')
         self.db.commit()
 
     def _load(self):
@@ -133,10 +137,69 @@ class GuidedSetup:
 
     def _balances(self, wallet):
         from src.custody.service_authority import terms
+        selection = self._selection(self._load(), wallet)
         row = self.db.execute('SELECT review FROM wallet_enrollment WHERE id=1').fetchone()
-        if row and json.loads(row[0]).get('service_metadata'):
-            return read_balances(wallet, service_terms=terms(self.policy))
+        if selection or (row and json.loads(row[0]).get('service_metadata')):
+            service = dict(terms(self.policy))
+            service['channel_salt'] = selection['salt'] if selection else DEFAULT_CHANNEL_SALT
+            return read_balances(wallet, service_terms=service)
         return read_balances(wallet)
+
+    def _selection(self, value, wallet):
+        chain, origin = self._context()
+        scope = digest({'wallet': wallet.lower() if wallet else None, 'chain': chain, 'origin': origin})
+        selected = (value.get('channel_selections') or {}).get(scope)
+        if selected and (selected.get('wallet') != wallet.lower() or selected.get('chain') != chain
+                         or selected.get('origin') != origin
+                         or not re.fullmatch(r'0x[0-9a-f]{64}', selected.get('salt', ''))):
+            raise ValueError('Selected channel metadata is invalid')
+        return selected
+
+    def new_channel(self, identifier, expected_wallet, expected_channel_salt, expected_service_origin):
+        """Human-only metadata selection; never funds, signs, or releases old state."""
+        runtime.require()
+        identifier = str(uuid.UUID(identifier))
+        value = self._load()
+        wallet = self._wallet(value['selected_wallet'], backup=True).address.lower()
+        chain, origin = self._context()
+        if (chain != 84532 or not isinstance(expected_wallet, str) or expected_wallet.lower() != wallet
+                or expected_service_origin != origin):
+            raise ValueError('Review the current Base Sepolia wallet before selecting a test channel')
+        scope = digest({'wallet': wallet, 'chain': chain, 'origin': origin})
+        selected = self._selection(value, wallet)
+        previous_salt = selected['salt'] if selected else DEFAULT_CHANNEL_SALT
+        existing = self.db.execute('SELECT selection FROM guided_channel_selections WHERE identifier=?', (identifier,)).fetchone()
+        if existing:
+            receipt = json.loads(existing[0])
+            if (receipt.get('wallet') != wallet or receipt.get('chain') != chain or receipt.get('origin') != origin
+                    or expected_channel_salt not in {receipt.get('previous_salt'), receipt.get('salt')} or selected != receipt):
+                raise ValueError('The original channel selection is no longer current; review again')
+            return self.status()
+        if previous_salt != expected_channel_salt:
+            raise ValueError('The selected channel changed; review again')
+        old = value.get('plan')
+        if old and old['state'] not in {'draft', 'ready'}:
+            raise ValueError('Resolve the pending setup before selecting a separate channel')
+        if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
+            raise ValueError('Resolve the pending allowance request before selecting a separate channel')
+        from src.custody.service_authority import terms
+        service = terms(self.policy)
+        chain_context(wallet, {**service, 'channel_salt': previous_salt})
+        salt = '0x' + secrets.token_hex(32)
+        if salt in {DEFAULT_CHANNEL_SALT, previous_salt}:
+            raise ValueError('A distinct test channel could not be generated')
+        if self.db.execute("SELECT 1 FROM guided_channel_selections WHERE json_extract(selection,'$.salt')=? LIMIT 1", (salt,)).fetchone():
+            raise ValueError('A distinct test channel could not be generated')
+        selection = {'identifier': identifier, 'wallet': wallet, 'chain': chain, 'origin': origin,
+                     'salt': salt, 'previous_salt': previous_salt}
+        value.setdefault('channel_selections', {})[scope] = selection
+        value.update(plan=None, balance=None)
+        with self.db:
+            self.db.execute('INSERT INTO guided_channel_selections VALUES(?,?,?,?)',
+                            (identifier, canonical(selection), canonical(old) if old else None, int(time.time())))
+            self.db.execute('INSERT INTO guided_wallet_setup VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+                            (canonical(value),))
+        return self.status()
 
     def _context(self):
         from src.config import app_config
@@ -220,7 +283,17 @@ class GuidedSetup:
         self._save(value)
         balance = value.get('balance') or {'state': 'not_checked', 'wallet_micro_usd': None,
                                          'escrow_onchain_micro_usd': None, 'checked_at': None}
+        selected_channel = self._selection(value, value['selected_wallet'])
+        selected_salt = selected_channel['salt'] if selected_channel else DEFAULT_CHANNEL_SALT
+        from src.custody.service_authority import terms
+        channel_id = None
+        if value['selected_wallet']:
+            try:
+                channel_id = chain_context(value['selected_wallet'], {**terms(self.policy), 'channel_salt': selected_salt})[2]
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass  # Optional display metadata cannot disable wallet setup.
         return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
+                'channel_salt': selected_salt, 'channel_id': channel_id,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
                 'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 20}
@@ -285,6 +358,7 @@ class GuidedSetup:
         except Exception:
             raise PlanRefused('PLAN_AUTHORITY_UNAVAILABLE') from None
         summary = {'wallet_address': wallet.lower(), 'chain_id': chain, 'service_origin': origin,
+                   'channel_salt': (self._selection(self._load(), wallet) or {}).get('salt', DEFAULT_CHANNEL_SALT),
                    'payee': str(app_config.X402_PAY_TO).lower(), 'total_limit_micro_usd': total,
                    'receiver_authorizer': str(service['receiver_authorizer']).lower(),
                    'used_micro_usd': limits['used_micro_usd'], 'remaining_micro_usd': total-limits['used_micro_usd'],
@@ -292,6 +366,7 @@ class GuidedSetup:
                    'funding_mode': 'standalone_funding',
                    'funding_charge_micro_usdc': 1 if funding else 0,
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
+        summary['channel_id'] = chain_context(wallet, {**service, 'channel_salt': summary['channel_salt']})[2]
         return summary, enrollment
 
     def plan(self, total_limit_micro_usd, funding_micro_usd):
@@ -473,7 +548,7 @@ class GuidedSetup:
                     ('RECIPIENT', config['receiver'].lower(), summary['payee']),
                     ('AUTHORIZER', config['receiverAuthorizer'].lower(), summary['receiver_authorizer']),
                     ('DELAY', config['withdrawDelay'], summary['withdraw_delay_seconds']),
-                    ('CHANNEL', config['salt'], '0x' + '00' * 32),
+                    ('CHANNEL', config['salt'], summary.get('channel_salt', DEFAULT_CHANNEL_SALT)),
                 ]
             except (KeyError, TypeError, AttributeError):
                 raise ReviewRefused('DEPOSIT_REVIEW_TERMS_INVALID') from None

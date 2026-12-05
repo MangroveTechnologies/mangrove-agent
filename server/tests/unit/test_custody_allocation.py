@@ -301,6 +301,67 @@ def test_return_cannot_use_observation_before_confirmed_deposit(allocation, monk
     assert a.snapshot()['committed_micro_usd'] == 6_000_000
 
 
+def test_return_scan_uses_each_retained_channel_salt_without_releasing_its_peer(allocation, monkeypatch):
+    a, old, _ = allocation
+    new = (old[0], {**old[1], 'salt': '0x' + '77' * 32})
+    keys = {}
+    for item in (old, new):
+        args, record = prepare(a, item, value=4_000_000)
+        sign(a, args)
+        with a.db:
+            a.confirmed(record['identifier'], 100)
+        keys[item[1]['salt']] = voucher(item)['message']['channelId'].lower()
+    from src.custody import guided_setup
+    calls = []
+    def read(wallet, service, finalized=False):
+        assert wallet == old[0].address and finalized is True
+        salt = service.get('channel_salt', '0x' + '00' * 32)
+        calls.append(salt)
+        return dict(escrow_deposited_micro_usd=4_000_000 if salt == old[1]['salt'] else 1_000_000,
+                    block_number=101)
+    monkeypatch.setattr(guided_setup, 'read_balances', read)
+    with a.db:
+        a.reconcile_returns(old[0].address)
+    assert len(calls) == 1
+    with a.db:
+        a.reconcile_returns(old[0].address)
+    assert len(calls) == 2 and set(calls) == set(keys)
+    returned = dict(a.db.execute('SELECT channel_id,returned FROM allowance_channel_returns'))
+    assert returned == {keys[old[1]['salt']]: '0', keys[new[1]['salt']]: '3000000'}
+    assert a.snapshot()['committed_micro_usd'] == 5_000_000
+    assert a._usage('x402_deposits') == 8_000_000
+    assert a.db.execute("SELECT count(*) FROM allowance_deposits WHERE state='confirmed'").fetchone()[0] == 2
+
+
+def test_return_scan_failure_advances_without_releasing_unknown_channel(allocation, monkeypatch):
+    a, first, _ = allocation
+    second = (first[0], {**first[1], 'salt': '0x' + '88' * 32})
+    for item in (first, second):
+        args, record = prepare(a, item, value=4_000_000)
+        sign(a, args)
+        with a.db:
+            a.confirmed(record['identifier'], 100)
+    from src.custody import guided_setup
+    calls = []
+    def read(wallet, service, finalized=False):
+        calls.append(service.get('channel_salt', '0x' + '00' * 32))
+        if len(calls) == 1:
+            raise ValueError('synthetic RPC unavailable')
+        return dict(escrow_deposited_micro_usd=4_000_000, block_number=101)
+    monkeypatch.setattr(guided_setup, 'read_balances', read)
+    # GuidedSetup.balance catches a failed RPC and saves the unavailable state
+    # in the same connection, so only the scan cursor advances, never funds.
+    with a.db:
+        with pytest.raises(ValueError, match='synthetic RPC'):
+            a.reconcile_returns(first[0].address)
+    assert a.snapshot()['committed_micro_usd'] == 8_000_000
+    assert a.db.execute('SELECT count(*) FROM allowance_channel_returns').fetchone()[0] == 0
+    with a.db:
+        a.reconcile_returns(first[0].address)
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert a.snapshot()['committed_micro_usd'] == 8_000_000
+
+
 @pytest.mark.parametrize('initial_voucher', [False, True])
 def test_finalized_unused_expiry_releases_only_allocation(allocation, monkeypatch, initial_voucher):
     a, channel, key = allocation

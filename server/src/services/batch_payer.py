@@ -117,6 +117,9 @@ class GuardedBatchScheme(BatchSettlementEvmScheme):
         extra = requirements.extra or {}
         if extra.get('voucherManager', 'server') != 'server':
             raise ChannelUnavailable('Only the reviewed server-managed batch mode is enabled.')
+        # The SDK's salt selects the channel for this new authorization. Never
+        # change saved proofs, pending requests, or recovery identities here.
+        self._salt = batch_payment_service.selected_channel_salt(self.parent.address, str(requirements.network))
         config = self.build_channel_config(requirements)
         key = compute_channel_id(config, str(requirements.network)).lower()
         recover_channel_operation(key)

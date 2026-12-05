@@ -38,6 +38,8 @@ def initialize(db):
             identifier TEXT PRIMARY KEY, block_number INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS allowance_channel_returns (
             channel_id TEXT PRIMARY KEY, returned TEXT NOT NULL, block_number INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS allowance_return_scan (
+            scope TEXT PRIMARY KEY, channel_id TEXT NOT NULL);
     ''')
     db.commit()
 
@@ -320,11 +322,51 @@ class Allocation:
         self.db.execute('UPDATE allowance_accounting SET challenge=NULL,body=? WHERE id=1', (canonical(body),))
 
     def reconcile_returns(self, wallet):
+        """Reconcile one retained channel per refresh, with a fair durable cursor.
+
+        Channel selection never changes the identity of an old deposit. A slow
+        or unavailable channel cannot multiply the existing RPC time budget or
+        cause balances from another channel to release its allocation.
+        """
+        from src.config import app_config
         from src.custody.guided_setup import chain_context, read_balances
-        from src.custody.service_authority import terms
-        service = terms(self.policy)
-        _chain, _token, channel = chain_context(wallet, service)
-        rows = self.db.execute('SELECT amount,state FROM allowance_deposits WHERE channel_id=?', (channel,)).fetchall()
+        network = str(app_config.X402_NETWORK)
+        if network not in {'eip155:84532', 'eip155:8453'}:
+            raise ValueError('Unsupported return reconciliation network')
+        chain = int(network.split(':')[1])
+        scope = f'{chain}:{wallet.lower()}'
+        saved_cursor = self.db.execute('SELECT channel_id FROM allowance_return_scan WHERE scope=?', (scope,)).fetchone()
+        cursor = saved_cursor[0] if saved_cursor else ''
+        query = ("SELECT channel_id FROM allowance_deposits WHERE state='confirmed' "
+                 "AND lower(json_extract(request,'$.wallet_address'))=? "
+                 "AND json_extract(request,'$.domain.chainId')=? AND channel_id>? "
+                 "GROUP BY channel_id ORDER BY channel_id LIMIT 1")
+        selected = self.db.execute(query, (wallet.lower(), chain, cursor)).fetchone()
+        if selected is None and cursor:
+            selected = self.db.execute(query, (wallet.lower(), chain, '')).fetchone()
+        if selected is None:
+            return
+        channel = selected[0]
+        # The caller retains this cursor even when its balance refresh reports
+        # unavailable; no monetary state is released by advancing the scan.
+        self.db.execute('INSERT INTO allowance_return_scan VALUES(?,?) ON CONFLICT(scope) '
+                        'DO UPDATE SET channel_id=excluded.channel_id', (scope, channel))
+        records = self.db.execute('SELECT amount,state,request FROM allowance_deposits WHERE channel_id=?', (channel,)).fetchall()
+        service = None
+        for _amount, _state, raw in records:
+            args = json.loads(raw)
+            config = args['channel_config']
+            if (args['wallet_address'].lower() != wallet.lower() or args['domain']['chainId'] != chain
+                    or deposit_identity(args, historical=True)[1] != channel):
+                raise ValueError('Return evidence differs from retained deposit identity')
+            candidate = dict(pay_to=config['receiver'], receiver_authorizer=config['receiverAuthorizer'],
+                             withdraw_delay_seconds=config['withdrawDelay'], channel_salt=config['salt'])
+            if service is not None and candidate != service:
+                raise ValueError('Retained channel terms disagree')
+            service = candidate
+        if chain_context(wallet, service)[2] != channel:
+            raise ValueError('Return reader differs from retained channel')
+        rows = [(amount, state) for amount, state, _request in records]
         if not rows or any(state not in {'confirmed', 'cancelled', 'expired_unused'} for _amount, state in rows):
             return
         confirmations = self.db.execute("SELECT c.block_number FROM allowance_deposits d LEFT JOIN allowance_confirmations c ON c.identifier=d.identifier WHERE d.channel_id=? AND d.state='confirmed'", (channel,)).fetchall()

@@ -110,6 +110,11 @@ class RemoteApprovals:
     def guided_balance(self):
         return self.client.call('guided_balance', {})
 
+    def guided_new_channel(self, identifier, expected_wallet, expected_channel_salt, expected_service_origin):
+        return self.client.call('guided_new_channel', {'identifier': identifier,
+            'expected_wallet': expected_wallet, 'expected_channel_salt': expected_channel_salt,
+            'expected_service_origin': expected_service_origin})
+
     def guided_plan(self, total_limit_micro_usd, funding_micro_usd):
         from src.custody.plan_errors import PlanRefused
         try:
