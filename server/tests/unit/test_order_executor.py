@@ -915,7 +915,7 @@ def test_corrupt_and_future_fee_history_cannot_block_protective_exit(temp_db, mo
         for index, fees in enumerate(['broken JSON', '[]', '{"paper_costs": []}',
             json.dumps({'paper_costs': {'source': 'execution_cost_quote', 'fee_bps': 0, 'quoted_at': future}})]):
             conn.execute("INSERT INTO trades(id,strategy_id,order_intent_json,mode,input_token,input_amount,output_token,output_amount,fill_price,fees_json,status,executed_at) "
-                         "VALUES (?,'s1','{}','paper','USDC',1,'BTC',1,1,?,'simulated',?)", (f'bad-{index}',fees,future))
+                         "VALUES (?,'s1','{}','paper','USDC',1,'BTC',1,1,?,'simulated',?)", (f'bad-{index}',fees,datetime.now(timezone.utc).isoformat()))
     mock_mangroveai.execution.paper_cost_quote.side_effect = RuntimeError('outage')
     exit = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
     costs = exit.fees['paper_costs']
