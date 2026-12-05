@@ -12,8 +12,8 @@ from unittest.mock import MagicMock
 os.environ.setdefault("ENVIRONMENT", "test")
 
 import pytest  # noqa: E402
-
 from src.models.domain import OrderIntent  # noqa: E402
+
 from tests.dex_fixtures import USDC, WALLET, WETH, approval_payload, generic_swap_payload  # noqa: E402
 
 
@@ -321,10 +321,10 @@ def test_prepared_swap_cannot_redefine_original_order(
     from types import SimpleNamespace
 
     from eth_abi import encode
-
     from src.services import order_executor
     from src.services.transaction_intent import _SWAP_SELECTORS, _SWAP_TYPES
     from src.shared.errors import SigningError
+
     from tests.dex_fixtures import EXECUTOR, ROUTER
 
     original = mock_markets.dex.prepare_swap.side_effect
@@ -905,10 +905,11 @@ def test_exit_failure_uses_last_quoted_fee_with_age_but_never_old_slippage(temp_
 def test_corrupt_and_future_fee_history_cannot_block_protective_exit(temp_db, mock_mangroveai, mock_markets):
     import json
     from datetime import datetime, timedelta, timezone
-    from src.services.order_executor import execute_one
+
     from src.services import broker_store
+    from src.services.order_executor import execute_one
     _set_quote(mock_mangroveai, _QUOTE)
-    entry = execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+    execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
     future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
     with broker_store.connection() as conn:
         for index, fees in enumerate(['broken JSON', '[]', '{"paper_costs": []}',

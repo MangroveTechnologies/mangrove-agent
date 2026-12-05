@@ -27,10 +27,10 @@ Callers:
 
 from __future__ import annotations
 
+import json
 import math
 import time
 import uuid
-import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -108,7 +108,7 @@ def _usable_cost_quote(intent: OrderIntent) -> tuple[dict | None, str | None]:
 
 def _fresh_paper_cost_quote(intent: OrderIntent, strategy_id: str, mark: float) -> dict:
     """Ask the canonical engine at fill time, independently of an evaluation quote."""
-    from src.services import strategy_service, paper_confirmed
+    from src.services import paper_confirmed, strategy_service
 
     row = strategy_service._get_row(strategy_id)
     strategy = strategy_service._stateless_strategy_dict(row)

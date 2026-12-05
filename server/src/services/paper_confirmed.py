@@ -7,8 +7,8 @@ paper executor's cash, positions, templates and delivered close receipts.
 from __future__ import annotations
 
 import json
-import uuid
 import math
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from src.models.domain import Evaluation
