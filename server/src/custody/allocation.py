@@ -232,13 +232,18 @@ class Allocation:
         self.db.execute('INSERT INTO allowance_deposits VALUES(?,?,?,?,?,?) ON CONFLICT(replay_key) DO UPDATE SET state=excluded.state',
                         (key, channel, identifier, str(args['message']['value']), canonical(args), 'cancelled'))
 
-    def challenge(self):
+    def challenge(self, wallet=None, chain=None, origin=None):
         row = self.db.execute('SELECT challenge,challenge_at,body FROM allowance_accounting WHERE id=1').fetchone()
         now = int(time.time())
         if row and row[0] and row[1] > now - 60:
             return row[0]
-        if row and row[2] and json.loads(row[2])['expires_at'] > now + 10:
-            return None
+        if row and row[2]:
+            body = json.loads(row[2])
+            same_scope = ((wallet is None or body['wallet_address'] == wallet.lower())
+                          and (chain is None or body['network'] == f'eip155:{chain}')
+                          and (origin is None or body['service_origin'] == origin))
+            if same_scope and body['expires_at'] > now + 10:
+                return None
         value = secrets.token_hex(32)
         self.db.execute('INSERT INTO allowance_accounting(id,challenge,challenge_at) VALUES(1,?,?) '
                         'ON CONFLICT(id) DO UPDATE SET challenge=excluded.challenge,challenge_at=excluded.challenge_at', (value, now))
@@ -422,6 +427,9 @@ class Allocation:
         row = self.db.execute('SELECT body FROM allowance_accounting WHERE id=1').fetchone()
         body = json.loads(row[0]) if row and row[0] else None
         fresh = body and body['expires_at'] > int(time.time()) and (wallet is None or body['wallet_address'] == wallet.lower())
+        accounting_state = ('not_checked' if not body else 'wallet_mismatch'
+                            if wallet is not None and body['wallet_address'] != wallet.lower()
+                            else 'current' if fresh else 'stale')
         actual = sum(int(item['chargedCumulativeAmount']) for item in body['channels']) if fresh else None
         reserved = sum(int(item['reservedAmount']) for item in body['channels']) if fresh else None
         # Initial deposit vouchers can authorize zero before a channel exists.
@@ -448,16 +456,22 @@ class Allocation:
                 deposits = self.db.execute("SELECT amount FROM allowance_deposits WHERE channel_id=? AND state='confirmed'", (channel,)).fetchall()
                 funded = sum(int(value) for value, in deposits) - int(returns.get(channel, 0))
                 charged = int(item['chargedCumulativeAmount'])
-                if not deposits or funded < charged or item.get('state') != 'ready':
+                # Admission state is not evidence that signed balances vanished.
+                # Reviewed/pending/withdrawing credit remains allocated, while
+                # its restriction is shown separately and never grants signing.
+                if not deposits or funded < charged or item.get('state') not in {'ready', 'review', 'pending', 'withdrawing'}:
                     continue
                 fee, tools = charge_parts(item)
                 verified_channels.append(dict(channel_id=channel, escrow_micro_usd=funded-charged,
-                                              tool_spent_micro_usd=tools, funding_charges_micro_usd=fee))
+                                              tool_spent_micro_usd=tools, funding_charges_micro_usd=fee,
+                                              state=item['state']))
         display = dict(channel_count=len(verified_channels),
                        missing_channel_count=len(required_channels-observed_channels),
                        escrow_micro_usd=sum(c['escrow_micro_usd'] for c in verified_channels),
                        tool_spent_micro_usd=sum(c['tool_spent_micro_usd'] for c in verified_channels),
-                       funding_charges_micro_usd=sum(c['funding_charges_micro_usd'] for c in verified_channels)) if verified_channels else None
+                       funding_charges_micro_usd=sum(c['funding_charges_micro_usd'] for c in verified_channels),
+                       review_channel_count=sum(c['state'] == 'review' for c in verified_channels),
+                       restricted_escrow_micro_usd=sum(c['escrow_micro_usd'] for c in verified_channels if c['state'] != 'ready')) if verified_channels else None
         return dict(state=state, total_micro_usd=total, committed_micro_usd=parts['committed'],
                     unallocated_micro_usd=max(0, total-parts['committed']),
                     pending_deposit_micro_usd=parts['pending'], escrow_allocation_micro_usd=escrow,
@@ -466,6 +480,7 @@ class Allocation:
                     reserved_micro_usd=reserved, gross_charges_micro_usd=actual,
                     tool_spent_micro_usd=tool_spent, funding_charges_micro_usd=funding_charges, refunds_micro_usd=None,
                     accounting_checked_at=body['issued_at'] if body else None,
+                    accounting_state=accounting_state,
                     verified_channel_subtotals=display)
 
 

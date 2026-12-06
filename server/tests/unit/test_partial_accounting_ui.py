@@ -38,7 +38,8 @@ def test_missing_diagnostic_does_not_hide_verified_escrow_or_release_hold(alloca
     assert s['committed_micro_usd'] == 6_000_001
     assert s['unallocated_micro_usd'] == 3_999_999
     assert s['verified_channel_subtotals'] == dict(channel_count=1, missing_channel_count=1,
-        escrow_micro_usd=5_999_999, tool_spent_micro_usd=0, funding_charges_micro_usd=1)
+        escrow_micro_usd=5_999_999, tool_spent_micro_usd=0, funding_charges_micro_usd=1,
+        review_channel_count=0, restricted_escrow_micro_usd=0)
     text = allocation_summary({'allocation': s})
     assert 'Remaining allocated escrow (verified channels only): 5.999999 USDC' in text
     assert 'Funding charges (verified channels only): 0.000001 USDC' in text
@@ -47,7 +48,7 @@ def test_missing_diagnostic_does_not_hide_verified_escrow_or_release_hold(alloca
     assert escrow_card(s) == ('Verified escrow (partial)', '5.999999 USDC')
 
 
-@pytest.mark.parametrize('problem', ['stale', 'wrong_wallet', 'missing', 'review', 'excess_charge'])
+@pytest.mark.parametrize('problem', ['stale', 'wrong_wallet', 'missing', 'unavailable', 'excess_charge'])
 def test_no_invented_subtotals_for_unverified_channel(allocation, monkeypatch, problem):
     a, ch, key = allocation
     populated(a, ch, key)
@@ -59,15 +60,50 @@ def test_no_invented_subtotals_for_unverified_channel(allocation, monkeypatch, p
         wallet = '0x' + '99' * 20
     elif problem == 'missing':
         body['channels'] = []
-    elif problem == 'review':
-        body['channels'][0]['state'] = 'review'
+    elif problem == 'unavailable':
+        body['channels'][0]['state'] = 'unavailable'
     else:
         body['channels'][0]['chargedCumulativeAmount'] = '7000000'
     a.db.execute('UPDATE allowance_accounting SET body=?', (canonical(body),))
     s = a.snapshot(wallet)
     assert s['verified_channel_subtotals'] is None
     if s['escrow_allocation_micro_usd'] is None:
-        assert escrow_card(s)[1] == 'Unavailable'
+        assert escrow_card(s)[1] == ('Refresh to verify' if problem == 'stale' else 'Unavailable')
+    if problem == 'stale':
+        assert s['accounting_state'] == 'stale'
+        assert 'no Claude session is needed' in allocation_summary({'allocation': s})
+
+
+@pytest.mark.parametrize('state', ['review', 'pending', 'withdrawing'])
+def test_verified_restricted_balances_remain_visible_without_releasing_holds(allocation, state):
+    a, ch, key = allocation
+    populated(a, ch, key)
+    before = a.snapshot(ch[0].address)
+    body = json.loads(a.db.execute('SELECT body FROM allowance_accounting').fetchone()[0])
+    body['channels'][0].update(state=state, canAuthorize=False)
+    a.db.execute('UPDATE allowance_accounting SET body=?', (canonical(body),))
+    history = list(a.db.iterdump())
+    result = a.snapshot(ch[0].address)
+    assert list(a.db.iterdump()) == history
+    assert result['state'] == 'accounting_unavailable'
+    assert result['actual_spent_micro_usd'] is None
+    assert result['committed_micro_usd'] == before['committed_micro_usd']
+    assert result['exposure_hold_micro_usd'] == before['exposure_hold_micro_usd'] == 1
+    assert result['unallocated_micro_usd'] == before['unallocated_micro_usd']
+    assert result['verified_channel_subtotals']['escrow_micro_usd'] == 5_999_999
+    assert result['verified_channel_subtotals']['restricted_escrow_micro_usd'] == 5_999_999
+    assert result['verified_channel_subtotals']['review_channel_count'] == int(state == 'review')
+    assert escrow_card(result) == ('Verified escrow (partial)', '5.999999 USDC')
+    text = allocation_summary({'allocation': result})
+    assert 'restricted from new paid calls (included above): 5.999999 USDC' in text
+    if state == 'review':
+        assert '1 funded channel(s) require review' in text
+
+
+def test_accounting_refresh_failure_is_separate_from_chain_balance():
+    snapshot = {'allocation': {'state': 'accounting_unavailable'},
+                'accounting_refresh': {'state': 'unavailable'}}
+    assert 'Wallet chain balances are independent' in allocation_summary(snapshot)
 
 
 def test_completion_navigation_once_and_only_for_same_ready_plan():

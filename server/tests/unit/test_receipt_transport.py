@@ -14,13 +14,37 @@ from src.custody import receipt_transport as transport
 
 
 @contextmanager
-def responder():
+def responder(accounting_mode=None):
     stop = threading.Event()
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            assert self.headers['SIGN-IN-WITH-X'] == 'c3ludGhldGlj'
+            try:
+                if accounting_mode == 'slow':
+                    for byte in b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}':
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        if stop.wait(.03):
+                            return
+                    return
+                self.send_response(302 if accounting_mode == 'redirect' else 200)
+                if accounting_mode == 'redirect':
+                    self.send_header('Location', 'https://untrusted.invalid/')
+                if accounting_mode == 'encoded':
+                    self.send_header('Content-Encoding', 'gzip')
+                size = transport.MAX_ACCOUNTING_RESPONSE_BYTES + 1 if accounting_mode == 'oversize' else 20000
+                body = json.dumps({'accounting_receipt': {'padding': 'x' * size}}).encode()
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_POST(self):
             calls.append(self.path)
@@ -125,4 +149,50 @@ def test_invalid_destination_never_starts_helper(monkeypatch, url):
     monkeypatch.setattr(transport.subprocess, 'Popen', launch)
     with pytest.raises(ValueError):
         transport.post_json(url, {}, 3)
+    launch.assert_not_called()
+
+
+def test_accounting_get_reads_large_receipt_without_environment_auth(monkeypatch):
+    monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
+    monkeypatch.setenv('ALL_PROXY', 'http://127.0.0.1:1')
+    with responder() as (origin, calls):
+        path = '/api/v1/x402/channel-status?challenge=' + 'a' * 64
+        response = transport.get_accounting(origin + path, 'c3ludGhldGlj', 3)
+        assert response.status_code == 200
+        assert len(response.json()['accounting_receipt']['padding']) == 20000
+        assert calls == [path]
+
+
+@pytest.mark.parametrize('mode', ['oversize', 'encoded'])
+def test_accounting_get_refuses_unbounded_or_encoded_response(mode):
+    with responder(mode) as (origin, calls):
+        with pytest.raises(httpx.HTTPError):
+            transport.get_accounting(origin + '/api/v1/x402/channel-status?challenge=' + 'a' * 64,
+                                     'c3ludGhldGlj', 3)
+        assert len(calls) == 1
+
+
+def test_accounting_get_has_absolute_deadline_and_no_redirect_following():
+    path = '/api/v1/x402/channel-status?challenge=' + 'a' * 64
+    with responder('slow') as (origin, calls):
+        started = time.monotonic()
+        with pytest.raises(httpx.TimeoutException):
+            transport.get_accounting(origin + path, 'c3ludGhldGlj', .65)
+        assert time.monotonic() - started < 1.6
+        assert calls == [path]
+    with responder('redirect') as (origin, calls):
+        assert transport.get_accounting(origin + path, 'c3ludGhldGlj', 3).status_code == 302
+        assert calls == [path]
+
+
+@pytest.mark.parametrize('path,identity', [
+    ('/api/v1/x402/channel-deposit?challenge=' + 'a' * 64, 'abc'),
+    ('/api/v1/x402/channel-status?challenge=' + 'a' * 64 + '&challenge=' + 'b' * 64, 'abc'),
+    ('/api/v1/x402/channel-status?challenge=' + 'a' * 64, 'abc\r\nX-Header: bad'),
+])
+def test_accounting_get_cannot_be_repurposed_for_payments_or_header_injection(monkeypatch, path, identity):
+    launch = Mock(side_effect=AssertionError('Invalid request must not launch'))
+    monkeypatch.setattr(transport.subprocess, 'Popen', launch)
+    with pytest.raises(ValueError):
+        transport.get_accounting('http://127.0.0.1' + path, identity, 3)
     launch.assert_not_called()

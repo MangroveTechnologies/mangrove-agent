@@ -296,6 +296,7 @@ class GuidedSetup:
                 'channel_salt': selected_salt, 'channel_id': channel_id,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
                 'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
+                'accounting_refresh': value.get('accounting_refresh'),
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 20}
 
     def select(self, wallet_address):
@@ -313,13 +314,22 @@ class GuidedSetup:
     def balance(self):
         runtime.require()
         value = self._load()
-        self._wallet(value['selected_wallet'])
+        wallet = self._wallet(value['selected_wallet'])
         try:
             value['balance'] = self._balances(value['selected_wallet'])
-            Allocation(self.policy).reconcile_returns(value['selected_wallet'])
         except Exception:  # noqa: BLE001 -- RPC payloads/errors are not display data
             value['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
                                 'escrow_onchain_micro_usd': None, 'checked_at': None}
+        try:
+            Allocation(self.policy).reconcile_returns(value['selected_wallet'])
+        except Exception:  # noqa: BLE001 -- a return scan cannot invalidate a successful wallet read
+            pass  # Existing allocations remain held until independent return proof succeeds.
+        try:
+            from src.custody.accounting_refresh import refresh_accounting
+            state = refresh_accounting(self.policy, wallet.address, self._context()[0])
+            value['accounting_refresh'] = {'state': state, 'checked_at': int(time.time())}
+        except Exception:  # noqa: BLE001 -- never expose identity proofs or raw service errors
+            value['accounting_refresh'] = {'state': 'unavailable', 'checked_at': int(time.time())}
         self._save(value)
         return self.status()
 

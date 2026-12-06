@@ -44,6 +44,22 @@ Approval status is monitored quietly; unchanged results do not redraw the screen
 or reset its scroll position. Balance refresh preserves entered amounts. Chain
 checks required for an actual approval remain enforced independently.
 
+**Refresh balance** also requests fresh signed escrow accounting directly from
+the configured service, even with Claude and other agent clients closed. Custody
+uses its existing policy-checked sign-in identity for this read-only request;
+it does not prepare a deposit, collect a payment, or release a hold. A matching
+fresh receipt is reused without another sign-in request. The receipt must pass
+the pinned signature, wallet, network, service, challenge, and accounting checks.
+
+Verified balances on channels under review remain shown as allocated escrow,
+with their restriction stated separately. If a held channel has no verified
+accounting, the screen labels the known subtotal as partial and retains the
+missing channel's hold. Signed accounting expires after sixty seconds: the
+escrow card then says **Refresh to verify** instead of displaying an old balance
+as current. A failed refresh is reported separately from the independently
+checked wallet balance. Use **Refresh balance** again to verify the figures;
+there is no automatic repeated sign-in or paid call.
+
 Retry or decline actions appear only when applicable to the current step. The
 agent can request a change but cannot click these approvals or bypass server
 payment enforcement. Closing the window hides it; already-approved background

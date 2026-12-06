@@ -67,13 +67,22 @@ def build_siwx_header(endpoint: str) -> str:
     identity a proof gives and the one a payment gives are the same), on the configured
     network. Raises when there is no payer wallet or network to sign with.
     """
-    from x402.extensions.sign_in_with_x import encode_siwx_header
-    from x402.extensions.sign_in_with_x.types import SIWxPayload
-
     from src.services import wallet_manager, x402_payer
 
     payer = x402_payer.resolve_payer_wallet(None)
     network = x402_payer._require_network()
+    return build_siwx_header_for_wallet(endpoint, payer, network, wallet_manager.sign_siwx_message)
+
+
+def build_siwx_header_for_wallet(endpoint, payer, network, signer):
+    """Build the same fixed identity proof for an explicitly selected wallet.
+
+    Protected native accounting refresh supplies its custody-policy signer;
+    ordinary clients keep using the configured payer through build_siwx_header.
+    """
+    from x402.extensions.sign_in_with_x import encode_siwx_header
+    from x402.extensions.sign_in_with_x.types import SIWxPayload
+
     url = httpx.URL(endpoint)
     domain = url.netloc.decode("ascii")
     issued = datetime.now(timezone.utc) - timedelta(seconds=CLOCK_SKEW_SECONDS)
@@ -84,7 +93,7 @@ def build_siwx_header(endpoint: str) -> str:
         "expirationTime": _stamp(issued + timedelta(seconds=WINDOW_SECONDS)),
         "statement": STATEMENT,
     }
-    signature = wallet_manager.sign_siwx_message(
+    signature = signer(
         wallet_address=payer, domain=domain, uri=fields["uri"], chain=network,
         nonce=fields["nonce"], issued_at=fields["issuedAt"],
         expiration_time=fields["expirationTime"])

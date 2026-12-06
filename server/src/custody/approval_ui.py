@@ -86,6 +86,13 @@ def allocation_summary(snapshot):
              for label, key in labels]
     if type(allocation.get('reserved_micro_usd')) is int:
         lines.append('Pending tools within escrow (already included): ' + amount(allocation['reserved_micro_usd']))
+    verified = allocation.get('verified_channel_subtotals') or {}
+    if verified.get('restricted_escrow_micro_usd'):
+        lines.append('Allocated escrow restricted from new paid calls (included above): '
+                     + amount(verified['restricted_escrow_micro_usd']))
+    if verified.get('review_channel_count'):
+        lines.append(str(verified['review_channel_count'])
+                     + ' funded channel(s) require review. Their verified balances remain allocated; review does not release holds.')
     if allocation.get('actual_spent_micro_usd') is None:
         lines.append('Overall accounting is incomplete. The verified channel figures above are partial totals, not additional spending permission. Other authorization holds remain reserved and are not billed charges.'
                      if partial else 'Verified billing is unavailable; existing commitments remain held.')
@@ -93,6 +100,10 @@ def allocation_summary(snapshot):
             lines.append(str(partial['missing_channel_count']) + ' channel(s) with existing commitments have no current verified billing record.')
     if allocation.get('state') == 'overallocated':
         lines.append('Existing commitments exceed this allowance. New commitments are blocked; recover the original operations or review a higher total.')
+    if (snapshot.get('accounting_refresh') or {}).get('state') == 'unavailable':
+        lines.append('Signed accounting refresh could not be verified. Wallet chain balances are independent; existing commitments remain held.')
+    if allocation.get('accounting_state') == 'stale':
+        lines.append('Signed accounting has expired. Refresh balance to verify escrow and charges; no Claude session is needed.')
     lines.append('Funding allocates allowance. Tool charges consume that allocation, without counting the deposit twice.')
     return '\n'.join(lines)
 
@@ -102,6 +113,8 @@ def escrow_card(allocation):
     partial = allocation.get('verified_channel_subtotals')
     if value is None and partial:
         return 'Verified escrow (partial)', optional_amount(partial.get('escrow_micro_usd'))
+    if value is None and allocation.get('accounting_state') == 'stale':
+        return 'Allocated to escrow', 'Refresh to verify'
     return 'Allocated to escrow', optional_amount(value)
 
 
