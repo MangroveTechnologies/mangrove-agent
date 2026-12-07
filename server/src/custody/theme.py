@@ -21,7 +21,8 @@ def install(root):
     root.option_add('*Text.insertBackground', c['ink'])
     style.configure('.', background=c['bg'], foreground=c['ink'], font=('Helvetica', 12))
     style.configure('TFrame', background=c['bg'])
-    style.configure('TLabel', background=c['bg'], foreground=c['ink'])
+    style.configure('TLabel', background=c['bg'], foreground=c['ink'], borderwidth=0, relief='flat')
+    style.configure('Surface.TFrame', background=c['surface'], borderwidth=0, relief='flat')
     style.configure('Muted.TLabel', foreground=c['muted'])
     style.configure('Title.TLabel', font=('Helvetica', 22, 'bold'))
     style.configure('Card.TFrame', background=c['bg'], bordercolor=c['line'], relief='solid', borderwidth=1)
@@ -112,7 +113,7 @@ def rounded_elements(root, style):
         style.element_create(name,'image',normal,*states,border=9,sticky='nsew')
     for name,fill,border in [('TButton',c['surface'],c['line']),('Primary.TButton',c['accent'],c['accent']),
                              ('Nav.TButton',c['surface'],c['line']),('Selected.Nav.TButton',c['selected'],None),
-                             ('Link.TButton',c['bg'],None),('Action.TButton',c['surface'],c['line'])]:
+                             ('Link.TButton',c['bg'],None),('CardHelp.TButton',c['surface'],None),('Action.TButton',c['surface'],c['line'])]:
         element_name='Mangrove.'+name
         element(element_name,fill,border,True)
         # The image owns state colors; the rectangular widget background must
@@ -120,6 +121,7 @@ def rounded_elements(root, style):
         style.configure(name, background=c['bg'], padding=(10, 3))
         style.map(name, background=[])
         style.layout(name,[(element_name,{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+    style.configure('CardHelp.TButton', background=c['surface'], foreground=c['accent'], padding=(4, 3))
     element('Mangrove.card',c['surface'],c['line'])
     style.layout('Card.TFrame',[('Mangrove.card',{'sticky':'nsew'})])
     # The native clam Notebook.client and Treeview.field draw bright square

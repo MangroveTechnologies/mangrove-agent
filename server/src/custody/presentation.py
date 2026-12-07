@@ -4,7 +4,7 @@
 def compact_rows(text, kind='setup'):
     """Select existing disclosed facts; never derive spendable funds from totals."""
     selected = {
-        'Wallet': 'Wallet', 'Wallet address': 'Wallet', 'Network': 'Network',
+        'Getting started': 'Getting started', 'Wallet': 'Wallet', 'Wallet address': 'Wallet', 'Network': 'Network',
         'Backup': 'Backup', 'Key storage': 'Key storage', 'Service': 'Service',
         'Maximum per payment': 'Per-payment limit',
         'New total allowance': 'New lifetime allowance', 'Current total allowance': 'Current allowance',

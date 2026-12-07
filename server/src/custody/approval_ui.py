@@ -848,6 +848,27 @@ def open_screen(controller):
         ttk.Button(frame, text='View details', style='Link.TButton', command=lambda: details_dialog('Wallet details', box.get('1.0', 'end-1c'))).grid(row=1, column=0, sticky='w', pady=(8, 0))
         compact_views[box] = (rows, kind)
 
+    def scroll_compact(event):
+        widget = event.widget
+        while widget is not None:
+            if isinstance(widget, tk.Canvas):
+                first, last = widget.yview()
+                if last - first >= 1:
+                    return
+                delta = getattr(event, 'delta', 0)
+                if getattr(event, 'num', None) in (4, 5):
+                    units = -1 if event.num == 4 else 1
+                elif delta:
+                    units = -int(delta) if root.tk.call('tk', 'windowingsystem') == 'aqua' else -int(delta / 120) or (-1 if delta > 0 else 1)
+                else:
+                    return
+                widget.yview_scroll(units, 'units')
+                return 'break'
+            widget = getattr(widget, 'master', None)
+    root.bind('<MouseWheel>', scroll_compact, add='+')
+    root.bind('<Button-4>', scroll_compact, add='+')
+    root.bind('<Button-5>', scroll_compact, add='+')
+
     def update_compact(box, value):
         rows, kind = compact_views[box]
         for child in rows.winfo_children():
@@ -906,12 +927,23 @@ def open_screen(controller):
     wallet_list.column('backup', width=100, minwidth=80)
 
     wallet_cache = []
+    wallets_loaded = [False]
+    wallet_empty = ttk.Label(wallet_tab, text="No wallets yet. Create a wallet or import an existing one.", style="Muted.TLabel", padding=16)
+    wallet_empty.grid(row=1, column=0, sticky="ew")
+    wallet_list.master.grid_remove()
     wallet_refresh_hooks = []
     def refresh_wallets(entries=None):
         if entries is None:
             entries = controller.list_wallets()
         selected = wallet_list.selection()
         wallet_cache[:] = entries
+        wallets_loaded[0] = True
+        if entries:
+            wallet_empty.grid_remove()
+            wallet_list.master.grid()
+        else:
+            wallet_list.master.grid_remove()
+            wallet_empty.grid()
         wallet_list.configure(height=max(1, min(3, len(entries))))
         wallet_list.delete(*wallet_list.get_children())
         for item in entries:
@@ -983,23 +1015,19 @@ def open_screen(controller):
         ttk.Button(dialog, text='Import wallet', command=submit).pack(pady=12)
         entry.focus_set()
 
-    def backup_wallet(private_key=False):
+    def backup_wallet():
         address = perform(selected_wallet, 'Select a wallet to review its backup.')
         if not address:
             return
-        title = 'View private key' if private_key else 'View recovery phrase / backup'
+        title = 'View recovery phrase'
         if not messagebox.askyesno(title, 'Access the private backup for:\n' + address
                 + '\n\nAnyone with this information can control the wallet.', parent=root):
             return
         def read_backup():
             secret = controller.backup_secret(address)
-            if private_key and ' ' in secret.strip():
-                from eth_account import Account
-                Account.enable_unaudited_hdwallet_features()
-                secret = '0x' + bytes(Account.from_mnemonic(secret).key).hex()
             return secret
         def show_backup(secret):
-            open_secret_dialog(root, secret, address, private_closers, private_key=private_key)
+            open_secret_dialog(root, secret, address, private_closers)
             status.set('Private backup opened in the human window.')
         wallet_task(read_backup, show_backup, private=True)
 
@@ -1024,8 +1052,7 @@ def open_screen(controller):
     wallet_mutation_busy = [False]
     wallet_action_buttons = {}
     for index, (label, action) in enumerate([('Create wallet', create_wallet), ('Import wallet', import_wallet),
-                          ('View recovery phrase / backup', backup_wallet), ('Confirm backup', confirm_backup),
-                          ('View private key', lambda: backup_wallet(private_key=True))]):
+                          ('View recovery phrase', backup_wallet), ('Confirm backup', confirm_backup)]):
         mutation = label in {'Create wallet', 'Import wallet'}
         command = action
         target = add_wallet_group if mutation else backup_group
@@ -1036,7 +1063,11 @@ def open_screen(controller):
     def contextual_wallet_actions(_event=None):
         selected = wallet_list.selection()
         wallet = next((item for item in wallet_cache if selected and item.address == selected[0]), None)
-        for label, visible in [('View recovery phrase / backup', wallet is not None), ('View private key', wallet is not None),
+        if wallet is None:
+            backup_group.grid_remove()
+        else:
+            backup_group.grid()
+        for label, visible in [('View recovery phrase', wallet is not None),
                                ('Confirm backup', wallet is not None and not wallet.backup_confirmed_at)]:
             if visible:
                 wallet_action_buttons[label].grid()
@@ -1044,6 +1075,7 @@ def open_screen(controller):
                 wallet_action_buttons[label].grid_remove()
     wallet_list.bind('<<TreeviewSelect>>', contextual_wallet_actions)
     wallet_refresh_hooks.append(contextual_wallet_actions)
+    contextual_wallet_actions()
 
     payments_tab = ttk.Frame(tabs)
     tabs.add(payments_tab, text='Payments')
@@ -1155,7 +1187,7 @@ def open_screen(controller):
         widget.configure(command=show)
         private_closers.append(close)
 
-    field_help = ttk.Button(form, text='ⓘ', width=3)
+    field_help = ttk.Button(form, text='ⓘ', width=2, style='Link.TButton')
     field_help.grid(row=0, column=2, padx=8)
     tooltip(field_help, 'Allowance is a lifetime spending cap, including prior usage. A deposit moves funds separately. '
             'Maximum per payment is enforced by protected custody policy; this screen cannot change that policy.')
@@ -1246,25 +1278,27 @@ def open_screen(controller):
         set_stage('review' if plan.get('state') not in {None, 'draft', 'ready'} else 'wallet')
     settings_button = ttk.Button(heading, text='Wallet & limits', style='Selected.Nav.TButton', command=manage_settings)
     settings_button.pack(side='right', padx=4)
-    ttk.Button(dash_bar, text='Manage wallet & limits', command=manage_settings).pack(side='right')
-    ttk.Button(dashboard, text='Refresh balance', command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking balances…')).grid(row=1, column=0, sticky='e', pady=8)
+    dashboard_settings = ttk.Button(dash_bar, text='Manage wallet & limits', command=manage_settings)
+    dashboard_settings.pack(side='right')
+    dashboard_refresh = ttk.Button(dashboard, text='Refresh balance', command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking balances…'))
+    dashboard_refresh.grid(row=1, column=0, sticky='e', pady=8)
     dash_metrics = ttk.Frame(dashboard)
     dash_metrics.grid(row=2, column=0, sticky='ew', pady=8)
     dash_values = []
     dash_titles = []
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
-            ('Current channel escrow', 'On-chain unclaimed balance for the current channel. Tool credit is checked before each request; this is not a spendable-credit guarantee.'),
-            ('Unallocated allowance', 'Permission not already spent, allocated or held. This is not a wallet balance.')]):
+            ('Funds in escrow', 'On-chain unclaimed balance for the current channel. Tool credit is checked before each request; this is not a spendable-credit guarantee.'),
+            ('Allowance not allocated', 'Permission not already spent, allocated or held. This is not a wallet balance.')]):
         dash_metrics.columnconfigure(index, weight=1, uniform='dash')
         card = ttk.Frame(dash_metrics, padding=16, style='Card.TFrame')
         card.grid(row=0, column=index, sticky='nsew', padx=4)
-        row = ttk.Frame(card, style='Card.TFrame')
+        row = ttk.Frame(card, style='Surface.TFrame')
         row.pack(fill='x')
         card_title = tk.StringVar(value=title)
         dash_titles.append(card_title)
         ttk.Label(row, textvariable=card_title, style='CardMuted.TLabel').pack(side='left')
-        help_button = ttk.Button(row, text='ⓘ', width=2)
+        help_button = ttk.Button(row, text='ⓘ', width=2, style='CardHelp.TButton')
         help_button.pack(side='right')
         tooltip(help_button, explanation)
         value = tk.StringVar(value='Not checked')
@@ -1275,16 +1309,42 @@ def open_screen(controller):
     dashboard_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                                 background=style.lookup('TFrame', 'background') or root.cget('background'))
     make_compact(dashboard_details, 'overview')
+    dashboard_summary = compact_views[dashboard_details][0].master.master
+    empty_overview = ttk.Frame(dashboard)
+    empty_overview.grid(row=1, column=0, rowspan=3, sticky='nsew')
+    empty_overview.columnconfigure(0, weight=1)
+    empty_overview.rowconfigure(0, weight=1)
+    empty_overview.rowconfigure(4, weight=1)
+    empty_title = tk.StringVar(value='Loading wallets…')
+    empty_description = tk.StringVar(value='')
+    ttk.Label(empty_overview, textvariable=empty_title, style='Title.TLabel').grid(row=1, column=0, pady=(0, 10))
+    ttk.Label(empty_overview, textvariable=empty_description, style='Muted.TLabel').grid(row=2, column=0, pady=(0, 18))
+    empty_manage = ttk.Button(empty_overview, text='Manage wallets', style='Primary.TButton', command=lambda: tabs.select(wallet_tab))
+    empty_manage.grid(row=3, column=0)
     def render_dashboard():
         snapshot = guide['snapshot'] or {}
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
         plan = snapshot.get('plan') or {}
+        has_wallet = bool(snapshot.get('selected_wallet'))
+        for widget in (dash_metrics, dashboard_summary, dashboard_refresh):
+            widget.grid() if has_wallet else widget.grid_remove()
+        if not has_wallet:
+            dashboard_settings.pack_forget()
+            empty_overview.grid()
+            empty_title.set('Loading wallets…' if not wallets_loaded[0] else 'No wallets yet' if not wallet_cache else 'Choose your payment wallet')
+            empty_description.set('' if not wallets_loaded[0] else 'Create a wallet or import one to get started.' if not wallet_cache else 'Select a wallet in Wallet & limits to see its balances.')
+            empty_manage.configure(state='normal' if wallets_loaded[0] else 'disabled',
+                                   text='Manage wallets' if not wallet_cache else 'Select wallet',
+                                   command=(lambda: tabs.select(wallet_tab)) if not wallet_cache else manage_settings)
+            return
+        empty_overview.grid_remove()
+        dashboard_settings.pack(side='right')
         verified = balance.get('state') == 'verified'
         wallet = snapshot.get('selected_wallet') or 'No wallet selected'
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
         dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
         allocation = snapshot.get('allocation') or {}
-        dash_titles[1].set('Current channel escrow')
+        dash_titles[1].set('Funds in escrow')
         dash_values[1].set(optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None))
         dash_values[2].set(optional_amount(allocation.get('unallocated_micro_usd')))
         lines = ['Wallet: ' + wallet,
@@ -1329,12 +1389,12 @@ def open_screen(controller):
         labels = [item.address + ' - ' + item.network + (' - backup required' if not item.backup_confirmed_at else '')
                   for item in wallet_cache if getattr(item, 'chain', 'evm') == 'evm'
                   and (chain is None or getattr(item, 'chain_id', chain) == chain)]
-        wallet_picker.configure(values=labels)
+        wallet_picker.configure(values=labels, state='readonly' if labels else 'disabled')
         selected = (guide['snapshot'] or {}).get('selected_wallet')
         current = wallet_choice.get().split(' - ', 1)[0]
         address = current if any(label.startswith(current + ' - ') for label in labels) else selected
         match = next((label for label in labels if label.startswith(str(address) + ' - ')), None)
-        wallet_choice.set(match or (labels[0] if len(labels) == 1 else ''))
+        wallet_choice.set(match or (labels[0] if len(labels) == 1 else 'Select a wallet' if labels else 'No wallets yet — create or import one'))
     wallet_refresh_hooks.append(wallet_options)
 
     def action(label, callback, enabled=True):
@@ -1408,7 +1468,7 @@ def open_screen(controller):
             guide['stage'] = 'ready' if plan['state'] == 'ready' else 'review'
         render_dashboard()
         render_guide()
-        if (first and plan and plan.get('state') == 'ready') or (completed and guide['pending'] is None):
+        if completed and guide['pending'] is None:
             show_dashboard()
 
     def choose_wallet():
@@ -1668,8 +1728,8 @@ def open_screen(controller):
                       + '\nBackup: ' + ('Confirmed' if item and item.backup_confirmed_at else 'Needs confirmation')
                       + '\nKey storage: protected custody on this device'
                       + '\nService: ' + str(snapshot.get('service_origin') or 'Unavailable')) if item
-                      else 'Create or import a wallet, then save and confirm its backup.')
-            action('Continue to allowance', choose_wallet, enabled=guided_available and bool(wallet_choice.get()))
+                      else 'Getting started: Create or import a wallet in Manage wallets.')
+            action('Continue to allowance', choose_wallet, enabled=guided_available and item is not None)
         elif stage == 'allowance':
             step_title.set('Set your spending allowance')
             input_label.configure(text='New total allowance (USDC)')
@@ -1785,7 +1845,7 @@ def open_screen(controller):
             for widget in (wallet_picker, amount_entry):
                 widget.configure(state='disabled')
         else:
-            wallet_picker.configure(state='readonly')
+            wallet_picker.configure(state='readonly' if wallet_picker.cget('values') else 'disabled')
             amount_entry.configure(state='normal')
 
     def allowance_edited(*_args):
@@ -1809,6 +1869,8 @@ def open_screen(controller):
     if not getattr(controller, 'desktop_remote', False):
         perform(refresh_wallets)
     render_guide()
+    show_dashboard()
+    wallet_refresh_hooks.append(render_dashboard)
     if not guided_available:
         status.set('Guided payments require the updated installed desktop connection. Wallet backup controls remain available.')
     poll_outcomes = queue.Queue(maxsize=1)

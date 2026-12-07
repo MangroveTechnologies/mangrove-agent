@@ -59,6 +59,8 @@ class ResponsivenessTests(unittest.TestCase):
             self.assertFalse(audit_finished.is_set(), 'Wallet must display before slow history status returns')
             if operation is None:
                 return
+            button('Wallet & limits').invoke()
+            root.update()
             button('Manage wallets').invoke()
             root.update()
             root.after(20, tick)
@@ -70,7 +72,7 @@ class ResponsivenessTests(unittest.TestCase):
                 next(w for w in children(dialog) if isinstance(w, ttk.Checkbutton)).invoke()
                 next(w for w in children(dialog) if isinstance(w, ttk.Button) and w.cget('text') == 'Import wallet').invoke()
             else:
-                button({'create':'Create wallet', 'backup':'View recovery phrase / backup', 'confirm':'Confirm backup'}[operation]).invoke()
+                button({'create':'Create wallet', 'backup':'View recovery phrase', 'confirm':'Confirm backup'}[operation]).invoke()
             pump(started.is_set)
             self.assertTrue(button('Create wallet').instate(['disabled']))
             button('Create wallet').invoke()  # Disabled controls cannot queue a duplicate.

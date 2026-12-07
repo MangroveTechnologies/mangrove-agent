@@ -193,6 +193,8 @@ class ApprovalLayoutTests(unittest.TestCase):
         def check():
             root.title('Synthetic wallet UI test — let this window finish automatically')
             root.deiconify()
+            pump(lambda: button('Manage wallet & limits') is not None)
+            click('Wallet & limits')
             pump(lambda: button('Continue to allowance') is not None)
             geometry('wallet')
             next_button = button('Continue to allowance')
@@ -447,6 +449,85 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertEqual(closers, [])
                 self.assertFalse(dialog.winfo_exists())
         finally:
+            root.destroy()
+
+    def test_first_run_overview_empty_states_and_trackpad(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from src.custody.approval_ui import open_screen
+        root = tk.Tk()
+        factory, mainloop = tk.Tk, root.mainloop
+        controller = SyntheticGuide()
+        controller.list_wallets = lambda: []
+        controller.list_escrow_requests = lambda: []
+        controller.snapshot.update(selected_wallet=None, limits=None, balance=None,
+                                   allocation={'state': 'accounting_unavailable'})
+        failures = []
+        def children(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from children(child)
+        def button(text):
+            return next(w for w in children(root) if isinstance(w, ttk.Button)
+                        and w.winfo_ismapped() and str(w.cget('text')) == text)
+        def capture(name):
+            target = os.environ.get('MANGROVE_UI_ARTIFACT_DIR')
+            if target and sys.platform == 'darwin':
+                from own_view_render import capture_root
+                Path(target).mkdir(parents=True, exist_ok=True)
+                capture_root(root, Path(target) / (name + '.png'))
+        def check():
+            try:
+                root.title('Synthetic first-run wallet UI')
+                root.geometry('1040x680+20+30')
+                root.update_idletasks()
+                notebooks = [w for w in children(root) if isinstance(w, ttk.Notebook)]
+                self.assertEqual(notebooks[0].tab(notebooks[0].select(), 'text'), 'Wallet overview')
+                labels = [w for w in children(root) if isinstance(w, ttk.Label) and w.winfo_ismapped()]
+                self.assertFalse(any(w.cget('style') == 'Warning.TLabel' for w in labels))
+                self.assertFalse(any(w.cget('style') == 'Metric.TLabel' for w in labels))
+                capture('empty-overview')
+                button('Manage wallets').invoke()
+                root.update_idletasks()
+                self.assertFalse(any(isinstance(w, ttk.Treeview) and w.winfo_ismapped() for w in children(root)))
+                self.assertFalse(any(isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('text') == 'Backup & recovery' for w in children(root)))
+                self.assertIsNotNone(button('Create wallet'))
+                self.assertIsNotNone(button('Import wallet'))
+                capture('empty-manage-wallets')
+                button('Wallet & limits').invoke()
+                root.update_idletasks()
+                picker = next(w for w in children(root) if isinstance(w, ttk.Combobox) and w.winfo_ismapped())
+                self.assertIn('No wallets yet', picker.get())
+                self.assertTrue(picker.instate(['disabled']))
+                self.assertTrue(button('Continue to allowance').instate(['disabled']))
+                self.assertFalse(any(isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('style') == 'Warning.TLabel' for w in children(root)))
+                capture('empty-wallet-limits')
+                canvas = next(w for w in children(root) if isinstance(w, tk.Canvas) and w.winfo_ismapped())
+                rows = canvas.winfo_children()[0]
+                for i in range(30):
+                    label = ttk.Label(rows, text='Synthetic scroll row ' + str(i))
+                    label.grid(row=i+20, column=0)
+                root.update()
+                canvas.yview_moveto(0)
+                before = canvas.yview()
+                label.event_generate('<MouseWheel>', delta=-12)
+                root.update()
+                self.assertGreater(canvas.yview()[0], before[0], 'Trackpad events over child labels must scroll their panel')
+            except Exception as error:
+                failures.append(error)
+            finally:
+                root.quit()
+        def run():
+            root.after(1000, check)
+            mainloop()
+            if failures:
+                raise failures[0]
+        root.mainloop = run
+        tk.Tk = lambda: root
+        try:
+            open_screen(controller)
+        finally:
+            tk.Tk = factory
             root.destroy()
 
     def test_claude_handoff_button_opens_without_blocking_ui(self):
