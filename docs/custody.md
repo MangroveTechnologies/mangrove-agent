@@ -251,6 +251,14 @@ window after the restricted agent starts.
 `--yes`, non-interactive setup, Docker, API-key and OAuth access do not provision
 custody or open an administrator window.
 
+The guided installation shows a compact success summary only after the service
+and both socket peer checks pass. Routine noninteractive installer and package
+output is retained in a root-owned, mode-0600 log under `/var/log/`, with its path
+shown in Terminal. Failures point to that log and do not report success. Password
+prompts remain directly on the human Terminal and are never captured in this log.
+The following restricted-account prompt identifies which password is needed;
+after login, progress messages explain workspace preparation and first startup.
+
 In that independent human window, review the source revision and public service
 destination, then type `INSTALL`. Production is the default with no environment
 selection prompt. Local developers opt in with `scripts/setup.sh --auth x402

@@ -8,6 +8,7 @@ and spending-policy changes are deliberately absent.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import importlib.util
 import json
@@ -29,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = Path('/Library/MangroveCustody')
 POLICY = INSTALL / 'configuration/policy.json'
 RECORD = INSTALL / 'setup.json'
+INSTALL_LOG_DIR = Path('/var/log')
 TEMPLATE = INSTALL / 'client-template'
 AGENT = 'mangrove-agent'
 AGENT_HOME = Path('/Users') / AGENT
@@ -411,6 +413,7 @@ def prepare_runtime(temporary):
 def stage_and_provision(snapshot, expected, package, revision, public, receipt_key, *, operation='provision'):
     # Clean environment, literal programs, and separate positional data arguments.
     # No sudo command executes any checkout or user-temporary Python script.
+    print('\nAuthorize installation\nEnter your Mac administrator password if prompted. Typing stays hidden.', flush=True)
     run('/usr/bin/sudo', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
         'SUDO_USER=' + pwd.getpwuid(os.getuid()).pw_name, '/bin/sh', '-c', ROOT_STAGE,
         'mangrove-custody-stage', snapshot, expected, package or '-', PACKAGE_SHA256,
@@ -675,8 +678,9 @@ def human():
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
-    print('Starting the restricted agent')
-    print('Enter the mangrove-agent account password (not your Mac administrator password).')
+    print('\nNext · Start the restricted agent\n', flush=True)
+    print('Enter the mangrove-agent password you created, not your Mac password.', flush=True)
+    print('Typing stays hidden. Wallet setup will open after the agent is ready.', flush=True)
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
     run('/usr/bin/su', '-', record['agent_user'], '-c',
         shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
@@ -696,6 +700,45 @@ def extract_source(snapshot, destination):
                     or path.name in {'local-config.json', 'master.key', 'wallets.db', 'agent.db', 'settings.local.json'}):
                 raise ValueError('Source archive contains an unsafe path or private state.')
         archive.extractall(destination, members=members, filter='data')
+
+
+def install_with_progress(installer, args):
+    """Keep noninteractive installer diagnostics in a private administrator log.
+
+    Password prompts occur outside this function, directly on the human TTY.
+    Both Python output and child stdout/stderr are redirected, then restored
+    even on failure. No secret input or terminal session is captured.
+    """
+    fd, name = tempfile.mkstemp(prefix='mangrove-custody-install-', suffix='.log', dir=INSTALL_LOG_DIR)
+    log_path = Path(name)
+    print('Installing wallet protection… This may take a few minutes.', flush=True)
+    print('Technical log:', log_path, flush=True)
+    try:
+        with os.fdopen(fd, 'w', buffering=1) as log:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            saved_out, saved_err = os.dup(1), os.dup(2)
+            try:
+                os.dup2(log.fileno(), 1)
+                os.dup2(log.fileno(), 2)
+                with redirect_stdout(log), redirect_stderr(log):
+                    try:
+                        installer.install(args)
+                    except Exception as error:
+                        print('Installation failed:', type(error).__name__, str(error), file=log)
+                        raise
+            finally:
+                os.dup2(saved_out, 1)
+                os.dup2(saved_err, 2)
+                os.close(saved_out)
+                os.close(saved_err)
+    except Exception:
+        raise ValueError('Wallet protection installation did not complete. Review the administrator-only log: '
+                         + str(log_path) + '. Installation may be partial; review the log before retrying.') from None
+    print('\nWallet protection installed\n', flush=True)
+    print('✓ Protected accounts created')
+    print('✓ Custody service running')
+    print('✓ Account isolation checks passed', flush=True)
 
 
 def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt_public_key=None):
@@ -721,7 +764,9 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         # Check runtime before account creation. Protection remains explicit.
         installer.runtime_plan(PYTHON)
         if account(AGENT) is None:
-            print('Choose a password for the new restricted agent account at the hidden system prompt.', flush=True)
+            print('\nCreate the restricted agent account\n', flush=True)
+            print('Choose a new password for mangrove-agent.', flush=True)
+            print('Use it when opening a restricted Claude session. Typing stays hidden.', flush=True)
             run('/usr/sbin/sysadminctl', '-addUser', AGENT, '-fullName', 'Mangrove Agent',
                 '-home', '/Users/' + AGENT, '-shell', '/bin/zsh', '-password', '-')
         agent = account(AGENT)
@@ -738,7 +783,7 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         cfg = json.loads(example.read_text())
         cfg.update(public)
         example.write_text(json.dumps(cfg, indent=2) + '\n')
-        installer.install(args)
+        install_with_progress(installer, args)
         shutil.copytree(source, TEMPLATE)
         for path in [TEMPLATE, *TEMPLATE.rglob('*')]:
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
@@ -775,12 +820,14 @@ def upgrade(snapshot, source_revision, snapshot_sha256):
 
 def resume():
     record = protected_record()
+    print('Preparing your restricted workspace…', flush=True)
     launcher = module('payment_wallet_setup', TEMPLATE / 'scripts/setup-payment-wallet.py')
     workspace = launcher.prepare_installed(POLICY, TEMPLATE, record, owned=owned, history=INSTALL / 'source-history')
+    print('Starting the local agent… First startup may take a few minutes.', flush=True)
     code = launcher.start(workspace, python=PYTHON, quiet=True)
     if code:
         raise ValueError('Restricted agent startup failed. Resume setup after resolving the displayed error; existing state was preserved.')
-    print('Agent ready. Coding clients must use the mangrove-agent account.')
+    print('Restricted agent ready.', flush=True)
 
 
 def claude_terminal():

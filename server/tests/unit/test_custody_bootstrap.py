@@ -21,6 +21,7 @@ def guide(monkeypatch, tmp_path):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'ROOT', tmp_path / 'source')
     monkeypatch.setattr(module, 'INSTALL', tmp_path / 'installed')
+    monkeypatch.setattr(module, 'INSTALL_LOG_DIR', tmp_path)
     monkeypatch.setattr(module, 'POLICY', tmp_path / 'installed/policy.json')
     monkeypatch.setattr(module, 'RECORD', tmp_path / 'installed/setup.json')
     monkeypatch.setattr(module, 'TEMPLATE', tmp_path / 'installed/template')
@@ -233,8 +234,9 @@ def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_p
     snapshot = tmp_path / 'snapshot'
     snapshot.write_bytes(b'approved')
     monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
-    with pytest.raises(ValueError, match='native install failed'):
+    with pytest.raises(ValueError, match='installation did not complete'):
         guide.provision(snapshot, 'revision', {}, hashlib.sha256(b'approved').hexdigest())
+    assert 'native install failed' in next(tmp_path.glob('mangrove-custody-install-*.log')).read_text()
     assert not guide.RECORD.exists()
     guide.run.assert_not_called()  # no password reset for the existing account
 
@@ -1109,3 +1111,41 @@ def test_installation_technical_details_hidden_until_requested(guide, monkeypatc
     assert guide.approve_installation({'Source SHA-256': 'technical-value'}) is False
     assert 'technical-value' not in capsys.readouterr().out
     guide.run.assert_not_called()
+
+
+
+def test_guided_install_logs_diagnostics_and_reports_success_after_checks(guide, capfd):
+    def install(args):
+        print('low-level configuration diagnostic')
+        guide.subprocess.run(['/bin/sh', '-c', 'echo child-diagnostic; echo child-error-diagnostic >&2'], check=True)
+    guide.install_with_progress(SimpleNamespace(install=install), SimpleNamespace())
+    output = capfd.readouterr()
+    assert 'Wallet protection installed' in output.out
+    assert 'Account isolation checks passed' in output.out
+    assert 'low-level configuration diagnostic' not in output.out
+    assert 'child-diagnostic' not in output.out
+    assert 'child-error-diagnostic' not in output.err
+    logs = list(guide.INSTALL_LOG_DIR.glob('mangrove-custody-install-*.log'))
+    assert len(logs) == 1
+    assert logs[0].stat().st_mode & 0o777 == 0o600
+    log = logs[0].read_text()
+    assert 'low-level configuration diagnostic' in log
+    assert 'child-diagnostic' in log and 'child-error-diagnostic' in log
+    print('terminal restored')
+    assert 'terminal restored' in capfd.readouterr().out
+
+
+def test_guided_install_failure_preserves_log_without_success_claim(guide, capfd):
+    def install(args):
+        print('private diagnostic details')
+        raise ValueError('synthetic socket check failed')
+    with pytest.raises(ValueError, match='administrator-only log'):
+        guide.install_with_progress(SimpleNamespace(install=install), SimpleNamespace())
+    output = capfd.readouterr()
+    assert 'Wallet protection installed' not in output.out
+    assert 'Account isolation checks passed' not in output.out
+    assert 'private diagnostic details' not in output.out
+    log = next(guide.INSTALL_LOG_DIR.glob('mangrove-custody-install-*.log')).read_text()
+    assert 'synthetic socket check failed' in log
+    print('terminal restored after failure')
+    assert 'terminal restored after failure' in capfd.readouterr().out
