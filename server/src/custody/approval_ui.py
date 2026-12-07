@@ -39,6 +39,15 @@ def balance_card_value(balance, key):
     return optional_amount(balance.get(key))
 
 
+def wallet_permission_message(selection):
+    return {'permission_required': 'Spending permission required · Review Wallet & limits. No new deposit is required to approve permission.',
+            'backup_required': 'Wallet backup required · Open Manage wallets.',
+            'wallet_not_found': 'Wallet unavailable · Open Manage wallets.',
+            'configuration_mismatch': 'Wallet service or network changed · Review Wallet & limits.',
+            'limit_reached': 'Spending limit reached · Review Wallet & limits.'}.get(
+                selection.get('reason'), 'Wallet setup required · Open Wallet & limits.')
+
+
 def wallet_setup_status(snapshot):
     state = (snapshot.get('plan') or {}).get('state')
     if state in {'permissions_pending', 'funding_requested', 'funding_submitting'}:
@@ -69,7 +78,7 @@ def wallet_setup_status(snapshot):
     if selection.get('state') == 'sync_failed':
         return 'Wallet switch not confirmed · Retry wallet sync.'
     if selection.get('state') == 'setup_required':
-        return 'Wallet setup required · Open Wallet & limits.'
+        return wallet_permission_message(selection)
     return 'Not set up · Configure spending in Wallet & limits.'
 
 
@@ -79,6 +88,8 @@ def wallet_launch_status(snapshot):
     wallet = (snapshot or {}).get('selected_wallet')
     if state == 'ready' and wallet and selection.get('wallet') == wallet and selection.get('token'):
         return True, 'Using wallet ' + wallet
+    if state == 'setup_required' and selection.get('reason'):
+        return False, wallet_permission_message(selection)
     return False, {'switching': 'Switching wallet…', 'waiting_for_agent': 'Waiting for agent',
                    'sync_failed': 'Could not confirm wallet switch · Retry wallet sync',
                    'setup_required': 'Wallet setup required · Open Wallet & limits'}.get(

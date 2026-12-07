@@ -328,6 +328,22 @@ selected wallet, and custody checks again before producing a new payment
 signature. Exact signed-request recovery keeps its original evidence and replay
 checks. A switch does not transfer allowances or release existing holds.
 
+Custody retains each complete human-reviewed enrollment by wallet, network and
+service origin. Switching restores that exact enrollment and its existing verified
+spending receipt, then waits for agent acknowledgment. It does not approve new
+terms, create a deposit, reset lifetime usage, or add wallet allowances together.
+Unresolved setup or allowance requests must be resolved before switching. Changes
+to the protected base policy still invalidate affected permissions.
+
+Upgrades retain the current single-wallet enrollment. An older enrollment already
+overwritten by a previous version cannot be reconstructed from escrow balances or
+payment history. That wallet requires one new human permission review in Wallet &
+limits; choose no new funding to retain its existing deposit. The UI distinguishes
+missing spending permission, missing backup and an exhausted limit. Escrow funds
+do not expire after 24 hours: that delay starts when a withdrawal is initiated,
+and a separate finalization transaction is required afterward.
+
+
 An authenticated local notification wakes selection synchronization immediately.
 The agent also checks on startup/reconnect and uses a 60-second fallback job.
 The local notification wait is bounded at 30 seconds; pending selections get up

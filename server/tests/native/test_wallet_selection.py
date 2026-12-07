@@ -19,7 +19,7 @@ class WalletSelectionTests(unittest.TestCase):
         from src.custody.wallet_picker import WalletPicker
         root = tk.Tk()
         controller = SyntheticGuide()
-        controller.snapshot['wallet_selection'] = {'state': 'setup_required', 'wallet': controller.wallet.address, 'token': 'first'}
+        controller.snapshot['wallet_selection'] = {'state': 'setup_required', 'reason': 'permission_required', 'wallet': controller.wallet.address, 'token': 'first'}
         controller.open_claude = lambda token, wallet: controller.calls.append(('launch', token, wallet))
         def retry(token):
             self.assertEqual(token, controller.snapshot['wallet_selection']['token'])

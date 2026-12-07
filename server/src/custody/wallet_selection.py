@@ -31,6 +31,13 @@ def describe(policy, value, chain, origin):
     ready = inspect(policy, wallet_address=wallet, chain_id=chain, origin=origin, batch=True)
     if (ready.get('wallet') != 'backed_up' or ready.get('identity') != 'approved'
             or ready.get('payment_policy') != 'configured'):
+        result['reason'] = ('backup_required' if ready.get('wallet') == 'backup_required' else
+                            'wallet_not_found' if ready.get('wallet') != 'backed_up' else
+                            'configuration_mismatch' if ready.get('identity') == 'configuration_mismatch' else
+                            'limit_reached' if (ready.get('identity') == 'approved'
+                                                and ready.get('payment_policy') == 'limit_reached'
+                                                and (ready.get('limits') or {}).get('lifetime_micro_usd', 0) > 0) else
+                            'permission_required')
         return result
     ack = getattr(policy, '_wallet_selection_ack', {})
     pending = getattr(policy, '_wallet_selection_pending', {})

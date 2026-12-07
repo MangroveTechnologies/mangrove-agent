@@ -171,6 +171,8 @@ class AuthorityCorrection:
         value.update(state='approved', approval_id=identifier)
         with self.db:
             self.db.execute('UPDATE wallet_enrollment SET review=? WHERE id=1', (canonical(enrollment),))
+            from src.custody.wallet_enrollment import retain_current
+            retain_current(self.db)
             value['approved_base_digest'] = digest(self.policy.approval_base_settings)
             value['approved_summary_digest'] = digest(plan['summary'])
             plan['review_digest'] = digest({'summary': plan['summary'], 'base': self.policy.approval_base_settings, 'enrollment': None})

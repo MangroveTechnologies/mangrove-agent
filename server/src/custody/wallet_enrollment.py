@@ -13,6 +13,43 @@ def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS wallet_enrollment (
         id INTEGER PRIMARY KEY CHECK(id=1), review TEXT NOT NULL,
         base_revision TEXT NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS wallet_enrollments (
+        wallet TEXT NOT NULL, chain INTEGER NOT NULL, origin TEXT NOT NULL,
+        review TEXT NOT NULL, base_revision TEXT NOT NULL,
+        PRIMARY KEY(wallet,chain,origin))''')
+    # Migrate complete custody-owned evidence only, never infer permissions
+    # from balances, payment history or a server spending-limit receipt.
+    retain_current(db)
+
+
+def retain_current(db):
+    """Retain the active enrollment inside the caller's transaction."""
+    row = db.execute('SELECT review,base_revision FROM wallet_enrollment WHERE id=1').fetchone()
+    if row:
+        review = json.loads(row[0])
+        db.execute('INSERT INTO wallet_enrollments VALUES(?,?,?,?,?) '
+                   'ON CONFLICT(wallet,chain,origin) DO UPDATE SET '
+                   'review=excluded.review,base_revision=excluded.base_revision',
+                   (review['wallet_address'].lower(), review['chain_id'], review['service_origin'], row[0], row[1]))
+
+
+def activate_retained(policy, wallet, chain, origin):
+    """Restore exact reviewed terms; selection and policy must commit together."""
+    from src.custody import runtime
+    runtime.require()
+    retain_current(policy.db)
+    row = policy.db.execute('SELECT review,base_revision FROM wallet_enrollments '
+                            'WHERE wallet=? AND chain=? AND origin=?',
+                            (wallet.lower(), chain, origin)).fetchone()
+    if row is None:
+        return False
+    review = json.loads(row[0])
+    if (review['wallet_address'].lower() != wallet.lower() or review['chain_id'] != chain
+            or review['service_origin'] != origin):
+        raise ValueError('Retained wallet enrollment scope is inconsistent')
+    policy.db.execute('INSERT INTO wallet_enrollment VALUES(1,?,?) ON CONFLICT(id) '
+                      'DO UPDATE SET review=excluded.review,base_revision=excluded.base_revision', tuple(row))
+    return True
 
 
 def settings(policy):
@@ -153,9 +190,11 @@ class Enrollment:
             waiting = db.execute("SELECT id FROM spending_requests WHERE state='approved_pending_sync'").fetchone()
             if waiting and waiting[0] != identifier:
                 raise ValueError('Synchronize the previous approval before changing wallet permissions')
+            retain_current(db)
             db.execute('INSERT INTO wallet_enrollment VALUES(1,?,?) ON CONFLICT(id) '
                        'DO UPDATE SET review=excluded.review,base_revision=excluded.base_revision',
                        (canonical(current), digest(self.policy._base_settings)))
+            retain_current(db)
             from src.custody.audit_sync import record_local_event
             # A retry of the same enrollment never invents a new human action.
             event_id = str(uuid.uuid5(uuid.UUID(identifier), 'approved'))
