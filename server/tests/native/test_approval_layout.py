@@ -176,6 +176,11 @@ class ApprovalLayoutTests(unittest.TestCase):
             root.deiconify()
             pump(lambda: button('Continue to allowance') is not None)
             geometry('wallet')
+            next_button = button('Continue to allowance')
+            self.assertLess(next_button.winfo_rooty() - root.winfo_rooty(), 680, 'Wallet action must follow content, not the window bottom')
+            picker = next(w for w in children(root) if isinstance(w, ttk.Combobox) and w.winfo_ismapped())
+            self.assertTrue(picker.get())
+            self.assertIn('Combobox.field', str(ttk.Style(root).layout('TCombobox')))
             before = list(controller.calls)
             click('Wallet overview')
             pump(lambda: button('Manage wallet & limits') is not None)
@@ -423,6 +428,35 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertEqual(closers, [])
                 self.assertFalse(dialog.winfo_exists())
         finally:
+            root.destroy()
+
+    def test_slow_wallet_read_does_not_block_first_paint_or_event_loop(self):
+        import tkinter as tk
+        import threading
+        from src.custody.approval_ui import open_screen
+        root = tk.Tk()
+        factory, mainloop = tk.Tk, root.mainloop
+        entered, finished = threading.Event(), threading.Event()
+        controller = SyntheticGuide()
+        def slow_wallets():
+            entered.set()
+            time.sleep(0.7)
+            finished.set()
+            return [controller.wallet]
+        controller.list_wallets = slow_wallets
+        observations = []
+        def check():
+            self.assertFalse(entered.is_set(), 'Custody must not be read on the startup UI thread')
+            root.after(400, lambda: observations.append((entered.is_set(), finished.is_set())))
+            root.after(1100, root.quit)
+            mainloop()
+            self.assertEqual(observations, [(True, False)], 'UI callback must run while custody read is still waiting')
+        root.mainloop = check
+        tk.Tk = lambda: root
+        try:
+            open_screen(controller)
+        finally:
+            tk.Tk = factory
             root.destroy()
 
     def test_guided_funding_requires_separate_approval_and_confirmation(self):

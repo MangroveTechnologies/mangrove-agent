@@ -799,3 +799,7 @@ mainnet); there is no independent network picker. The header and confirmation
 show that network. An unrecognized or unavailable chain blocks creation/import
 instead of falling back to testnet. The network displayed when opening a
 confirmation remains the network submitted by that action.
+
+The desktop uses filled navigation controls and content-sized setup summaries,
+with scrolling when the window is small. Installed startup wallet reads run in
+the background so a slow custody response does not block first paint or input.

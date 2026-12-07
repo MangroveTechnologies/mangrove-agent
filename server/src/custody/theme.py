@@ -15,7 +15,7 @@ def install(root):
     style = ttk.Style(root)
     style.theme_use('clam')
     root.configure(background=c['bg'])
-    root.option_add('*Font', ('Helvetica', 12))
+    root.option_add('*Text.font', ('Helvetica', 12))
     root.option_add('*Text.background', c['surface'])
     root.option_add('*Text.foreground', c['ink'])
     root.option_add('*Text.insertBackground', c['ink'])
@@ -24,7 +24,7 @@ def install(root):
     style.configure('TLabel', background=c['bg'], foreground=c['ink'])
     style.configure('Muted.TLabel', foreground=c['muted'])
     style.configure('Title.TLabel', font=('Helvetica', 22, 'bold'))
-    style.configure('Card.TFrame', background=c['surface'], bordercolor=c['line'], relief='solid', borderwidth=1)
+    style.configure('Card.TFrame', background=c['bg'], bordercolor=c['line'], relief='solid', borderwidth=1)
     style.configure('Card.TLabel', background=c['surface'], foreground=c['ink'])
     style.configure('CardMuted.TLabel', background=c['surface'], foreground=c['muted'], font=('Helvetica', 11))
     style.configure('CardTitle.TLabel', background=c['surface'], foreground=c['ink'], font=('Helvetica', 14, 'bold'))
@@ -104,13 +104,17 @@ def rounded_elements(root, style):
             hover=rounded_image(root,c['selected'] if fill!=c['accent'] else '#a6e8e2',c['accent'])
             images.extend([disabled,focused,hover])
             states=[('disabled',disabled),('focus',focused),('active',hover)]
-        style.element_create(name,'image',normal,*states,border=11,sticky='nsew')
+        style.element_create(name,'image',normal,*states,border=9,sticky='nsew')
     for name,fill,border in [('TButton',c['surface'],c['line']),('Primary.TButton',c['accent'],c['accent']),
-                             ('Nav.TButton',c['bg'],None),('Selected.Nav.TButton',c['selected'],None),
+                             ('Nav.TButton',c['surface'],c['line']),('Selected.Nav.TButton',c['selected'],None),
                              ('Link.TButton',c['bg'],None),('Action.TButton',c['surface'],c['line'])]:
         element_name='Mangrove.'+name
         element(element_name,fill,border,True)
-        style.layout(name,[(element_name,{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+        # The image owns state colors; the rectangular widget background must
+        # remain the page color, including focus/hover/disabled states.
+        style.configure(name, background=c['bg'], padding=(10, 3))
+        style.map(name, background=[])
+        style.layout(name,[(element_name,{'sticky':'nsew','border':1,'children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
     element('Mangrove.card',c['surface'],c['line'])
     style.layout('Card.TFrame',[('Mangrove.card',{'sticky':'nsew'})])
     # The native clam Notebook.client and Treeview.field draw bright square
@@ -119,7 +123,9 @@ def rounded_elements(root, style):
     style.layout('WalletShell.TNotebook',[('Mangrove.shell',{'sticky':'nsew'})])
     style.layout('Treeview',[('Mangrove.card',{'sticky':'nsew','children':[('Treeview.padding',{'sticky':'nsew','children':[('Treeview.treearea',{'sticky':'nsew'})]})]})])
     style.configure('Action.TButton',anchor='w',padding=(12,6))
-    element('Mangrove.entry',c['surface'],c['line'],True)
-    style.layout('TEntry',[('Mangrove.entry',{'sticky':'nsew','children':[('Entry.padding',{'sticky':'nsew','children':[('Entry.textarea',{'sticky':'nsew'})]})]})])
-    style.layout('TCombobox',[('Mangrove.entry',{'sticky':'nsew','children':[('Combobox.downarrow',{'side':'right','sticky':'ns'}),('Combobox.padding',{'sticky':'nsew','children':[('Combobox.textarea',{'sticky':'nsew'})]})]})])
+    # Keep the native field element: Tk uses it to render editable/readonly
+    # text. Replacing it with an image produces a blank field on macOS.
+    for name in ('TEntry', 'TCombobox'):
+        style.configure(name, lightcolor=c['surface'], darkcolor=c['surface'],
+                        bordercolor=c['line'], padding=7)
     root._mangrove_theme_images=images

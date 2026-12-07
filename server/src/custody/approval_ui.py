@@ -617,7 +617,7 @@ def open_screen(controller):
     from src.custody.theme import install
     style = install(root)
     root.title('Mangrove - Wallet approvals')
-    root.geometry('1040x800')
+    root.geometry('1040x680')
     root.minsize(760, 540)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(1, weight=1)
@@ -626,11 +626,13 @@ def open_screen(controller):
         label = ttk.Label(parent, wraplength=680, **kwargs)
         def resize(event):
             if event.widget is root:
-                label.configure(wraplength=max(240, event.width - 96))
+                width = max(240, event.width - 96)
+                if int(label.cget('wraplength')) != width:
+                    label.configure(wraplength=width)
         root.bind('<Configure>', resize, add='+')
         return label
 
-    heading = ttk.Frame(root, padding=(24, 18))
+    heading = ttk.Frame(root, padding=(24, 12))
     heading.grid(row=0, column=0, sticky='ew')
     brand = tk.PhotoImage(file=str(Path(__file__).with_name('brand-icon.png')))
     brand = brand.subsample(max(1, brand.width() // 36))
@@ -740,12 +742,18 @@ def open_screen(controller):
         dialog.bind('<Escape>', lambda _event: dialog.destroy())
         dialog.transient(root)
 
+    def wrap_field(event):
+        widget = event.widget
+        width = max(120, event.width)
+        if int(widget.cget('wraplength')) != width:
+            widget.configure(wraplength=width)
+
     def make_compact(box, kind):
         parent = box.master.master
         row = int(box.master.grid_info()['row'])
         box.master.grid_remove()
         frame = ttk.Frame(parent, padding=(0, 8))
-        frame.grid(row=row, column=0, sticky='nsew')
+        frame.grid(row=row, column=0, sticky='new')
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
         # Scroll compact rows on small screens; actions remain outside this region.
@@ -764,7 +772,19 @@ def open_screen(controller):
         rows = ttk.Frame(canvas, padding=8)
         window = canvas.create_window(0, 0, window=rows, anchor='nw')
         rows.columnconfigure(0, weight=1)
-        rows.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')))
+        def fit_rows(_event=None):
+            canvas.configure(scrollregion=canvas.bbox('all'))
+            # Content determines height on large windows; on small ones reserve
+            # room for every form/footer control and scroll only the summary.
+            other_height = sum(w.winfo_reqheight() + 12 for w in parent.grid_slaves()
+                               if w is not frame and w.winfo_manager() == 'grid'
+                               and int(w.grid_info().get('row', -1)) != row)
+            available = max(60, parent.winfo_height() - other_height - 80)
+            height = min(rows.winfo_reqheight(), available)
+            if int(canvas.cget('height')) != height:
+                canvas.configure(height=height)
+        rows.bind('<Configure>', fit_rows)
+        parent.bind('<Configure>', fit_rows, add='+')
         canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
         ttk.Button(frame, text='View details', style='Link.TButton', command=lambda: details_dialog('Wallet details', box.get('1.0', 'end-1c'))).grid(row=1, column=0, sticky='w', pady=(8, 0))
         compact_views[box] = (rows, kind)
@@ -782,7 +802,7 @@ def open_screen(controller):
             banner.columnconfigure(0, weight=1)
             field = ttk.Label(banner, text=label + ' · ' + text, style='Warning.TLabel', wraplength=600)
             field.grid(sticky='ew')
-            field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(120, event.width)))
+            field.bind('<Configure>', wrap_field)
             position += 1
         for title, items in groups:
             card = ttk.Frame(rows, padding=(16, 12), style='Card.TFrame')
@@ -793,7 +813,7 @@ def open_screen(controller):
                 ttk.Label(card, text=label, style='CardMuted.TLabel').grid(row=index, column=0, sticky='nw', padx=(0, 24), pady=5)
                 field = ttk.Label(card, text=text, style='Card.TLabel', wraplength=500, justify='left')
                 field.grid(row=index, column=1, sticky='ew', pady=5)
-                field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(120, event.width)))
+                field.bind('<Configure>', wrap_field)
             position += 1
 
     def show_text(box, value):
@@ -1013,7 +1033,7 @@ def open_screen(controller):
         step_pages[key] = page
     content = ttk.Frame(payments_tab, padding=(12, 20, 12, 8))
     content.columnconfigure(0, weight=1)
-    content.rowconfigure(3, weight=1)
+    content.rowconfigure(6, weight=1)
     step_title = tk.StringVar(value='Choose a wallet')
     note(content, textvariable=step_title, style='Title.TLabel').grid(row=0, column=0, sticky='ew', pady=(0, 18))
     metrics = ttk.Frame(content)
@@ -1732,7 +1752,10 @@ def open_screen(controller):
             else:
                 set_stage(target)
     steps.bind('<<NotebookTabChanged>>', change_step)
-    perform(refresh_wallets)
+    # Installed desktop reads are provided by the background poller. Never
+    # block first paint on a custody socket round trip.
+    if not getattr(controller, 'desktop_remote', False):
+        perform(refresh_wallets)
     render_guide()
     if not guided_available:
         status.set('Guided payments require the updated installed desktop connection. Wallet backup controls remain available.')
