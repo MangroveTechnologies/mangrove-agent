@@ -16,7 +16,7 @@ class CustodyRefused(SigningError):
 
     def __init__(self, message, *, code=None):
         super().__init__(message)
-        self.code = public_review_code(code)
+        self.code = public_review_code(code) or SigningError.code
 
 
 def configured() -> bool:

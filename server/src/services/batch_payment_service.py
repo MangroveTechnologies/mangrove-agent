@@ -381,6 +381,7 @@ def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_F
         return result
     from src.custody import client, runtime
     from src.shared.errors import SigningError
+    from src.custody.review_errors import public_review_code
     if client.configured() and not runtime.active():
         try:
             queued = client.call('propose_escrow_review', {'identifier': result['depositId'],
@@ -390,7 +391,7 @@ def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_F
             # The prepared deposit already exists. Retain its identity and
             # distinguish delivery failure from a failed/new deposit.
             result['approval_delivery'] = 'pending_delivery'
-            result['approval_delivery_error'] = (error.code or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
+            result['approval_delivery_error'] = (public_review_code(error.code) or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
                 if isinstance(error, client.CustodyRefused) else 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE')
         result['next_step'] = ('Review the exact deposit independently; funding accompanies the first paid tool call.'
             if funding_mode == 'first_paid_tool' else

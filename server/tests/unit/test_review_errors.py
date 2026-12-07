@@ -150,7 +150,7 @@ def test_real_report_through_wire_client_bridge_and_display(guide, monkeypatch):
 
 @pytest.mark.parametrize('code', [None, 'SYNTHETIC_PRIVATE_PAYLOAD', {'code': 'secret'}, ['secret']])
 def test_client_discards_unknown_or_malformed_codes(code):
-    assert client.CustodyRefused('generic', code=code).code is None
+    assert client.CustodyRefused('generic', code=code).code == 'SIGNING_ERROR'
 
 
 @pytest.mark.parametrize('failure,expected', [

@@ -261,7 +261,7 @@ class CustodialSigner:
         return reservation
 
 
-def resolve_payer_wallet(wallet_address: str | None = None) -> str:
+def resolve_payer_address(wallet_address: str | None = None) -> str:
     """Pick the wallet a payment is signed with: explicit arg, then config.
 
     Raises rather than guessing when neither is set. Spending money is not
@@ -279,10 +279,16 @@ def resolve_payer_wallet(wallet_address: str | None = None) -> str:
                 "cannot reach allocated funds."
             ),
         )
+    return _checksum(candidate)
+
+
+def resolve_payer_wallet(wallet_address: str | None = None) -> str:
+    """Resolve a payment wallet and require custody acknowledgment for use."""
+    address = resolve_payer_address(wallet_address)
     from src.custody import client as custody_client
     if custody_client.configured():
-        custody_client.call('wallet_selection_check', {'wallet_address': _checksum(candidate)})
-    return _checksum(candidate)
+        custody_client.call('wallet_selection_check', {'wallet_address': address})
+    return address
 
 
 def build_payment_client(
