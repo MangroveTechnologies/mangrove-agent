@@ -764,16 +764,18 @@ def configure(args):
         atomic_config(cfg)
     else:
         CONFIG.chmod(0o600)
-    print(f'Access mode: {mode}. Local authentication remains enabled.')
+    if mode != 'x402':
+        print(f'Access mode: {mode}. Local authentication remains enabled.')
     if mode == 'api-key':
         print('Upstream API-key validity is checked by the verify step below. Failed keys never trigger wallet payments.')
     elif mode == 'oauth':
         print('Browser sign-in follows after local startup. API keys and wallet payments will not be used.')
         print('OAuth tool access follows your approved permissions and current account role.')
     else:
-        print(f'Payment network: {network(cfg)[2]}. Existing network selections are preserved on reruns.')
-        print('Automatic payment reconciliation configured for the selected network; RPC availability is checked during recovery.')
-        print('Interactive wallet setup follows after local startup. Wallet actions require confirmation; no payment is made.')
+        print('\nSet up wallet payments\n')
+        print(f'Network     {network(cfg)[2]}')
+        print('Security    Keys stay in protected custody')
+        print('Approval    You approve spending limits and deposits')
 
 
 def network(cfg):

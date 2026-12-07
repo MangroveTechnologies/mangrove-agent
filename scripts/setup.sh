@@ -304,7 +304,7 @@ if [ -n "$API_KEY_STDIN" ]; then
 else
   "$PY" "$SUPPORT" configure "${CONFIG_ARGS[@]}"
 fi
-ok "config ready; existing wallets and spending records preserved"
+ok "Configuration saved"
 
 # The macOS handoff opens an independent human Terminal. This process never
 # invokes sudo, receives an administrator password, or copies wallet state.

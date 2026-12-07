@@ -183,10 +183,12 @@ def offer():
         if (record.get('human_uid') != os.getuid()
                 or settings.get('human_uid') != os.getuid()):
             raise ValueError('Run setup from the enrolled human desktop account to update or open the managed wallet app.')
-        print('Managed wallet installation detected. Setup will check its version and open wallet approvals.')
-    print('\nWallet setup needs a separate administrator window.')
-    print('It prepares the protected accounts and agent. Existing wallets and payment records are preserved.')
-    if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:
+        print('\nYour existing wallets and payment history will be kept.')
+        print('Next: check for updates and open wallet setup in a separate Terminal.')
+    else:
+        print('\nNext: a separate Terminal will create the protected accounts')
+        print('and start wallet setup. Administrator approval is required.')
+    if input('Continue? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     expected = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
     run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
