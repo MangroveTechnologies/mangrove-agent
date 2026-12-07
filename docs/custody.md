@@ -779,3 +779,14 @@ may retain copies; this does not guarantee erasure from other applications.
 The agent RPC has no backup or export capability. An imported private-key wallet
 has no recovery phrase; its backup is labeled as a private key. Wallet import
 also starts masked and offers Show/Hide and Cancel.
+
+### Desktop visual theme
+
+The approval app uses a dedicated dark teal theme with portable ttk elements,
+so macOS does not replace primary actions with default grey buttons. The active
+setup step and navigation are highlighted. Review separates spending permission,
+escrow funding, and wallet/network context; restrictions and verification failures
+appear above the sections. The overview labels current-channel escrow separately
+from total allocation details. Unallocated allowance is permission, not funds.
+Funding offers existing escrow or a separately approved new deposit. Long details
+remain available on demand, and the decision footer stays outside scrolling content.

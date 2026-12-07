@@ -40,3 +40,24 @@ def test_review_actions_distinguish_new_permission_from_unchanged_setup():
     assert review_action_label(12_000_000, 15_000_000, 0) == 'Approve allowance'
     assert review_action_label(12_000_000, 12_000_000, 5_000_000) == 'Review deposit'
     assert review_action_label(12_000_000, 15_000_000, 5_000_000) == 'Approve allowance'
+
+
+def test_review_groups_keep_permission_and_deposit_separate():
+    from src.custody.presentation import grouped_sections
+    warnings, groups = grouped_sections('Wallet: 0x123\nNetwork: Base Sepolia\n'
+        'Service: https://example.com\nAllowed recipient: 0x456\n\n'
+        '1. Spending permission\nNew total allowance: 12 USDC\n'
+        'Requested deposit: 5 USDC\nWithdrawal waiting period: 86400 seconds')
+    groups = {title: dict(rows) for title, rows in groups}
+    assert groups['Spending permission']['New lifetime allowance'] == '12 USDC'
+    assert groups['Escrow funding']['Deposit'] == '5 USDC'
+    assert 'Signing' in groups['Spending permission']
+    assert groups['Wallet & network']['Network'] == 'Base Sepolia'
+    assert not warnings
+
+
+def test_restricted_accounting_warning_stays_above_sections():
+    from src.custody.presentation import grouped_sections
+    warnings, groups = grouped_sections('Wallet: 0x123\nOverall accounting is incomplete.', 'overview')
+    assert dict(warnings)['Needs attention']
+    assert groups

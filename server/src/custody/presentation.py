@@ -7,7 +7,7 @@ def compact_rows(text, kind='setup'):
         'Wallet': 'Wallet', 'Wallet address': 'Wallet', 'Network': 'Network',
         'Backup': 'Backup', 'Key storage': 'Key storage', 'Service': 'Service',
         'Maximum per payment': 'Per-payment limit',
-        'New total allowance': 'New lifetime allowance',
+        'New total allowance': 'New lifetime allowance', 'Current total allowance': 'Current allowance',
         'Per-payment safety limit': 'Per-payment limit',
         'Requested deposit': 'Deposit', 'Allowed recipient': 'Allowed recipient',
         'Withdrawal waiting period': 'Withdrawal delay', 'Setup': 'Setup',
@@ -65,3 +65,30 @@ def review_action_label(current_total, requested_total, funding):
     if current_total != requested_total:
         return 'Approve allowance'
     return 'Done' if funding == 0 else 'Review deposit'
+
+
+def grouped_sections(text, kind='setup'):
+    """Organize the disclosed facts into the approved visual hierarchy."""
+    rows = compact_rows(text, kind)
+    alerts = {'Needs attention', 'Refresh required', 'Refresh failed', 'Blocked', 'Review needed', 'Status'}
+    warnings = [(label, value) for label, value in rows if label in alerts]
+    facts = [(label, value) for label, value in rows if label not in alerts]
+    if kind == 'overview':
+        groups = [('Spending allowance', [(k, v) for k, v in facts if k in {'Approved allowance', 'Tool charges', 'Tool charges (partial)', 'Per-payment limit'}]),
+                  ('Wallet & escrow', [(k, v) for k, v in facts if k not in {'Approved allowance', 'Tool charges', 'Tool charges (partial)', 'Per-payment limit'}])]
+    elif '1. Spending permission' in text:
+        permission = {'New lifetime allowance', 'Per-payment limit', 'Signing', 'Service', 'Allowed recipient'}
+        funding = {'Deposit', 'Withdrawal delay', 'Funding'}
+        groups = [('Spending permission', [(k, v) for k, v in facts if k in permission]),
+                  ('Escrow funding', [(k, v) for k, v in facts if k in funding])]
+        # Wallet and chain remain a compact context line, not another large panel.
+        context = [(k, v) for k, v in facts if k not in permission | funding]
+        if context:
+            groups.append(('Wallet & network', context))
+    elif 'Minimum new deposit:' in text:
+        groups = [('Funding details', facts)]
+    elif 'Your new total includes' in text:
+        groups = [('Spending permission', facts)]
+    else:
+        groups = [('Payment wallet', facts)]
+    return warnings, [(title, items) for title, items in groups if items]

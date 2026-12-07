@@ -139,6 +139,11 @@ class ApprovalLayoutTests(unittest.TestCase):
             button(label).invoke()
 
         def fill(value):
+            for control in children(root):
+                if isinstance(control, ttk.Radiobutton) and control.winfo_ismapped() and control.cget('text') == 'Add funds':
+                    control.invoke()
+                    root.update()
+                    break
             pump(lambda: any(isinstance(w, ttk.Entry) and w.winfo_class() == 'TEntry' and w.winfo_ismapped() for w in children(root)))
             entry = next(w for w in children(root) if isinstance(w, ttk.Entry) and w.winfo_class() == 'TEntry' and w.winfo_ismapped())
             entry.delete(0, 'end')
@@ -183,8 +188,10 @@ class ApprovalLayoutTests(unittest.TestCase):
             geometry('allowance')
             fill('25')
             root.update()
-            self.assertTrue(any(isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable')
-                and root.getvar(w.cget('textvariable')) == '18 USDC' for w in children(root)))
+            self.assertTrue(any(isinstance(w, ttk.Label) and w.winfo_ismapped()
+                and w.cget('text') == 'Current allowance' for w in children(root)))
+            self.assertEqual(ttk.Style(root).theme_use(), 'clam')
+            self.assertEqual(button('Continue to funding').cget('style'), 'Primary.TButton')
             click('Continue to funding')
             pump(lambda: button('Review setup') is not None)
             geometry('funding')
@@ -220,6 +227,11 @@ class ApprovalLayoutTests(unittest.TestCase):
             click('Review setup')
             pump(lambda: button('Approve allowance') is not None)
             geometry('review')
+            visible_labels = [str(w.cget('text')) for w in children(root) if isinstance(w, ttk.Label) and w.winfo_ismapped()]
+            self.assertIn('Spending permission', visible_labels)
+            self.assertIn('Escrow funding', visible_labels)
+            self.assertEqual(button('Approve allowance').cget('style'), 'Primary.TButton')
+            self.assertEqual(button('4 Review').cget('style'), 'Selected.Nav.TButton')
             if funding:
                 click('Cancel')
                 pump(lambda: controller.snapshot['plan'] is None)

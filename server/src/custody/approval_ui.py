@@ -497,7 +497,7 @@ def confirm_review(parent, title, summary, *, details=None, approve_label='Appro
     footer.grid(row=2, column=0, sticky='ew')
     cancel = ttk.Button(footer, text='Cancel', command=finish)
     cancel.pack(side='left')
-    ttk.Button(footer, text=approve_label, command=lambda: finish(True)).pack(side='right')
+    ttk.Button(footer, text=approve_label, style='Primary.TButton', command=lambda: finish(True)).pack(side='right')
     dialog.protocol('WM_DELETE_WINDOW', finish)
     dialog.bind('<Escape>', lambda _event: finish())
     dialog.deiconify()
@@ -614,8 +614,10 @@ def open_screen(controller):
     except Exception as error:
         # TclError can contain display paths; callers must not echo internals.
         raise RuntimeError('A supported independent native desktop session is required.') from error
+    from src.custody.theme import install
+    style = install(root)
     root.title('Mangrove - Wallet approvals')
-    root.geometry('1040x760')
+    root.geometry('1040x800')
     root.minsize(760, 540)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(1, weight=1)
@@ -628,19 +630,19 @@ def open_screen(controller):
         root.bind('<Configure>', resize, add='+')
         return label
 
-    heading = ttk.Frame(root, padding=16)
+    heading = ttk.Frame(root, padding=(24, 18))
     heading.grid(row=0, column=0, sticky='ew')
     brand = tk.PhotoImage(file=str(Path(__file__).with_name('brand-icon.png')))
     brand = brand.subsample(max(1, brand.width() // 36))
     ttk.Label(heading, image=brand).pack(side='left', padx=(0, 8))
     ttk.Label(heading, text='Mangrove', font=('TkDefaultFont', 18, 'bold')).pack(side='left')
-    ttk.Label(heading, text='Wallet approvals', padding=(12, 0)).pack(side='left')
+    network_badge = tk.StringVar(value='Network not loaded')
+    ttk.Label(heading, textvariable=network_badge, style='Muted.TLabel', padding=(12, 0)).pack(side='left')
     status = tk.StringVar(value='Protected custody · Approval required for changes.')
     note(root, textvariable=status, padding=12).grid(row=2, column=0, sticky='ew')
-    style = ttk.Style(root)
     style.layout('WalletShell.TNotebook.Tab', [])
     tabs = ttk.Notebook(root, style='WalletShell.TNotebook')
-    tabs.grid(row=1, column=0, sticky='nsew', padx=16, pady=8)
+    tabs.grid(row=1, column=0, sticky='nsew', padx=24, pady=(8, 16))
     private_closers = []
     visibility = None
     audit_menu = None
@@ -746,25 +748,47 @@ def open_screen(controller):
         canvas.grid(row=0, column=0, sticky='nsew')
         scroll = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
         scroll.grid(row=0, column=1, sticky='ns')
-        canvas.configure(yscrollcommand=scroll.set)
+        def scroll_state(first, last):
+            scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.grid_remove()
+            else:
+                scroll.grid()
+        canvas.configure(yscrollcommand=scroll_state)
         rows = ttk.Frame(canvas, padding=8)
         window = canvas.create_window(0, 0, window=rows, anchor='nw')
-        rows.columnconfigure(1, weight=1)
+        rows.columnconfigure(0, weight=1)
         rows.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')))
         canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
-        ttk.Button(frame, text='View details', command=lambda: details_dialog('Wallet details', box.get('1.0', 'end-1c'))).grid(row=1, column=0, sticky='w', pady=(8, 0))
+        ttk.Button(frame, text='View details', style='Link.TButton', command=lambda: details_dialog('Wallet details', box.get('1.0', 'end-1c'))).grid(row=1, column=0, sticky='w', pady=(8, 0))
         compact_views[box] = (rows, kind)
 
     def update_compact(box, value):
         rows, kind = compact_views[box]
         for child in rows.winfo_children():
             child.destroy()
-        from src.custody.presentation import compact_rows
-        for index, (label, text) in enumerate(compact_rows(value, kind)):
-            ttk.Label(rows, text=label).grid(row=index, column=0, sticky='nw', padx=(0, 16), pady=7)
-            field = ttk.Label(rows, text=text, wraplength=390, justify='left')
-            field.grid(row=index, column=1, sticky='ew', pady=7)
-            field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(140, event.width)))
+        from src.custody.presentation import grouped_sections
+        warnings, groups = grouped_sections(value, kind)
+        position = 0
+        for label, text in warnings:
+            banner = ttk.Frame(rows, padding=(12, 8), style='Warning.TFrame')
+            banner.grid(row=position, column=0, sticky='ew', pady=(0, 10))
+            banner.columnconfigure(0, weight=1)
+            field = ttk.Label(banner, text=label + ' · ' + text, style='Warning.TLabel', wraplength=600)
+            field.grid(sticky='ew')
+            field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(120, event.width)))
+            position += 1
+        for title, items in groups:
+            card = ttk.Frame(rows, padding=(16, 12), style='Card.TFrame')
+            card.grid(row=position, column=0, sticky='ew', pady=(0, 12))
+            card.columnconfigure(1, weight=1)
+            ttk.Label(card, text=title, style='CardTitle.TLabel').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 8))
+            for index, (label, text) in enumerate(items, 1):
+                ttk.Label(card, text=label, style='CardMuted.TLabel').grid(row=index, column=0, sticky='nw', padx=(0, 24), pady=5)
+                field = ttk.Label(card, text=text, style='Card.TLabel', wraplength=500, justify='left')
+                field.grid(row=index, column=1, sticky='ew', pady=5)
+                field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(120, event.width)))
+            position += 1
 
     def show_text(box, value):
         if box.get('1.0', 'end-1c') == value:
@@ -956,7 +980,7 @@ def open_screen(controller):
     setup_toolbar.grid(row=0, column=0, sticky='ew')
     step_buttons = {}
     for key, label in [('wallet', '1 Wallet'), ('allowance', '2 Allowance'), ('funding', '3 Funding'), ('review', '4 Review')]:
-        button = ttk.Button(setup_toolbar, text=label, command=lambda target=key: set_stage(target))
+        button = ttk.Button(setup_toolbar, text=label, style='Nav.TButton', command=lambda target=key: set_stage(target))
         button.pack(side='left', padx=(0, 3))
         step_buttons[key] = button
     ttk.Button(setup_toolbar, text='Manage wallets', command=lambda: tabs.select(wallet_tab)).pack(side='right')
@@ -971,21 +995,21 @@ def open_screen(controller):
         page.rowconfigure(0, weight=1)
         steps.add(page, text=label)
         step_pages[key] = page
-    content = ttk.Frame(payments_tab, padding=16)
+    content = ttk.Frame(payments_tab, padding=(12, 20, 12, 8))
     content.columnconfigure(0, weight=1)
     content.rowconfigure(3, weight=1)
     step_title = tk.StringVar(value='Choose a wallet')
-    note(content, textvariable=step_title, font=('TkDefaultFont', 16, 'bold')).grid(row=0, column=0, sticky='ew', pady=(0, 10))
+    note(content, textvariable=step_title, style='Title.TLabel').grid(row=0, column=0, sticky='ew', pady=(0, 18))
     metrics = ttk.Frame(content)
     metrics.grid(row=1, column=0, sticky='ew', pady=(0, 12))
     metric_values, metric_labels = [], []
     for index in range(3):
         metrics.columnconfigure(index, weight=1, uniform='metric')
-        card = ttk.Frame(metrics, padding=10, relief='groove', borderwidth=1)
+        card = ttk.Frame(metrics, padding=16, style='Card.TFrame')
         card.grid(row=0, column=index, sticky='nsew', padx=(0, 8) if index < 2 else 0)
         label, value = tk.StringVar(), tk.StringVar()
-        ttk.Label(card, textvariable=label).pack(anchor='w')
-        ttk.Label(card, textvariable=value, font=('TkDefaultFont', 18, 'bold')).pack(anchor='w', pady=(6, 0))
+        ttk.Label(card, textvariable=label, style='CardMuted.TLabel').pack(anchor='w')
+        ttk.Label(card, textvariable=value, style='Metric.TLabel').pack(anchor='w', pady=(6, 0))
         metric_labels.append(label)
         metric_values.append(value)
     form = ttk.Frame(content)
@@ -998,6 +1022,18 @@ def open_screen(controller):
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
     manage_button = ttk.Button(form, text='Manage wallets', command=lambda: tabs.select(wallet_tab))
+    funding_mode = tk.StringVar(value='existing')
+    funding_options = ttk.Frame(form)
+    def choose_funding_mode():
+        if funding_mode.get() == 'existing':
+            funding_choice.set('0')
+        elif funding_choice.get() in {'', '0'}:
+            funding_choice.set('5')
+        render_guide()
+    ttk.Radiobutton(funding_options, text='Use existing escrow', variable=funding_mode,
+                    value='existing', command=choose_funding_mode).pack(side='left', padx=(0, 20))
+    ttk.Radiobutton(funding_options, text='Add funds', variable=funding_mode,
+                    value='deposit', command=choose_funding_mode).pack(side='left')
     balance_refresh_button = ttk.Button(content, text='Refresh balance',
         command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking wallet and escrow balances.'))
     guide_details = text_panel(content, 3)
@@ -1013,8 +1049,8 @@ def open_screen(controller):
     footer = ttk.Frame(content, padding=(0, 8, 0, 0))
     footer.grid(row=5, column=0, sticky='ew')
     footer.columnconfigure(1, weight=1)
-    back_button = ttk.Button(footer, width=18)
-    primary_button = ttk.Button(footer, width=26)
+    back_button = ttk.Button(footer, style='Link.TButton')
+    primary_button = ttk.Button(footer, style='Primary.TButton')
     alternate_button = ttk.Button(footer)
     back_button.grid(row=0, column=0, sticky='w', pady=3)
     primary_button.grid(row=0, column=2, sticky='e', pady=3)
@@ -1121,7 +1157,7 @@ def open_screen(controller):
         task(lambda: (controller.spending.list_requests(), controller.list_escrow_requests()), loaded, 'Loading approval history…')
 
     history_window = [None]
-    ttk.Button(heading, text='History', command=open_history).pack(side='right')
+    ttk.Button(heading, text='History', style='Nav.TButton', command=open_history).pack(side='right')
     dashboard = ttk.Frame(tabs, padding=16)
     tabs.add(dashboard, text='Wallet overview')
     dashboard.columnconfigure(0, weight=1)
@@ -1131,8 +1167,12 @@ def open_screen(controller):
     ttk.Label(dash_bar, text='Wallet overview', font=('TkDefaultFont', 18, 'bold')).pack(side='left')
     def manage_settings():
         tabs.select(payments_tab)
+        overview_button.configure(style='Nav.TButton')
+        settings_button.configure(style='Selected.Nav.TButton')
         plan = (guide['snapshot'] or {}).get('plan') or {}
         set_stage('review' if plan.get('state') not in {None, 'draft', 'ready'} else 'wallet')
+    settings_button = ttk.Button(heading, text='Wallet & limits', style='Selected.Nav.TButton', command=manage_settings)
+    settings_button.pack(side='right', padx=4)
     ttk.Button(dash_bar, text='Manage wallet & limits', command=manage_settings).pack(side='right')
     ttk.Button(dashboard, text='Refresh balance', command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking balances…')).grid(row=1, column=0, sticky='e', pady=8)
     dash_metrics = ttk.Frame(dashboard)
@@ -1141,22 +1181,23 @@ def open_screen(controller):
     dash_titles = []
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
-            ('Allocated to escrow', 'Allowance assigned to escrow, excluding verified billed charges. Pending tools are included here.'),
-            ('Not yet allocated', 'Allowance not already spent, allocated or held. Existing signing limits still apply.')]):
+            ('Current channel escrow', 'On-chain unclaimed balance for the current channel. Tool credit is checked before each request; this is not a spendable-credit guarantee.'),
+            ('Unallocated allowance', 'Permission not already spent, allocated or held. This is not a wallet balance.')]):
         dash_metrics.columnconfigure(index, weight=1, uniform='dash')
-        card = ttk.Frame(dash_metrics, padding=10, relief='groove', borderwidth=1)
+        card = ttk.Frame(dash_metrics, padding=16, style='Card.TFrame')
         card.grid(row=0, column=index, sticky='nsew', padx=4)
-        row = ttk.Frame(card)
+        row = ttk.Frame(card, style='Card.TFrame')
         row.pack(fill='x')
         card_title = tk.StringVar(value=title)
         dash_titles.append(card_title)
-        ttk.Label(row, textvariable=card_title).pack(side='left')
+        ttk.Label(row, textvariable=card_title, style='CardMuted.TLabel').pack(side='left')
         help_button = ttk.Button(row, text='ⓘ', width=2)
         help_button.pack(side='right')
         tooltip(help_button, explanation)
         value = tk.StringVar(value='Not checked')
         dash_values.append(value)
-        ttk.Label(card, textvariable=value, font=('TkDefaultFont', 16, 'bold')).pack(anchor='w', pady=(6, 0))
+        ttk.Label(card, textvariable=value, style='Metric.TLabel').pack(anchor='w', pady=(6, 0))
+        ttk.Label(card, text=['Outside escrow', 'Tool credit checked per request', 'Permission, not wallet funds'][index], style='CardMuted.TLabel').pack(anchor='w', pady=(6, 0))
     dashboard_details = text_panel(dashboard, 3)
     dashboard_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                                 background=style.lookup('TFrame', 'background') or root.cget('background'))
@@ -1170,9 +1211,8 @@ def open_screen(controller):
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
         dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
         allocation = snapshot.get('allocation') or {}
-        escrow_title, escrow_value = escrow_card(allocation)
-        dash_titles[1].set(escrow_title)
-        dash_values[1].set(escrow_value)
+        dash_titles[1].set('Current channel escrow')
+        dash_values[1].set(optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None))
         dash_values[2].set(optional_amount(allocation.get('unallocated_micro_usd')))
         lines = ['Wallet: ' + wallet,
                  'Network: ' + ('Base Sepolia · test funds' if snapshot.get('chain_id') == 84532 else 'Base Mainnet'),
@@ -1196,8 +1236,11 @@ def open_screen(controller):
     def show_dashboard():
         render_dashboard()
         tabs.select(dashboard)
+        overview_button.configure(style='Selected.Nav.TButton')
+        settings_button.configure(style='Nav.TButton')
 
-    ttk.Button(heading, text='Wallet overview', command=show_dashboard).pack(side='right', padx=(0, 8))
+    overview_button = ttk.Button(heading, text='Wallet overview', style='Nav.TButton', command=show_dashboard)
+    overview_button.pack(side='right', padx=(0, 4))
 
     def wallet_options():
         chain = (guide['snapshot'] or {}).get('chain_id')
@@ -1261,6 +1304,7 @@ def open_screen(controller):
         old_wallet = (guide['snapshot'] or {}).get('selected_wallet')
         first = guide['snapshot'] is None
         guide['snapshot'] = snapshot
+        network_badge.set({84532: 'Base Sepolia · testnet', 8453: 'Base · mainnet'}.get(snapshot.get('chain_id'), 'Network not verified'))
         selected = snapshot.get('selected_wallet')
         if first or selected != old_wallet:
             current = (snapshot.get('limits') or {}).get('total_micro_usd')
@@ -1353,6 +1397,7 @@ def open_screen(controller):
                  'Recording your spending approval. Any deposit still needs its own separate approval.')
 
     def skip_funding():
+        funding_mode.set('existing')
         funding_choice.set('0')
         prepare_review()
 
@@ -1482,11 +1527,12 @@ def open_screen(controller):
         for key, tab in step_pages.items():
             enabled = key == active or (not guide['busy'] and not locked and order.index(key) <= order.index(active))
             steps.tab(tab, state='normal' if enabled else 'disabled')
-            step_buttons[key].configure(state='normal' if enabled else 'disabled')
+            step_buttons[key].configure(state='normal' if enabled else 'disabled', style='Selected.Nav.TButton' if key == active else 'Nav.TButton')
         steps.select(page)
         metrics.grid_remove()
         if stage in {'allowance', 'funding'}:
-            metrics.grid()
+            if stage == 'funding':
+                metrics.grid()
             if stage == 'allowance':
                 limits = snapshot.get('limits') or {}
                 labels = ['Active allowance', 'Signing exposure', 'Remaining signing limit']
@@ -1505,7 +1551,7 @@ def open_screen(controller):
             for label, value, name, number in zip(metric_labels, metric_values, labels, values, strict=True):
                 label.set(name)
                 value.set(number)
-        for widget in (wallet_picker, input_label, amount_entry, manage_button, balance_refresh_button):
+        for widget in (wallet_picker, input_label, amount_entry, manage_button, balance_refresh_button, funding_options):
             widget.grid_remove()
         for button in (back_button, primary_button, alternate_button):
             button.grid_remove()
@@ -1527,7 +1573,7 @@ def open_screen(controller):
                 action('Return to payment guide', lambda: set_stage('wallet'))
             return
         if stage == 'wallet':
-            step_title.set('Your wallet' if snapshot.get('selected_wallet') else 'Choose a wallet')
+            step_title.set('Choose your payment wallet')
             input_label.configure(text='Wallet')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             wallet_picker.grid(row=0, column=1, sticky='ew', pady=4)
@@ -1547,17 +1593,21 @@ def open_screen(controller):
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             amount_entry.configure(textvariable=total_choice)
             amount_entry.grid(row=0, column=1, sticky='w', pady=4)
-            show_text(guide_details, allowance_summary(snapshot, include_balances=False))
+            show_text(guide_details, allowance_summary(snapshot, include_balances=True))
             back('Back to wallet', lambda: set_stage('wallet'))
             action('Continue to funding', choose_allowance)
         elif stage == 'funding':
-            step_title.set('Add funds to escrow')
+            step_title.set('Fund tool payments')
             balance_refresh_button.configure(state='disabled' if guide['busy'] else 'normal')
             balance_refresh_button.grid(row=0, column=0, sticky='e', pady=(0, 10))
-            input_label.configure(text='Deposit from this wallet (USDC)')
-            input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            funding_options.grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 12))
+            if funding_choice.get() not in {'0', ''}:
+                funding_mode.set('deposit')
+            input_label.configure(text='Deposit amount (USDC)')
             amount_entry.configure(textvariable=funding_choice)
-            amount_entry.grid(row=0, column=1, sticky='w', pady=4)
+            if funding_mode.get() == 'deposit':
+                input_label.grid(row=1, column=0, sticky='w', padx=(0, 8))
+                amount_entry.grid(row=1, column=1, sticky='w', pady=4)
             show_text(guide_details, funding_summary(snapshot, include_balances=False))
             back('Back to allowance', lambda: set_stage('allowance'))
             action('Review setup', prepare_review)
@@ -1573,7 +1623,7 @@ def open_screen(controller):
             state = plan['state']
             skipped = plan['summary']['funding_micro_usd'] == 0
             step_title.set(('Permissions ready · funding skipped' if skipped else 'Funding confirmed')
-                           if state == 'ready' else 'Setup needs attention' if state == 'needs_review' else 'Review and approve')
+                           if state == 'ready' else 'Setup needs attention' if state == 'needs_review' else 'Review your changes')
             lines = guided_review_summary(plan)
             if state == 'draft':
                 show_text(guide_details, lines)
