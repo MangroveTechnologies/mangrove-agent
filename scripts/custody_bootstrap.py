@@ -439,11 +439,29 @@ def receipt_public_key(public):
         if not re.fullmatch('[0-9a-f]{64}', independent_pin):
             raise ValueError('An independently verified LOCAL server public key is required; no installation was started')
     challenge = secrets.token_hex(32)
-    response = run('/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error', '--proto', '=' + parsed.scheme,
-                   '--tlsv1.2', '--max-time', '15', '--max-filesize', '4096', '--noproxy', '*',
-                   '--write-out', '\n%{http_code}',
-                   public['X402_MANGROVE_BASE_URL'] + '/wallet-approvals/public-key?challenge=' + challenge,
-                   capture_output=True, text=True, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+    try:
+        response = run('/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error', '--proto', '=' + parsed.scheme,
+                       '--tlsv1.2', '--max-time', '15', '--max-filesize', '4096', '--noproxy', '*',
+                       '--write-out', '\n%{http_code}',
+                       public['X402_MANGROVE_BASE_URL'] + '/wallet-approvals/public-key?challenge=' + challenge,
+                       capture_output=True, text=True, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+    except subprocess.CalledProcessError as error:
+        # Report structured curl/HTTP outcomes, never arbitrary response bodies,
+        # stderr, or command arguments from an untrusted remote service.
+        output = error.stdout if isinstance(error.stdout, str) else ''
+        status = output.rsplit('\n', 1)[-1].strip()
+        if error.returncode == 22 and re.fullmatch(r'[45][0-9]{2}', status):
+            reason = 'HTTP ' + status
+            if status == '404':
+                reason += ' (approval-key endpoint not found)'
+        else:
+            reason = {6: 'DNS lookup failed', 7: 'connection failed',
+                      28: 'request timed out', 35: 'TLS connection failed',
+                      60: 'TLS certificate verification failed',
+                      63: 'response exceeded the size limit'}.get(
+                          error.returncode, 'request failed (curl exit ' + str(error.returncode) + ')')
+        raise ValueError('Cannot verify the approval service: ' + reason
+                         + '. No installation was started. Check the selected server and its approval-key endpoint.') from None
     body, status = response.stdout.rsplit('\n', 1)
     if status != '200':
         raise ValueError('Approval service did not provide its key; no installation was started')

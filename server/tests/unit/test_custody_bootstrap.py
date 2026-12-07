@@ -1070,3 +1070,23 @@ def test_claude_session_clean_environment_and_existing_chat(guide, monkeypatch):
     with pytest.raises(ValueError, match='restricted account'):
         guide.claude_session()
     guide.run.assert_not_called()
+
+
+@pytest.mark.parametrize('code,output,reason', [
+    (22, 'sensitive body\n404', 'HTTP 404 (approval-key endpoint not found)'),
+    (22, '\n503', 'HTTP 503'),
+    (6, '\n000', 'DNS lookup failed'),
+    (28, '\n000', 'request timed out'),
+    (60, '\n000', 'TLS certificate verification failed'),
+    (22, 'untrusted status', 'curl exit 22'),
+])
+def test_approval_key_failure_reports_safe_diagnostic(guide, code, output, reason):
+    guide.run.side_effect = guide.subprocess.CalledProcessError(
+        code, ['curl', 'private-command'], output=output, stderr='sensitive stderr')
+    with pytest.raises(ValueError) as result:
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+    message = str(result.value)
+    assert reason in message
+    assert 'No installation was started' in message
+    assert 'sensitive' not in message
+    assert 'private-command' not in message
