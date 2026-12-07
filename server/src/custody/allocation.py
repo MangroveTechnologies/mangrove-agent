@@ -289,6 +289,17 @@ class Allocation:
                     or config.receiver.lower() != body['receiver'].lower() or config.token.lower() != body['asset'].lower()
                     or channel.get('escrow', '').lower() != body['escrow'].lower()):
                 raise ValueError('Accounting channel differs from its signed scope')
+            funding_fields = {'fundingState', 'fundingTransaction', 'fundingObservedAt'}
+            present = funding_fields.intersection(channel)
+            if present and (present != funding_fields
+                            or channel['fundingState'] not in {'included', 'confirmed', 'review'}
+                            or not isinstance(channel['fundingTransaction'], str)
+                            or not re.fullmatch(r'0x[0-9a-fA-F]{64}', channel['fundingTransaction'])
+                            or type(channel['fundingObservedAt']) is not int
+                            or not 0 <= channel['fundingObservedAt'] <= body['issued_at']):
+                raise ValueError('Invalid accounting funding evidence')
+            # Signed accounting describes provisional credit; only independent
+            # finalized chain evidence can confirm an allowance deposit.
             seen.add(key)
             for name in ('chargedCumulativeAmount', 'reservedAmount', 'balance', 'totalClaimed'):
                 value = channel.get(name)

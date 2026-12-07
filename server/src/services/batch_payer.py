@@ -130,7 +130,8 @@ class GuardedBatchScheme(BatchSettlementEvmScheme):
             pending_deposit = conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? "
                 "AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
         funding = None
-        if pending_deposit:
+        included = pending_deposit and batch_payment_service.included_funding_ready(key, current)
+        if pending_deposit and not included:
             funding = batch_payment_service.funding_for_tool(key, config.to_dict(), requirements, operation_id, current)
         elif not current or current.get('state') != 'ready' or current.get('canAuthorize') is not True:
             raise ChannelUnavailable('A ready funded channel is required. No deposit was made.')

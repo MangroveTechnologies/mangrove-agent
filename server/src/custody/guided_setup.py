@@ -539,7 +539,7 @@ class GuidedSetup:
                 Allocation(self.policy).expire(deposit_id)
                 self.db.execute("UPDATE escrow_review_requests SET state='cancelled' WHERE identifier=?", (deposit_id,))
             value['plan'] = None
-        elif phase in {'prepared', 'submitted', 'confirmed'}:
+        elif phase in {'prepared', 'submitted', 'included', 'confirmed'}:
             deposit_id = str(uuid.UUID(deposit_id))
             if plan['summary']['funding_micro_usd'] <= 0 or (plan.get('deposit_id') and plan['deposit_id'] != deposit_id):
                 raise ReviewRefused('DEPOSIT_REVIEW_IDENTITY_CONFLICT', 'Funding identity changed')
@@ -579,20 +579,32 @@ class GuidedSetup:
                                            (deposit_id, review['revision'])).fetchone()
                 if not approved or approved[0] != 'approved' or not plan.get('deposit_id'):
                     raise ValueError('The exact deposit needs human approval')
+                if phase in {'included', 'confirmed'} and plan.get('transaction') and transaction != plan['transaction']:
+                    raise ValueError('Recover the original deposit transaction')
+                if phase == 'submitted' and plan['state'] == 'funding_finalizing':
+                    return self.status()
                 plan.update(state='funding_submitting', error_code=None)
-                if phase == 'confirmed':
+                if phase in {'included', 'confirmed'}:
                     from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
                     from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
 
-                    from src.services.batch_payment_service import confirm_deposit_transaction
+                    from src.services.batch_payment_service import (
+                        confirm_deposit_transaction, verify_included_deposit_transaction,
+                    )
                     # These immutable terms were validated before exact human
                     # approval. Expiry cannot prevent recovering a mined receipt.
                     chain = args['domain']['chainId']
                     channel = compute_channel_id(ChannelConfig.from_dict(args['channel_config']), chain).lower()
                     rpc = PublicChain(chain)
-                    confirm_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=rpc)
-                    Allocation(self.policy).confirmed(deposit_id, rpc.receipt_block)
-                    plan.update(state='ready', transaction=transaction)
+                    if phase == 'included':
+                        verify_included_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=rpc)
+                        # Inclusion enables bounded tool admission at the server,
+                        # but must never release or finalize custody allocations.
+                        plan.update(state='funding_finalizing', transaction=transaction)
+                    else:
+                        confirm_deposit_transaction(transaction, args, channel, f'eip155:{chain}', rpc=rpc)
+                        Allocation(self.policy).confirmed(deposit_id, rpc.receipt_block)
+                        plan.update(state='ready', transaction=transaction)
         else:
             raise ValueError('Unsupported setup report')
         self._save(value)

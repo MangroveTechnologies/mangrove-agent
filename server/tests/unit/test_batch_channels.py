@@ -328,7 +328,7 @@ def test_paid_sdk_selects_new_channel_without_touching_old_pending_operation(mon
     assert terms[2]['channelId'] not in selected
 
 
-@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay', 'separate_channel'])
+@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay', 'separate_channel', 'included'])
 def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(storage, terms, monkeypatch, tmp_path, failure):
     from eth_account import Account
     from eth_account.messages import encode_typed_data
@@ -362,6 +362,16 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
     terms[2]['chargedCumulativeAmount'] = '0'
     storage.reconcile(*terms)
     entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '5000000', 'canAuthorize': True}
+    if failure == 'included':
+        import time
+        identifier, tx = '00000000-0000-4000-8000-000000000001', '0x' + 'ab' * 32
+        entry.update(fundingState='included', fundingTransaction=tx, fundingObservedAt=int(time.time()))
+        storage.reconcile(terms[0], terms[1], entry)
+        with spend_service._budget_transaction() as conn:
+            conn.execute('INSERT INTO x402_batch_deposits(id,channel_id,request,state,created_at,updated_at) '
+                         "VALUES(?,?,?,'submitted',?,?)", (identifier, key, payment_operations.seal({}), spend_service._now(), spend_service._now()))
+            conn.execute('INSERT INTO x402_batch_included_funding(deposit_id,transaction_hash,verified_at) VALUES(?,?,?)',
+                         (identifier, tx, int(time.time())))
     monkeypatch.setattr(batch_payment_service, 'status', lambda: {'channels': [entry]})
     monkeypatch.setattr(batch_payment_service, '_endpoint', lambda _: 'https://mangrove.example/api/v1/x402/channel-status')
     custody = Policy({'x402_batch': {'wallet_address': account.address, 'chain_id': 84532,

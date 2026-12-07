@@ -23,7 +23,7 @@ from src.services import wallet_setup
 from src.shared.errors import SigningError
 
 _LOCK = threading.Lock()
-_ACTIVE = {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'ready'}
+_ACTIVE = {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'funding_finalizing', 'ready'}
 _ACCOUNTING_RETRY = {'challenge': None, 'attempts': 0, 'after': 0.0}
 _FUNDING_OBSERVATION = {'deposit': None, 'after': 0.0}
 
@@ -194,7 +194,7 @@ def _sync_accounting(snapshot, batch):
 def _retain_failure(snapshot, code):
     """Persist only a fixed public reason; never discard an uncertain operation."""
     plan = snapshot.get('plan') or {}
-    if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
+    if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting', 'funding_finalizing'}:
         try:
             _report(plan, 'error', error_code=code)
         except Exception:  # noqa: BLE001 -- custody may be disconnected; preserve original intent
@@ -233,15 +233,15 @@ def _progress_locked():
             _sync_accounting(snapshot, batch)
         if (plan.get('state') == 'needs_review'
                 and plan.get('error_code') == 'SUBMISSION_UNCERTAIN' and plan.get('deposit_id')):
-            if (plan.get('summary') or {}).get('funding_mode') == batch.STANDALONE_FUNDING:
+            if (plan.get('summary') or {}).get('funding_mode') in {batch.STANDALONE_FUNDING, 'first_paid_tool'}:
                 now = time.monotonic()
                 deposit = plan['deposit_id']
                 if _FUNDING_OBSERVATION['deposit'] != deposit or now >= _FUNDING_OBSERVATION['after']:
                     _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
                     try:
                         observed = batch.observe_deposit(deposit)
-                        if observed.get('state') == 'confirmed':
-                            _report(plan, 'confirmed', deposit_id=deposit, transaction=observed['transaction'])
+                        if observed.get('state') in {'included', 'confirmed'}:
+                            _report(plan, observed['state'], deposit_id=deposit, transaction=observed['transaction'])
                             return status()
                     except Exception:
                         # Read-only recovery cannot justify releasing exposure.
@@ -251,7 +251,7 @@ def _progress_locked():
             recover(plan, _report)
             return status()
         if not mirrored:
-            if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting'}:
+            if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting', 'funding_finalizing'}:
                 return _retain_failure(snapshot, 'SETUP_POLICY_UNAVAILABLE')
             return snapshot
         if plan.get('state') == 'funding_requested':
@@ -275,7 +275,7 @@ def _progress_locked():
                 code = public_review_code(prepared.get('approval_delivery_error')) or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
                 return _retain_failure(snapshot, code)
             _report(plan, 'prepared', deposit_id=deposit)
-        elif plan.get('state') in {'funding_review', 'funding_queued', 'funding_submitting'}:
+        elif plan.get('state') in {'funding_review', 'funding_queued', 'funding_submitting', 'funding_finalizing'}:
             failure_code = 'SUBMISSION_UNCERTAIN'
             review = plan.get('funding_request') or {}
             deposit = plan.get('deposit_id')
@@ -292,7 +292,7 @@ def _progress_locked():
                 _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
                 result = batch.observe_deposit(deposit)
                 phase = result.get('state')
-                if phase in {'submitted', 'confirmed', 'expired'}:
+                if phase in {'submitted', 'included', 'confirmed', 'expired'}:
                     details = {'deposit_id': deposit}
                     if result.get('transaction') is not None:
                         details['transaction'] = result['transaction']
@@ -311,7 +311,7 @@ def _progress_locked():
                 _FUNDING_OBSERVATION.update(deposit=deposit, after=now + 60)
             result = batch.submit_deposit(deposit)
             phase = result.get('state')
-            if phase in {'submitted', 'confirmed', 'expired'}:
+            if phase in {'submitted', 'included', 'confirmed', 'expired'}:
                 details = {'deposit_id': deposit}
                 if result.get('transaction') is not None:
                     details['transaction'] = result['transaction']

@@ -313,6 +313,14 @@ class ApprovalLayoutTests(unittest.TestCase):
                 self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
                 click('Manage wallet & limits')
                 self.assertEqual(sum(w.cget('text') == 'Wallet overview' for w in visible_buttons()), 1)
+                controller.snapshot['plan']['state'] = 'funding_finalizing'  # Synthetic independently verified inclusion.
+                pump(lambda: button('Manage wallet & limits') is not None, timeout=7)
+                shown = '\n'.join(str(root.getvar(w.cget('textvariable'))) for w in children(root)
+                                  if isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable'))
+                self.assertIn('Finalizing ·', shown)
+                self.assertIn('available credit within your approved limits', shown)
+                self.assertIsNone(button('Approve deposit'))
+                geometry('included overview')
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
                 controller.snapshot['allocation'] = {
                     'state': 'accounting_unavailable', 'actual_spent_micro_usd': None, 'tool_spent_micro_usd': None,
@@ -320,7 +328,8 @@ class ApprovalLayoutTests(unittest.TestCase):
                         'channel_count': 1, 'missing_channel_count': 1,
                         'escrow_micro_usd': 4999999, 'tool_spent_micro_usd': 0,
                         'funding_charges_micro_usd': 1}}
-                pump(lambda: button('Manage wallet & limits') is not None, timeout=7)
+                pump(lambda: any(isinstance(w, ttk.Label) and w.winfo_ismapped()
+                                 and w.cget('text') == 'Tool charges (partial)' for w in children(root)), timeout=7)
                 visible_text = '\n'.join(str(w.cget('text')) for w in children(root) if isinstance(w, ttk.Label) and w.winfo_ismapped())
                 self.assertIn('Tool charges (partial)', visible_text)
                 self.assertIn('Accounting is incomplete', visible_text)

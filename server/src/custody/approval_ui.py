@@ -40,6 +40,9 @@ def wallet_setup_status(snapshot):
             'funding_submitting': 'Your approved deposit is being submitted or confirmed in the background.',
         }[state]
         return 'Pending · ' + message + ' You can open Mangrove Agent now. Paid tools require active permission and available funds.'
+    if state == 'funding_finalizing':
+        return ('Finalizing · Deposit verified on chain. Paid tools use available credit within your approved limits; '
+                'readiness is checked per call. Final confirmation and collection continue in the background.')
     if state == 'funding_review':
         return 'Action needed · Review and approve the exact deposit in Wallet & limits.'
     if state == 'funding_queued':
@@ -60,6 +63,8 @@ def recovery_feedback(snapshot):
         return ('Recovery requested. Waiting for the restricted agent; no new approval was granted.'
                 if snapshot.get('agent_connected') else
                 'Recovery saved, but the restricted agent is disconnected. Start it to continue this original request.')
+    if state == 'funding_finalizing':
+        return 'Your original deposit is included on chain. Final confirmation continues in the background; no new deposit is needed.'
     if state == 'permissions_pending':
         return 'Waiting for the server to acknowledge the original spending approval.'
     if state == 'funding_review':
@@ -214,7 +219,7 @@ def guided_review_summary(plan, *, include_next_steps=True):
                       'If funding is requested, review and approve the exact deposit separately before submission.']
         elif state == 'permissions_pending':
             lines += ['', 'Your allowance decision is recorded. Waiting for verified server acknowledgment; do not approve it again.']
-        elif state in {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'needs_review'}:
+        elif state in {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'funding_finalizing', 'needs_review'}:
             lines += ['', 'These are the saved terms. Changing an input cannot change this pending request.',
                       'Recover the original request, or cancel only when custody verifies it has not been approved or signed.']
     lines += ['Previous spending and existing payment checks remain in force.']
@@ -1268,6 +1273,8 @@ def open_screen(controller):
                             transaction = plan.get('transaction')
                             if plan.get('state') == 'ready' and transaction:
                                 state = 'Confirmed on chain'
+                            elif plan.get('state') == 'funding_finalizing':
+                                state = 'Included on chain · finalizing'
                             elif plan.get('state') == 'funding_submitting':
                                 state = 'Submission / confirmation pending'
                     key = tree.insert('', 'end', values=(kind, optional_amount(value), state))
@@ -1498,7 +1505,7 @@ def open_screen(controller):
         render_dashboard()
         render_guide()
         state = (plan or {}).get('state')
-        background_started = state in {'permissions_pending', 'funding_submitting', 'funding_queued'} and state != previous_state
+        background_started = state in {'permissions_pending', 'funding_submitting', 'funding_finalizing', 'funding_queued'} and state != previous_state
         if (completed or background_started) and guide['pending'] is None:
             show_dashboard()
 
@@ -1863,6 +1870,7 @@ def open_screen(controller):
             else:
                 progress = {'permissions_pending': 'Your spending approval is waiting for a verified server acknowledgment.',
                             'funding_requested': 'The agent is preparing this funding request. No deposit is approved yet.',
+                            'funding_finalizing': wallet_setup_status(snapshot),
                             'funding_submitting': 'Your exact funding approval is being submitted or confirmed. Do not create a replacement deposit.'}
                 show_text(guide_details, progress.get(state, 'Checking the original payment setup.') + '\n\n' + lines)
                 if not snapshot.get('agent_connected', False) and state in {'funding_requested', 'funding_submitting'}:

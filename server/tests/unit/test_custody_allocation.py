@@ -517,3 +517,33 @@ def test_inconsistent_expired_credit_fails_closed(allocation):
         a.db.execute("UPDATE allowance_deposits SET state='expired_unused',amount='1'")
     with pytest.raises(ValueError, match='conflicts'):
         a.policy._budget_usage('x402_deposits')
+
+
+@pytest.mark.parametrize('state', ['included', 'confirmed', 'review'])
+def test_provisional_accounting_does_not_confirm_signed_deposit(allocation, state):
+    a, channel, key = allocation
+    args, _ = prepare(a, channel)
+    sign(a, args)
+    value = receipt(a, channel, key)
+    value['body']['channels'][0].update(fundingState=state, fundingTransaction='0x'+'aa'*32,
+                                      fundingObservedAt=value['body']['issued_at'])
+    value['signature'] = key.sign((DOMAIN+canonical(value['body'])).encode('ascii')).hex()
+    accept(a, channel, value)
+    assert a.db.execute('SELECT state FROM allowance_deposits').fetchone()[0] == 'signed'
+
+
+@pytest.mark.parametrize('fields', [
+    {'fundingState': 'included'},
+    {'fundingState': 'unknown', 'fundingTransaction': '0x'+'aa'*32, 'fundingObservedAt': 0},
+    {'fundingState': 'included', 'fundingTransaction': 'invalid', 'fundingObservedAt': 0},
+    {'fundingState': 'included', 'fundingTransaction': '0x'+'aa'*32, 'fundingObservedAt': True},
+    {'fundingState': 'included', 'fundingTransaction': '0x'+'aa'*32, 'fundingObservedAt': -1},
+    {'fundingState': 'included', 'fundingTransaction': '0x'+'aa'*32, 'fundingObservedAt': 999999999999},
+])
+def test_accounting_rejects_malformed_inclusion_metadata(allocation, fields):
+    a, channel, key = allocation
+    value = receipt(a, channel, key)
+    value['body']['channels'][0].update(fields)
+    value['signature'] = key.sign((DOMAIN+canonical(value['body'])).encode('ascii')).hex()
+    with pytest.raises(ValueError, match='funding evidence'):
+        accept(a, channel, value)

@@ -115,3 +115,14 @@ def test_pending_overview_does_not_promise_spendable_credit():
         assert 'Paid tools require active permission and available funds.' in text
     assert wallet_setup_status({'plan': {'state': 'funding_review'}}).startswith('Action needed')
     assert wallet_setup_status({'plan': {'state': 'needs_review'}}).startswith('Needs attention')
+
+
+def test_included_status_is_distinct_from_finalized_and_remains_locked():
+    from src.custody.approval_ui import wallet_setup_status, request_locked, setup_just_completed
+    plan = {'id': 'same', 'state': 'funding_finalizing'}
+    text = wallet_setup_status({'plan': plan})
+    assert text.startswith('Finalizing ·')
+    assert 'available credit within your approved limits' in text
+    assert 'collection continue in the background' in text
+    assert request_locked(plan)
+    assert not setup_just_completed({'plan': {'id': 'same', 'state': 'funding_submitting'}}, {'plan': plan})

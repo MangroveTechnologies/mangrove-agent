@@ -124,7 +124,7 @@ def test_separate_exact_approval_and_chain_proof_required(guide, monkeypatch):
     plan = start(g, 5_000_000)
     record = deposit(g, a)
     g.report(plan['id'], 'prepared', record['identifier'])
-    for phase in ('submitted', 'confirmed'):
+    for phase in ('submitted', 'included', 'confirmed'):
         with pytest.raises(ValueError, match='needs human approval'):
             g.report(plan['id'], phase, record['identifier'], '0x'+'aa'*32)
     g.check_funding_approval(record['identifier'], record['revision'])
@@ -332,3 +332,40 @@ def test_retry_returns_existing_pending_deposit_to_exact_review(guide):
     assert result['state'] == 'funding_review'
     assert result['deposit_id'] == record['identifier']
     assert ActionRequests(a.policy).get_escrow(record['identifier'])['state'] == 'pending'
+
+
+def test_included_report_preserves_hold_until_independent_finality(guide, monkeypatch):
+    from src.services import batch_payment_service
+    from src.custody.allocation import Allocation
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    identifier = record['identifier']
+    tx = '0x' + 'aa' * 32
+    g.report(plan['id'], 'prepared', identifier)
+    ActionRequests(a.policy).mark_escrow(identifier, record['revision'], 'approved')
+    finalized = []
+    monkeypatch.setattr(Allocation, 'confirmed', lambda *args: finalized.append(args))
+    monkeypatch.setattr(batch_payment_service, 'verify_included_deposit_transaction',
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError('not canonical')))
+    with pytest.raises(ValueError, match='not canonical'):
+        g.report(plan['id'], 'included', identifier, tx)
+    assert g.status()['plan']['state'] != 'funding_finalizing'
+    checked = []
+    monkeypatch.setattr(batch_payment_service, 'verify_included_deposit_transaction', lambda *a, **k: checked.append(a))
+    result = g.report(plan['id'], 'included', identifier, tx)['plan']
+    assert result['state'] == 'funding_finalizing' and result['transaction'] == tx
+    assert checked[0][0] == tx and checked[0][3] == 'eip155:84532'
+    assert not finalized
+    assert g.report(plan['id'], 'submitted', identifier)['plan']['state'] == 'funding_finalizing'
+    for phase in ('included', 'confirmed'):
+        with pytest.raises(ValueError, match='original deposit transaction'):
+            g.report(plan['id'], phase, identifier, '0x' + 'bb' * 32)
+    monkeypatch.setattr(batch_payment_service, 'confirm_deposit_transaction',
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError('not finalized')))
+    with pytest.raises(ValueError, match='not finalized'):
+        g.report(plan['id'], 'confirmed', identifier, tx)
+    assert g.status()['plan']['state'] == 'funding_finalizing' and not finalized
+    monkeypatch.setattr(batch_payment_service, 'confirm_deposit_transaction', lambda *a, **k: None)
+    assert g.report(plan['id'], 'confirmed', identifier, tx)['plan']['state'] == 'ready'
+    assert len(finalized) == 1

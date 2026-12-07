@@ -53,6 +53,11 @@ class ClientChannelStorage:
             if row is None:
                 raise ChannelUnavailable('Discover and verify the channel before using it.')
             previous = payment_operations.unseal(row['context'])
+            # SDK contexts do not carry admission metadata. Only authenticated
+            # status reconciliation may replace it; SDK updates must retain it.
+            for field in ('fundingState', 'fundingTransaction', 'fundingObservedAt', 'canAuthorize'):
+                if field in previous:
+                    values[field] = previous[field]
             high_water = max(int(row['signed_high_water']), amount(values.get('signedMaxClaimable', '0')))
             # SDK response updates may omit the previous signature. Preserve it.
             if high_water > amount(values.get('signedMaxClaimable', '0')):
@@ -82,6 +87,14 @@ class ClientChannelStorage:
             raise ChannelUnavailable('Payment channel status is unavailable; no deposit was authorized.')
         values = {field: str(amount(snapshot[field])) for field in
                   ('balance', 'totalClaimed', 'chargedCumulativeAmount', 'reservedAmount')}
+        if snapshot.get('fundingState') is not None:
+            if (snapshot['fundingState'] not in {'included', 'confirmed'}
+                    or type(snapshot.get('fundingObservedAt')) not in {int, float}
+                    or type(snapshot.get('canAuthorize')) is not bool):
+                raise ChannelUnavailable('Funding readiness evidence is invalid.')
+            values.update(fundingState=snapshot['fundingState'],
+                          fundingTransaction=bytes32(snapshot.get('fundingTransaction')),
+                          fundingObservedAt=snapshot['fundingObservedAt'], canAuthorize=snapshot['canAuthorize'])
         if amount(values['balance']) < amount(values['totalClaimed']):
             raise ChannelUnavailable('Invalid channel accounting snapshot.')
         if amount(values['chargedCumulativeAmount']) < amount(values['totalClaimed']):
@@ -119,7 +132,15 @@ class ClientChannelStorage:
             raise ChannelUnavailable('Refresh channel status before authorizing another payment.')
         deposit = conn.execute("SELECT * FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
         funding_amount = 0
-        if deposit:
+        from src.services.batch_payment_service import included_funding_evidence
+        context = payment_operations.unseal(row['context'])
+        observed = context.get('fundingObservedAt')
+        included = (deposit is not None and deposit['state'] == 'submitted' and funding is None
+                    and context.get('canAuthorize') is True
+                    and context.get('fundingState') in {'included', 'confirmed'}
+                    and type(observed) in {int, float} and 0 <= time.time() - observed <= 60
+                    and included_funding_evidence(conn, deposit['id'], context.get('fundingTransaction')))
+        if deposit and not included:
             if (funding is None or funding['id'] != deposit['id'] or deposit['state'] != 'approval_required'
                     or deposit['payload'] is not None or deposit['request'] != funding['saved_request']):
                 raise ChannelUnavailable('Finish or reconcile the pending escrow deposit before a paid call.')

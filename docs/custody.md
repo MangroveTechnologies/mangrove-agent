@@ -882,3 +882,33 @@ MANGROVE_NATIVE_UI_TEST=1 PYTHONPATH=server /Library/Frameworks/Python.framework
 Native tests open, resize and close synthetic windows automatically. Leave those
 windows running until the test command finishes; no manual approval or closing
 is needed. Timer teardown is checked before the next Tk window is created.
+
+### Paid tools while an included deposit finalizes
+
+With the paired backend's `X402_BATCH_PROVISIONAL_FUNDING_ENABLED` feature
+explicitly enabled, a successful deposit verified in the canonical chain may
+support paid tools before the finalized head reaches it. Submission alone does
+not unlock credit. The client and custody independently verify the original
+transaction, authorization nonce, wallet, network, amount and channel.
+
+The overview shows **Finalizing**. Each paid call still requires fresh server
+readiness and local inclusion evidence (at most 60 seconds old), the existing
+human-approved allowance, per-payment limits and serialized channel accounting.
+The deposit is counted once. Tool charges accumulate normally; collection waits
+for deposit finality. Finality recovery polls the original operation every 60
+seconds without creating another deposit or repeating the original tool.
+
+Included funding remains `submitted` in the local deposit ledger, with separate
+persistent evidence in migration 028. Custody's allocation remains reserved
+until independent finality confirmation. Unknown or stale evidence stops new
+credit; conflicting evidence requires reconciliation. Existing charges and
+holds are retained, and an included deposit cannot be automatically expired or
+replaced to release them.
+
+Roll out the backend migration 131 and compatible backend/client together via
+the normal migration and installation flows. The backend flag remains disabled
+by default in production. Turning it off stops new provisional admissions while
+recovery of existing deposits continues. This reduces the usual finality wait;
+it does not eliminate blockchain reorganization risk or guarantee availability
+during an RPC outage. Test with a separately approved testnet deposit before a
+production rollout.
