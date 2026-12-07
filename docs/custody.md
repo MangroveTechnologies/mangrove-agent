@@ -829,3 +829,7 @@ Run synthetic checks on macOS with the supported Tk-enabled Python:
 ```bash
 MANGROVE_NATIVE_UI_TEST=1 PYTHONPATH=server /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 -m unittest discover -s server/tests/native -p 'test_*.py'
 ```
+
+Native tests open, resize and close synthetic windows automatically. Leave those
+windows running until the test command finishes; no manual approval or closing
+is needed. Timer teardown is checked before the next Tk window is created.

@@ -97,7 +97,16 @@ class ApprovalLayoutTests(unittest.TestCase):
         messagebox.askyesno = lambda *_args, **_kwargs: True
         controller = SyntheticGuide()
 
+        def require_window():
+            try:
+                exists = root.winfo_exists()
+            except tk.TclError:
+                exists = False
+            if not exists:
+                self.fail('Synthetic test window was destroyed before the scenario finished. The test did not complete; no approval result is implied.')
+
         def children(widget):
+            require_window()
             for child in widget.winfo_children():
                 yield child
                 yield from children(child)
@@ -153,6 +162,7 @@ class ApprovalLayoutTests(unittest.TestCase):
             for size in ['760x540', '960x680', '1100x800']:
                 root.geometry(size + '+20+30')
                 root.update()
+                require_window()
                 for box in (w for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped()):
                     box.configure(state='normal')
                     box.insert('end', '\n' + '\n'.join('Synthetic review line ' + str(i) for i in range(100)))
@@ -181,6 +191,7 @@ class ApprovalLayoutTests(unittest.TestCase):
             print('Guided controls fit:', stage, flush=True)
 
         def check():
+            root.title('Synthetic wallet UI test — let this window finish automatically')
             root.deiconify()
             pump(lambda: button('Continue to allowance') is not None)
             geometry('wallet')
@@ -511,6 +522,22 @@ class ApprovalLayoutTests(unittest.TestCase):
             self.assertEqual(before, capture_root(root))
         finally:
             root.destroy()
+
+    def test_destroy_cancels_callbacks_before_next_tk_window(self):
+        import tkinter as tk
+        from unittest.mock import patch
+        from src.custody.approval_ui import open_screen
+        for _ in range(2):
+            root = tk.Tk()
+            def check():
+                root.after(60000, lambda: self.fail('Destroyed-window callback ran'))
+                self.assertTrue(root.tk.call('after', 'info'))
+                root.destroy()
+                self.assertEqual(root.tk.splitlist(root.tk.call('after', 'info')), ())
+            root.mainloop = check
+            with patch.object(tk, 'Tk', return_value=root):
+                open_screen(SyntheticGuide())
+            self.assertEqual(root.tk.splitlist(root.tk.call('after', 'info')), ())
 
     def test_guided_funding_requires_separate_approval_and_confirmation(self):
         self.run_guide(5)

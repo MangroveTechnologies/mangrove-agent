@@ -616,6 +616,15 @@ def open_screen(controller):
         raise RuntimeError('A supported independent native desktop session is required.') from error
     from src.custody.theme import install
     style = install(root)
+    # Tcl timers survive widget destruction unless explicitly cancelled. A
+    # later Tk interpreter in the same process can otherwise dispatch stale
+    # Python command names. Cancel only this window's interpreter timers.
+    def cancel_callbacks(event=None):
+        if event is not None and event.widget is not root:
+            return
+        for identifier in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(identifier)
+    root.bind('<Destroy>', cancel_callbacks, add='+')
     root.title('Mangrove - Wallet approvals')
     root.geometry('1040x680')
     root.minsize(760, 540)
@@ -1911,6 +1920,7 @@ def open_screen(controller):
     try:
         root.mainloop()
     finally:
+        cancel_callbacks()
         if previous_wake_handler is not None:
             signal.signal(signal.SIGUSR1, previous_wake_handler)
 
