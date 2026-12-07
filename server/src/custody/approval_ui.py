@@ -31,6 +31,26 @@ def optional_amount(value):
     return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
 
 
+def wallet_setup_status(snapshot):
+    state = (snapshot.get('plan') or {}).get('state')
+    if state in {'permissions_pending', 'funding_requested', 'funding_submitting'}:
+        message = {
+            'permissions_pending': 'Spending approval is syncing in the background.',
+            'funding_requested': 'Preparing your deposit for separate approval.',
+            'funding_submitting': 'Your approved deposit is being submitted or confirmed in the background.',
+        }[state]
+        return 'Pending · ' + message + ' You can open Mangrove Agent now. Paid tools require active permission and available funds.'
+    if state == 'funding_review':
+        return 'Action needed · Review and approve the exact deposit in Wallet & limits.'
+    if state == 'funding_queued':
+        return 'Approved · Your deposit is queued for the first paid tool call.'
+    if state == 'needs_review':
+        return 'Needs attention · Open Wallet & limits to review the original request.'
+    if state == 'ready':
+        return 'Setup complete · Paid tools remain subject to your allowance and available funds.'
+    return 'Not set up · Configure spending in Wallet & limits.'
+
+
 def recovery_feedback(snapshot):
     plan = snapshot.get('plan') or {}
     state = plan.get('state')
@@ -1280,8 +1300,17 @@ def open_screen(controller):
     settings_button.pack(side='right', padx=4)
     dashboard_settings = ttk.Button(dash_bar, text='Manage wallet & limits', command=manage_settings)
     dashboard_settings.pack(side='right')
-    dashboard_refresh = ttk.Button(dashboard, text='Refresh balance', command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking balances…'))
-    dashboard_refresh.grid(row=1, column=0, sticky='e', pady=8)
+    dash_identity = ttk.Frame(dashboard)
+    dash_identity.grid(row=1, column=0, sticky='ew', pady=8)
+    dash_identity.columnconfigure(0, weight=1)
+    wallet_identity = tk.StringVar()
+    wallet_progress = tk.StringVar()
+    ttk.Label(dash_identity, textvariable=wallet_identity).grid(row=0, column=0, sticky='w')
+    wallet_status_box = ttk.Frame(dash_identity, style='Card.TFrame', padding=12)
+    wallet_status_box.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+    ttk.Label(wallet_status_box, textvariable=wallet_progress, style='CardMuted.TLabel', wraplength=760).pack(anchor='w')
+    dashboard_refresh = ttk.Button(dash_identity, text='Refresh balance', command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking balances…'))
+    dashboard_refresh.grid(row=0, column=1, sticky='e', padx=(12, 0))
     dash_metrics = ttk.Frame(dashboard)
     dash_metrics.grid(row=2, column=0, sticky='ew', pady=8)
     dash_values = []
@@ -1326,7 +1355,7 @@ def open_screen(controller):
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
         plan = snapshot.get('plan') or {}
         has_wallet = bool(snapshot.get('selected_wallet'))
-        for widget in (dash_metrics, dashboard_summary, dashboard_refresh):
+        for widget in (dash_metrics, dashboard_summary, dash_identity):
             widget.grid() if has_wallet else widget.grid_remove()
         if not has_wallet:
             dashboard_settings.pack_forget()
@@ -1341,6 +1370,8 @@ def open_screen(controller):
         dashboard_settings.pack(side='right')
         verified = balance.get('state') == 'verified'
         wallet = snapshot.get('selected_wallet') or 'No wallet selected'
+        wallet_identity.set('Wallet · ' + wallet)
+        wallet_progress.set(wallet_setup_status(snapshot))
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
         dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
         allocation = snapshot.get('allocation') or {}
@@ -1403,11 +1434,8 @@ def open_screen(controller):
 
     def back(label, callback):
         if request_locked((guide['snapshot'] or {}).get('plan')):
-            def leave_review():
-                guide['pending'] = None
-                show_dashboard()
-            callback = leave_review
-            label = 'Wallet overview'
+            back_button.grid_remove()
+            return
         else:
             label = 'Back'
         back_button.configure(text=label, command=callback, state='disabled' if guide['busy'] else 'normal')
@@ -1443,6 +1471,7 @@ def open_screen(controller):
 
     def apply_snapshot(snapshot, stage=None):
         completed = setup_just_completed(guide['snapshot'], snapshot)
+        previous_state = ((guide['snapshot'] or {}).get('plan') or {}).get('state')
         old_wallet = (guide['snapshot'] or {}).get('selected_wallet')
         first = guide['snapshot'] is None
         guide['snapshot'] = snapshot
@@ -1468,7 +1497,9 @@ def open_screen(controller):
             guide['stage'] = 'ready' if plan['state'] == 'ready' else 'review'
         render_dashboard()
         render_guide()
-        if completed and guide['pending'] is None:
+        state = (plan or {}).get('state')
+        background_started = state in {'permissions_pending', 'funding_submitting', 'funding_queued'} and state != previous_state
+        if (completed or background_started) and guide['pending'] is None:
             show_dashboard()
 
     def choose_wallet():

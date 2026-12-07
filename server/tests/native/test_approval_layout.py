@@ -295,7 +295,13 @@ class ApprovalLayoutTests(unittest.TestCase):
                 geometry('separate funding review')
                 self.assertEqual([call[0] for call in controller.calls if call[0].startswith('approve')], ['approve_permission'])
                 click('Approve deposit')
-                pump(lambda: controller.snapshot['plan']['state'] == 'funding_submitting')
+                pump(lambda: button('Manage wallet & limits') is not None)
+                self.assertEqual(controller.snapshot['plan']['state'], 'funding_submitting')
+                geometry('pending overview')
+                shown = '\n'.join(str(root.getvar(w.cget('textvariable'))) for w in children(root)
+                                  if isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable'))
+                self.assertIn('Pending ·', shown)
+                self.assertIn(controller.snapshot['selected_wallet'], shown)
                 self.assertIsNone(button('Go to wallet overview'))
                 plans_before = len([call for call in controller.calls if call[0] == 'plan'])
                 click('Wallet overview')
@@ -306,6 +312,7 @@ class ApprovalLayoutTests(unittest.TestCase):
                                      and str(w.cget('state')) != 'disabled' for w in children(root)))
                 self.assertEqual(len([call for call in controller.calls if call[0] == 'plan']), plans_before)
                 click('Manage wallet & limits')
+                self.assertEqual(sum(w.cget('text') == 'Wallet overview' for w in visible_buttons()), 1)
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
                 controller.snapshot['allocation'] = {
                     'state': 'accounting_unavailable', 'actual_spent_micro_usd': None, 'tool_spent_micro_usd': None,

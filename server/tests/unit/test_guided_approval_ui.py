@@ -105,3 +105,13 @@ def test_escrow_summary_is_human_readable_without_duplicate_raw_request():
     assert 'Recipient: recipient' in summary and '24 hours (86400 seconds)' in summary
     assert 'Exact request for verification' not in summary and 'channel_config' not in summary
     assert len(summary.splitlines()) < 15
+
+
+def test_pending_overview_does_not_promise_spendable_credit():
+    from src.custody.approval_ui import wallet_setup_status
+    for state in ('permissions_pending', 'funding_requested', 'funding_submitting'):
+        text = wallet_setup_status({'plan': {'state': state}})
+        assert text.startswith('Pending ·')
+        assert 'Paid tools require active permission and available funds.' in text
+    assert wallet_setup_status({'plan': {'state': 'funding_review'}}).startswith('Action needed')
+    assert wallet_setup_status({'plan': {'state': 'needs_review'}}).startswith('Needs attention')
