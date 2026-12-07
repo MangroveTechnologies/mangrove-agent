@@ -6,6 +6,7 @@ def compact_rows(text, kind='setup'):
     selected = {
         'Getting started': 'Getting started', 'Wallet': 'Wallet', 'Wallet address': 'Wallet', 'Network': 'Network',
         'Backup': 'Backup', 'Key storage': 'Key storage', 'Service': 'Service',
+        'Accounting check': 'Accounting check',
         'Maximum per payment': 'Per-payment limit',
         'New total allowance': 'New lifetime allowance', 'Current total allowance': 'Current allowance',
         'Per-payment safety limit': 'Per-payment limit',
@@ -17,7 +18,7 @@ def compact_rows(text, kind='setup'):
         'Allocated escrow restricted from new paid calls (included above)': 'Restricted escrow',
     }
     overview = {'Wallet', 'Network', 'Backup', 'Approved allowance', 'Tool charges',
-                'Tool charges (partial)', 'Restricted escrow', 'Per-payment limit', 'Setup'}
+                'Tool charges (partial)', 'Restricted escrow', 'Per-payment limit', 'Setup', 'Accounting check'}
     rows = []
     for line in text.splitlines():
         key, sep, value = line.partition(': ')

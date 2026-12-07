@@ -31,6 +31,14 @@ def optional_amount(value):
     return amount(value) if type(value) is int and value >= 0 else 'Unavailable'
 
 
+def balance_card_value(balance, key):
+    if not balance or balance.get('state') == 'not_checked':
+        return 'Not checked'
+    if balance.get('state') != 'verified':
+        return 'Could not load'
+    return optional_amount(balance.get(key))
+
+
 def wallet_setup_status(snapshot):
     state = (snapshot.get('plan') or {}).get('state')
     if state in {'permissions_pending', 'funding_requested', 'funding_submitting'}:
@@ -118,7 +126,10 @@ def allocation_summary(snapshot):
     if verified.get('review_channel_count'):
         lines.append(str(verified['review_channel_count'])
                      + ' funded channel(s) require review. Their verified balances remain allocated; review does not release holds.')
-    if allocation.get('actual_spent_micro_usd') is None:
+    awaiting_check = allocation.get('accounting_state') in {'not_checked', 'wallet_mismatch', 'stale'}
+    if awaiting_check:
+        lines.append('Accounting check: Refresh balance to check this wallet’s escrow and charges. Existing holds stay reserved.')
+    if allocation.get('actual_spent_micro_usd') is None and not awaiting_check:
         lines.append('Overall accounting is incomplete. The verified channel figures above are partial totals, not additional spending permission. Other authorization holds remain reserved and are not billed charges.'
                      if partial else 'Verified billing is unavailable; existing commitments remain held.')
         if partial and partial.get('missing_channel_count'):
@@ -1340,6 +1351,7 @@ def open_screen(controller):
     dash_metrics.grid(row=2, column=0, sticky='ew', pady=8)
     dash_values = []
     dash_titles = []
+    dash_notes = []
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
             ('Funds in escrow', 'On-chain unclaimed balance for the current channel. Tool credit is checked before each request; this is not a spendable-credit guarantee.'),
@@ -1358,7 +1370,9 @@ def open_screen(controller):
         value = tk.StringVar(value='Not checked')
         dash_values.append(value)
         ttk.Label(card, textvariable=value, style='Metric.TLabel').pack(anchor='w', pady=(6, 0))
-        ttk.Label(card, text=['Outside escrow', 'Tool credit checked per request', 'Permission, not wallet funds'][index], style='CardMuted.TLabel').pack(anchor='w', pady=(6, 0))
+        note = tk.StringVar(value=['Outside escrow', 'Tool credit checked per request', 'Permission, not wallet funds'][index])
+        dash_notes.append(note)
+        ttk.Label(card, textvariable=note, style='CardMuted.TLabel').pack(anchor='w', pady=(6, 0))
     dashboard_details = text_panel(dashboard, 3)
     dashboard_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                                 background=style.lookup('TFrame', 'background') or root.cget('background'))
@@ -1401,10 +1415,12 @@ def open_screen(controller):
         wallet_identity.set('Wallet · ' + wallet)
         wallet_progress.set(wallet_setup_status(snapshot))
         entry = next((item for item in wallet_cache if item.address.lower() == wallet.lower()), None)
-        dash_values[0].set(optional_amount(balance.get('wallet_micro_usd') if verified else None))
+        dash_values[0].set(balance_card_value(balance, 'wallet_micro_usd'))
         allocation = snapshot.get('allocation') or {}
         dash_titles[1].set('Funds in escrow')
-        dash_values[1].set(optional_amount(balance.get('escrow_onchain_micro_usd') if verified else None))
+        dash_values[1].set(balance_card_value(balance, 'escrow_onchain_micro_usd'))
+        dash_notes[0].set('Outside escrow' if verified else 'Select Refresh balance to check')
+        dash_notes[1].set('Tool credit checked per request' if verified else 'Select Refresh balance to check')
         dash_values[2].set(optional_amount(allocation.get('unallocated_micro_usd')))
         lines = ['Wallet: ' + wallet,
                  'Network: ' + ('Base Sepolia · test funds' if snapshot.get('chain_id') == 84532 else 'Base Mainnet'),

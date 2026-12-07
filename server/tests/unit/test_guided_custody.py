@@ -44,6 +44,18 @@ def start(g, funding=0, total=25_000_000):
     return g.approve(plan['id'], plan['review_digest'])['plan']
 
 
+def test_wallet_switch_clears_previous_wallet_read_status(guide):
+    g, a = guide
+    value = g._load()
+    value.update(selected_wallet='0x' + 'ab' * 20, balance={'state': 'verified', 'wallet_micro_usd': 900},
+                 accounting_refresh={'state': 'unavailable', 'checked_at': 1})
+    g._save(value)
+    result = g.select(a.wallet)
+    assert result['balance']['state'] == 'not_checked'
+    assert result['balance']['wallet_micro_usd'] is None
+    assert result['accounting_refresh'] is None
+
+
 def deposit(g, a, **changes):
     config = dict(payer=a.wallet, payerAuthorizer=a.wallet, receiver='0x'+'22'*20,
                   receiverAuthorizer='0x'+'22'*20, token='0x036CbD53842c5426634e7929541eC2318f3dCF7e',

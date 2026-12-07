@@ -3,6 +3,32 @@ import pytest
 from src.custody.approval_ui import allowance_summary, funding_summary, guided_context_actions, guided_review_summary
 
 
+@pytest.mark.parametrize('state', [None, 'not_checked', 'wallet_mismatch', 'current'])
+def test_balance_and_accounting_first_check_is_not_a_failure(state):
+    from src.custody.approval_ui import balance_card_value, allocation_summary
+    from src.custody.presentation import grouped_sections
+    assert balance_card_value(None, 'wallet_micro_usd') == 'Not checked'
+    assert balance_card_value({'state': 'not_checked', 'wallet_micro_usd': 900}, 'wallet_micro_usd') == 'Not checked'
+    assert balance_card_value({'state': 'unavailable', 'wallet_micro_usd': 900}, 'wallet_micro_usd') == 'Could not load'
+    assert balance_card_value({'state': 'verified', 'wallet_micro_usd': 1_000_000}, 'wallet_micro_usd') == '1 USDC'
+    text = 'Wallet: synthetic\n' + allocation_summary({'allocation': {
+        'accounting_state': state, 'actual_spent_micro_usd': None}})
+    warnings, groups = grouped_sections(text, 'overview')
+    if state in {'not_checked', 'wallet_mismatch'}:
+        assert not warnings
+        assert 'Refresh balance' in str(groups)
+    else:
+        assert 'Needs attention' in dict(warnings)
+
+
+def test_failed_accounting_refresh_remains_visible_before_first_verified_result():
+    from src.custody.approval_ui import allocation_summary
+    from src.custody.presentation import compact_rows
+    text = allocation_summary({'allocation': {'accounting_state': 'not_checked', 'actual_spent_micro_usd': None},
+                               'accounting_refresh': {'state': 'unavailable'}})
+    assert 'Refresh failed' in dict(compact_rows(text))
+
+
 @pytest.mark.parametrize('state', ['permissions_pending', 'funding_requested', 'funding_review', 'funding_submitting', 'needs_review', 'unknown'])
 def test_in_progress_amounts_are_immutable(state):
     from src.custody.approval_ui import request_locked

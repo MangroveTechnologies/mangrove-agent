@@ -27,6 +27,7 @@ class WalletSelectionTests(unittest.TestCase):
             if refuse[0]:
                 raise ValueError('Synthetic selection refusal')
             controller.snapshot.update(selected_wallet=address.lower(), plan=None, balance=None)
+            controller.snapshot['allocation'] = {'accounting_state': 'wallet_mismatch', 'actual_spent_micro_usd': None}
             return controller.guided_status()
         controller.guided_select = select
         def children(widget):
@@ -79,6 +80,12 @@ class WalletSelectionTests(unittest.TestCase):
             pump(lambda: second.address in picker().get() and not picker().instate(['disabled']))
             self.assertEqual(controller.snapshot['selected_wallet'], second.address)
             self.assertIsNone(controller.snapshot['balance'], 'Old wallet balance must not follow selection')
+            displayed = [str(root.getvar(w.cget('textvariable'))) for w in children(root)
+                         if isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable')]
+            self.assertEqual(displayed.count('Not checked'), 2)
+            self.assertIn('Select Refresh balance to check', displayed)
+            self.assertFalse(any('Needs attention' in value for value in displayed))
+            capture(root, 'wallet-switched-not-checked')
             button('Wallet & limits').invoke()
             root.update()
             self.assertIn(second.address, picker().get())

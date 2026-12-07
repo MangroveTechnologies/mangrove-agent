@@ -307,7 +307,7 @@ class GuidedSetup:
             return self.status()
         if value.get('plan') and value['plan']['state'] not in {'draft', 'ready'}:
             raise ValueError('Finish the existing setup before switching wallets')
-        value.update(selected_wallet=wallet.address.lower(), plan=None, balance=None)
+        value.update(selected_wallet=wallet.address.lower(), plan=None, balance=None, accounting_refresh=None)
         self._save(value)
         return self.status()
 
