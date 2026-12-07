@@ -312,6 +312,17 @@ class ApprovalLayoutTests(unittest.TestCase):
             notebook.select(notebook.tabs()[0])
             root.update()
             geometry('wallet management')
+            self.assertFalse(any(isinstance(w, ttk.Combobox) and w.winfo_ismapped() for w in children(root)))
+            wallet_tree = next(w for w in children(root) if isinstance(w, ttk.Treeview) and w.winfo_ismapped())
+            self.assertEqual(int(wallet_tree.cget('height')), 1)
+            self.assertEqual(button('Create wallet').cget('style'), 'Action.TButton')
+            self.assertEqual(ttk.Style(root).layout('TButton')[0][0], 'Mangrove.TButton')
+            self.assertTrue(root._mangrove_theme_images[0].transparency_get(0, 0))
+            prompts = []
+            messagebox.askyesno = lambda title, message, **kwargs: prompts.append(message) or False
+            click('Create wallet')
+            self.assertIn('Base Sepolia', prompts[0])
+            self.assertFalse(any(call[0] == 'create_wallet' for call in controller.calls))
             root.destroy()
         root.mainloop = check
         try:

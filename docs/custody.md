@@ -790,3 +790,12 @@ appear above the sections. The overview labels current-channel escrow separately
 from total allocation details. Unallocated allowance is permission, not funds.
 Funding offers existing escrow or a separately approved new deposit. Long details
 remain available on demand, and the decision footer stays outside scrolling content.
+
+### Wallet management appearance and network
+
+Manage wallets uses compact wallet rows and rounded action controls. Create and
+Import use the configured custody chain (Base Sepolia for testnet, Base for
+mainnet); there is no independent network picker. The header and confirmation
+show that network. An unrecognized or unavailable chain blocks creation/import
+instead of falling back to testnet. The network displayed when opening a
+confirmation remains the network submitted by that action.

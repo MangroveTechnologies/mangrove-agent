@@ -709,7 +709,13 @@ def open_screen(controller):
         tree.grid(row=0, column=0, sticky='nsew')
         scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
         scrollbar.grid(row=0, column=1, sticky='ns')
-        tree.configure(yscrollcommand=scrollbar.set)
+        def scroll_state(first, last):
+            scrollbar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid()
+        tree.configure(yscrollcommand=scroll_state)
         return tree
 
     def action_button(frame, index, **kwargs):
@@ -805,13 +811,12 @@ def open_screen(controller):
     wallet_tab = ttk.Frame(tabs, padding=12)
     tabs.add(wallet_tab, text='Manage wallets')
     wallet_tab.columnconfigure(0, weight=1)
-    wallet_tab.rowconfigure(1, weight=1)
-    network = tk.StringVar(value=next(iter(NETWORKS)))
+    wallet_tab.rowconfigure(3, weight=1)
+    network = tk.StringVar(value='')
     wallet_toolbar = ttk.Frame(wallet_tab)
     wallet_toolbar.grid(row=0, column=0, sticky='ew')
     wallet_toolbar.columnconfigure(0, weight=1)
     ttk.Label(wallet_toolbar, text='Manage wallets', font=('TkDefaultFont', 16, 'bold')).grid(row=0, column=0, sticky='w')
-    ttk.Combobox(wallet_toolbar, textvariable=network, values=list(NETWORKS), state='readonly', width=28).grid(row=1, column=0, sticky='w', pady=8)
     ttk.Button(wallet_toolbar, text='Back to setup', command=lambda: tabs.select(payments_tab)).grid(row=0, column=1, sticky='e')
     wallet_list = request_list(wallet_tab, 1, columns=('network', 'backup'), show='tree headings', height=4)
     wallet_list.heading('#0', text='Wallet address')
@@ -828,6 +833,7 @@ def open_screen(controller):
             entries = controller.list_wallets()
         selected = wallet_list.selection()
         wallet_cache[:] = entries
+        wallet_list.configure(height=max(1, min(3, len(entries))))
         wallet_list.delete(*wallet_list.get_children())
         for item in entries:
             wallet_list.insert('', 'end', iid=item.address, text=item.address,
@@ -846,19 +852,27 @@ def open_screen(controller):
         return selected[0]
 
     def create_wallet():
-        if messagebox.askyesno('Create wallet', f'Create a new wallet on {network.get()}?\n\nNo spending or escrow funding is approved.', parent=root):
-            address = perform(lambda: controller.create_wallet(network.get()), 'Wallet created. Save and confirm its backup separately.', uncertain_wallet=True)
+        target_network = network.get()
+        if target_network not in NETWORKS:
+            status.set('The configured network is not available. Reconnect custody before creating a wallet.')
+            return
+        if messagebox.askyesno('Create wallet', f'Create a new wallet on {target_network}?\n\nNo spending or escrow funding is approved.', parent=root):
+            address = perform(lambda: controller.create_wallet(target_network), 'Wallet created. Save and confirm its backup separately.', uncertain_wallet=True)
             if address:
                 perform(refresh_wallets, 'Wallet created. Save and confirm its backup separately.')
                 if wallet_list.exists(address):
                     wallet_list.selection_set(address)
 
     def import_wallet():
+        target_network = network.get()
+        if target_network not in NETWORKS:
+            status.set('The configured network is not available. Reconnect custody before importing a wallet.')
+            return
         dialog = tk.Toplevel(root)
         dialog.title('Import a wallet - private human input')
         dialog.transient(root)
         dialog.grab_set()
-        ttk.Label(dialog, text='Network: ' + network.get() + '\nEnter the wallet secret here only. Never paste it into chat.', padding=12).pack()
+        ttk.Label(dialog, text='Network: ' + target_network + '\nEnter the wallet secret here only. Never paste it into chat.', padding=12).pack()
         entry = ttk.Entry(dialog, show='*', width=48, exportselection=False)
         entry.pack(padx=12, pady=8, fill='x')
         def toggle_import():
@@ -879,12 +893,12 @@ def open_screen(controller):
         ttk.Button(dialog, text='Cancel', command=close_import).pack(side='bottom', pady=8)
 
         def submit():
-            if not backed_up.get() or not messagebox.askyesno('Approve import', 'Import this wallet on ' + network.get() + '?\nNo spending permission is granted.', parent=dialog):
+            if not backed_up.get() or not messagebox.askyesno('Approve import', 'Import this wallet on ' + target_network + '?\nNo spending permission is granted.', parent=dialog):
                 return
             secret = entry.get()
             close_import()
             try:
-                address = perform(lambda value=secret: controller.import_wallet(value, network.get()), 'Wallet imported; spending approval remains separate.', uncertain_wallet=True)
+                address = perform(lambda value=secret: controller.import_wallet(value, target_network), 'Wallet imported; spending approval remains separate.', uncertain_wallet=True)
             finally:
                 del secret
             if address:
@@ -927,12 +941,14 @@ def open_screen(controller):
 
     wallet_actions = ttk.Frame(wallet_tab)
     wallet_actions.grid(row=2, column=0, sticky='ew')
-    wallet_actions.columnconfigure(0, weight=1)
-    wallet_actions.columnconfigure(1, weight=1)
-    add_wallet_group = ttk.LabelFrame(wallet_actions, text='Add a wallet', padding=10)
-    add_wallet_group.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
-    backup_group = ttk.LabelFrame(wallet_actions, text='Backup & recovery', padding=10)
-    backup_group.grid(row=0, column=1, sticky='nsew')
+    wallet_actions.columnconfigure(0, weight=1, uniform='wallet_actions')
+    wallet_actions.columnconfigure(1, weight=1, uniform='wallet_actions')
+    add_wallet_group = ttk.Frame(wallet_actions, padding=(0, 10))
+    ttk.Label(add_wallet_group, text='Add a wallet', style='Muted.TLabel').grid(row=0, column=0, sticky='w', pady=(0, 6))
+    add_wallet_group.grid(row=0, column=0, sticky='new', padx=(0, 8))
+    backup_group = ttk.Frame(wallet_actions, padding=(0, 10))
+    ttk.Label(backup_group, text='Backup & recovery', style='Muted.TLabel').grid(row=0, column=0, sticky='w', pady=(0, 6))
+    backup_group.grid(row=0, column=1, sticky='new', padx=(8, 0))
     wallet_mutation_busy = [False]
     mutation_buttons = []
     wallet_action_buttons = {}
@@ -955,8 +971,8 @@ def open_screen(controller):
         command = (lambda target=action: wallet_mutation(target)) if mutation else action
         target = add_wallet_group if mutation else backup_group
         target.columnconfigure(0, weight=1)
-        button = ttk.Button(target, text=label, command=command)
-        button.grid(row=index if mutation else index - 2, column=0, sticky='ew', pady=4)
+        button = ttk.Button(target, text=label, style='Action.TButton', command=command)
+        button.grid(row=index + 1 if mutation else index - 1, column=0, sticky='ew', pady=3)
         wallet_action_buttons[label] = button
         if mutation:
             mutation_buttons.append(button)
@@ -1304,6 +1320,7 @@ def open_screen(controller):
         old_wallet = (guide['snapshot'] or {}).get('selected_wallet')
         first = guide['snapshot'] is None
         guide['snapshot'] = snapshot
+        network.set(next((name for name, (_, chain) in NETWORKS.items() if chain == snapshot.get('chain_id')), ''))
         network_badge.set({84532: 'Base Sepolia · testnet', 8453: 'Base · mainnet'}.get(snapshot.get('chain_id'), 'Network not verified'))
         selected = snapshot.get('selected_wallet')
         if first or selected != old_wallet:

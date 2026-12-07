@@ -1,5 +1,8 @@
 """Local desktop design tokens; no changes to custody or approval behavior."""
-from tkinter import ttk
+from tkinter import ttk, PhotoImage
+import base64
+import struct
+import zlib
 
 PALETTE = dict(bg='#141b20', surface='#1c252b', ink='#edf4f5', muted='#a7b8bf',
                line='#35434b', accent='#80d7cf', on_accent='#112a2b',
@@ -56,4 +59,67 @@ def install(root):
     style.map('TRadiobutton', background=[('active', c['bg'])], indicatorbackground=[('selected', c['accent'])])
     style.configure('TCheckbutton', background=c['bg'], foreground=c['ink'], padding=6)
     style.configure('TSeparator', background=c['line'])
+    rounded_elements(root, style)
     return style
+
+
+def rounded_image(root, fill, outline=None, radius=9):
+    """Small antialiased RGBA tile stretched by ttk's nine-slice image element."""
+    size = radius * 2 + 8
+    rgb = tuple(int(fill[i:i+2], 16) for i in (1, 3, 5))
+    edge = tuple(int(outline[i:i+2], 16) for i in (1, 3, 5)) if outline else rgb
+    def inside(x, y, inset):
+        r = radius - inset
+        cx = min(max(x, radius), size - radius)
+        cy = min(max(y, radius), size - radius)
+        return inset <= x <= size-inset and inset <= y <= size-inset and (x-cx)**2+(y-cy)**2 <= r*r
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            samples = []
+            for sy in range(4):
+                for sx in range(4):
+                    px, py = x+(sx+.5)/4, y+(sy+.5)/4
+                    if inside(px, py, 0):
+                        samples.append(rgb if inside(px, py, 1) else edge)
+            n = len(samples)
+            raw.extend([*(round(sum(c[i] for c in samples)/n) if n else 0 for i in range(3)), round(n*255/16)])
+    def chunk(kind, data):
+        return struct.pack('!I',len(data))+kind+data+struct.pack('!I',zlib.crc32(kind+data)&0xffffffff)
+    png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',size,size,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(raw)))+chunk(b'IEND',b'')
+    return PhotoImage(master=root, data=base64.b64encode(png).decode('ascii'))
+
+
+def rounded_elements(root, style):
+    c = PALETTE
+    images = []
+    def element(name, fill, border=None, interactive=False):
+        normal=rounded_image(root,fill,border)
+        images.append(normal)
+        states=[]
+        if interactive:
+            disabled=rounded_image(root,c['bg'],c['line'])
+            focused=rounded_image(root,fill,c['accent'])
+            hover=rounded_image(root,c['selected'] if fill!=c['accent'] else '#a6e8e2',c['accent'])
+            images.extend([disabled,focused,hover])
+            states=[('disabled',disabled),('focus',focused),('active',hover)]
+        style.element_create(name,'image',normal,*states,border=11,sticky='nsew')
+    for name,fill,border in [('TButton',c['surface'],c['line']),('Primary.TButton',c['accent'],c['accent']),
+                             ('Nav.TButton',c['bg'],None),('Selected.Nav.TButton',c['selected'],None),
+                             ('Link.TButton',c['bg'],None),('Action.TButton',c['surface'],c['line'])]:
+        element_name='Mangrove.'+name
+        element(element_name,fill,border,True)
+        style.layout(name,[(element_name,{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+    element('Mangrove.card',c['surface'],c['line'])
+    style.layout('Card.TFrame',[('Mangrove.card',{'sticky':'nsew'})])
+    # The native clam Notebook.client and Treeview.field draw bright square
+    # borders on macOS even with borderwidth=0. Replace those outer elements.
+    element('Mangrove.shell',c['bg'])
+    style.layout('WalletShell.TNotebook',[('Mangrove.shell',{'sticky':'nsew'})])
+    style.layout('Treeview',[('Mangrove.card',{'sticky':'nsew','children':[('Treeview.padding',{'sticky':'nsew','children':[('Treeview.treearea',{'sticky':'nsew'})]})]})])
+    style.configure('Action.TButton',anchor='w',padding=(12,6))
+    element('Mangrove.entry',c['surface'],c['line'],True)
+    style.layout('TEntry',[('Mangrove.entry',{'sticky':'nsew','children':[('Entry.padding',{'sticky':'nsew','children':[('Entry.textarea',{'sticky':'nsew'})]})]})])
+    style.layout('TCombobox',[('Mangrove.entry',{'sticky':'nsew','children':[('Combobox.downarrow',{'side':'right','sticky':'ns'}),('Combobox.padding',{'sticky':'nsew','children':[('Combobox.textarea',{'sticky':'nsew'})]})]})])
+    root._mangrove_theme_images=images
