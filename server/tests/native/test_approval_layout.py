@@ -449,6 +449,50 @@ class ApprovalLayoutTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_claude_handoff_button_opens_without_blocking_ui(self):
+        import tkinter as tk
+        from src.custody.approval_ui import open_screen
+        root = tk.Tk()
+        factory, mainloop = tk.Tk, root.mainloop
+        controller = SyntheticGuide()
+        calls = []
+        def launch():
+            time.sleep(0.4)
+            calls.append('restricted handoff')
+        controller.open_claude = launch
+        errors = []
+        def children(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from children(child)
+        def check_buttons():
+            try:
+                buttons = [w for w in children(root) if 'text' in w.keys()]
+                next(w for w in buttons if str(w.cget('text')) == 'Wallet overview').invoke()
+                root.update_idletasks()
+                button = next(w for w in buttons if str(w.cget('text')) == 'Open Claude')
+                self.assertTrue(button.winfo_ismapped())
+                self.assertGreater(button.winfo_width(), 60)
+                started = time.monotonic()
+                button.invoke()
+                self.assertLess(time.monotonic() - started, 0.2)
+            except Exception as error:
+                errors.append(error)
+            root.after(800, root.quit)
+        def check():
+            root.after(800, check_buttons)
+            mainloop()
+            if errors:
+                raise errors[0]
+            self.assertEqual(calls, ['restricted handoff'])
+        root.mainloop = check
+        tk.Tk = lambda: root
+        try:
+            open_screen(controller)
+        finally:
+            tk.Tk = factory
+            root.destroy()
+
     def test_slow_wallet_read_does_not_block_first_paint_or_event_loop(self):
         import tkinter as tk
         import threading

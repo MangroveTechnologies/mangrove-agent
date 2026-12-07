@@ -752,9 +752,44 @@ def resume():
     print('Agent ready. Coding clients must use the mangrove-agent account.')
 
 
+def claude_terminal():
+    """Human-only Terminal handoff; never run Claude with human authority."""
+    record = protected_record()
+    settings = json.loads(POLICY.read_text())
+    if (sys.platform != 'darwin' or not sys.stdin.isatty() or os.geteuid() == 0
+            or os.geteuid() != record.get('human_uid')
+            or os.geteuid() != settings.get('human_uid')):
+        raise ValueError('Open Claude from the enrolled human desktop Terminal')
+    launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
+    owned(launcher, 0)
+    print('Continue in Claude under the restricted mangrove-agent account.')
+    print('Enter that account’s password below. First use may require Claude sign-in.')
+    run('/usr/bin/su', '-', AGENT, '-c', shlex.join([str(PYTHON), '-I', str(launcher), 'claude-session']))
+
+
+def claude_session():
+    """Start existing constrained chat with only the restricted user's environment."""
+    record = protected_record()
+    settings = json.loads(POLICY.read_text())
+    agent = account(AGENT)
+    if (agent is None or os.geteuid() != agent.pw_uid
+            or agent.pw_uid != settings.get('agent_uid') or agent.pw_uid == 0
+            or Path.home() != AGENT_HOME or agent.pw_dir != str(AGENT_HOME)):
+        raise ValueError('Claude must run in the installed restricted account')
+    resume()
+    workspace = AGENT_HOME / 'MangroveAgent'
+    env = {'HOME': str(AGENT_HOME), 'USER': AGENT, 'LOGNAME': AGENT,
+           'SHELL': '/bin/zsh', 'TERM': 'xterm-256color',
+           'PATH': ':'.join([str(PYTHON.parent), str(AGENT_HOME / '.local/bin'),
+                             str(AGENT_HOME / '.npm-global/bin'), '/opt/homebrew/bin',
+                             '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
+           'SETUP_PYTHON': str(PYTHON)}
+    run('/bin/bash', workspace / 'scripts/chat.sh', cwd=workspace, env=env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'resume'])
+    parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'resume', 'claude', 'claude-session'])
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--snapshot-sha256')
@@ -770,6 +805,10 @@ def main():
             provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key)
         elif args.action == 'upgrade':
             upgrade(args.snapshot, args.revision, args.snapshot_sha256)
+        elif args.action == 'claude':
+            claude_terminal()
+        elif args.action == 'claude-session':
+            claude_session()
         else:
             resume()
     except KeyboardInterrupt:

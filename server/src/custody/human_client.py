@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,6 +101,17 @@ class RemoteApprovals:
 
     def require_role(self):
         self.client.require_role()
+
+    def open_claude(self):
+        self.require_role()
+        if sys.platform != 'darwin':
+            raise ValueError('The installed Claude Terminal handoff requires macOS')
+        launcher = Path('/Library/MangroveCustody/client-template/scripts/custody-claude.command')
+        check_ancestors(launcher.parent, allowed_owners={0})
+        check_owned_path(launcher, owner=0)
+        subprocess.run(['/usr/bin/open', '-a', 'Terminal', str(launcher)],
+                       check=True, timeout=10, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def guided_status(self):
         return self.client.call('guided_status', {})

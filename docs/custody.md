@@ -286,6 +286,16 @@ the background worker owns execution of already-approved operations.
 The separate Terminal must be controlled by the human, outside the coding
 client. Opening a window or checking a TTY cannot prove human independence, and
 this does not remove privileges from an already-running desktop coding client.
+After reviewing wallet setup, choose **Continue in Claude**. It appears when
+permissions are ready or the separately approved deposit is queued. **Open Claude**
+is also available in Wallet overview. The installed desktop opens Terminal,
+asks for the `mangrove-agent` account password, starts the restricted agent, and
+runs the existing constrained `chat.sh` launcher. Claude uses that account's own
+sign-in; the first launch may require login. Claude Code must be installed and
+available to that account. A failed launch stays in Terminal with a diagnostic;
+it never falls back to running Claude as the desktop user. The button does not
+approve spending, submit a deposit, or expose custody secrets.
+
 Run the coding client under the restricted account using its own sign-in.
 The installer no longer leaves a coding shell open. Open a separate restricted
 login when you want to run a coding client; closing the installer does not

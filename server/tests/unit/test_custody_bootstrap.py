@@ -1027,3 +1027,46 @@ def test_custom_socket_skips_managed_record_even_for_enrolled_human(guide, manag
     guide.protected_record.assert_not_called()
     connector.connect.assert_not_called()
     guide.run.assert_not_called()
+
+
+def test_claude_handoff_uses_restricted_account(guide, monkeypatch):
+    guide.POLICY.parent.mkdir(parents=True)
+    guide.POLICY.write_text(json.dumps({'human_uid': 501}))
+    monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': 501})
+    monkeypatch.setattr(guide, 'owned', Mock())
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.sys, 'stdin', SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
+    guide.run.side_effect = None
+    guide.claude_terminal()
+    args = guide.run.call_args.args
+    assert args[:3] == ('/usr/bin/su', '-', 'mangrove-agent')
+    assert 'claude-session' in args[-1]
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 502)
+    guide.run.reset_mock()
+    with pytest.raises(ValueError, match='enrolled human'):
+        guide.claude_terminal()
+    guide.run.assert_not_called()
+
+
+def test_claude_session_clean_environment_and_existing_chat(guide, monkeypatch):
+    guide.POLICY.parent.mkdir(parents=True)
+    guide.POLICY.write_text(json.dumps({'agent_uid': 502}))
+    monkeypatch.setattr(guide, 'protected_record', lambda: {})
+    monkeypatch.setattr(guide, 'account', lambda _: SimpleNamespace(pw_uid=502, pw_dir=str(guide.AGENT_HOME)))
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 502)
+    monkeypatch.setattr(guide.Path, 'home', lambda: guide.AGENT_HOME)
+    monkeypatch.setattr(guide, 'resume', Mock())
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'must-not-inherit')
+    guide.run.side_effect = None
+    guide.claude_session()
+    guide.resume.assert_called_once()
+    assert str(guide.run.call_args.args[1]).endswith('/MangroveAgent/scripts/chat.sh')
+    env = guide.run.call_args.kwargs['env']
+    assert 'ANTHROPIC_API_KEY' not in env
+    assert env['HOME'] == '/Users/mangrove-agent'
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
+    guide.run.reset_mock()
+    with pytest.raises(ValueError, match='restricted account'):
+        guide.claude_session()
+    guide.run.assert_not_called()

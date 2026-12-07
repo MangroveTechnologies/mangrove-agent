@@ -1315,6 +1315,15 @@ def open_screen(controller):
     overview_button = ttk.Button(heading, text='Wallet overview', style='Nav.TButton', command=show_dashboard)
     overview_button.pack(side='right', padx=(0, 4))
 
+    def open_claude():
+        def opened(_):
+            render_guide()
+            status.set('Continue in Terminal. Enter the restricted account password; sign in to Claude if prompted.')
+        task(controller.open_claude, opened, 'Opening restricted Claude Terminal…')
+
+    if callable(getattr(controller, 'open_claude', None)):
+        ttk.Button(dashboard, text='Open Claude', command=open_claude).grid(row=4, column=0, sticky='e', pady=8)
+
     def wallet_options():
         chain = (guide['snapshot'] or {}).get('chain_id')
         labels = [item.address + ' - ' + item.network + (' - backup required' if not item.backup_confirmed_at else '')
@@ -1725,7 +1734,10 @@ def open_screen(controller):
                           'If the deposit approval expires before use, review the original request again.\n\n'
                           + guided_review_summary(plan, include_next_steps=False)
                           + '\n\n' + allocation_summary(snapshot))
-                action('Go to wallet overview', show_dashboard)
+                if callable(getattr(controller, 'open_claude', None)):
+                    action('Continue in Claude', open_claude)
+                else:
+                    action('Go to wallet overview', show_dashboard)
                 back('Back to payment guide', lambda: set_stage('wallet'))
             elif state == 'ready':
                 text = ('Your spending permission is active. You chose not to add escrow funds.\n'
@@ -1734,7 +1746,10 @@ def open_screen(controller):
                         'Paid tools remain subject to the approved allowance and server payment checks.')
                 show_text(guide_details, text + '\n\n' + guided_review_summary(plan, include_next_steps=False)
                           + '\n\nYou can change wallets or request a new allowance later.')
-                action('Go to wallet overview', show_dashboard)
+                if callable(getattr(controller, 'open_claude', None)):
+                    action('Continue in Claude', open_claude)
+                else:
+                    action('Go to wallet overview', show_dashboard)
                 back('Manage payment settings', lambda: set_stage('wallet'))
             elif state == 'needs_review':
                 reason = {
