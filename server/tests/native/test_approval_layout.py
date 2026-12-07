@@ -50,13 +50,18 @@ class SyntheticGuide:
         return self.guided_status()
     def guided_plan(self, total, funding):
         self.calls.append(('plan', total, funding))
-        self.snapshot['plan'] = {'id': 'synthetic-plan', 'state': 'draft', 'review_digest': 'synthetic-review',
+        self.snapshot['plan'] = {'id': 'synthetic-plan', 'state': 'draft', 'can_cancel': True, 'review_digest': 'synthetic-review',
                                  'approval_id': None, 'deposit_id': None, 'funding_request': None, 'error_code': None,
                                  'summary': {'wallet_address': self.wallet.address, 'chain_id': 84532,
                                              'service_origin': 'https://example.com', 'payee': '0x' + '22' * 20,
                                              'total_limit_micro_usd': total, 'used_micro_usd': 7_000_000,
                                              'remaining_micro_usd': total - 7_000_000, 'max_payment_micro_usd': 100_000,
                                              'funding_micro_usd': funding, 'withdraw_delay_seconds': 86400}}
+        return self.guided_status()
+    def guided_cancel(self, identifier, revision):
+        self.calls.append(('cancel', identifier, revision))
+        assert self.snapshot['plan']['state'] == 'draft'
+        self.snapshot['plan'] = None
         return self.guided_status()
     def guided_approve(self, identifier, revision):
         self.calls.append(('approve_permission', identifier, revision))
@@ -189,7 +194,7 @@ class ApprovalLayoutTests(unittest.TestCase):
             # Status polling must not query the chain or redraw unchanged text.
             balance_calls = controller.calls.count(('balance',))
             reads = controller.status_reads
-            details = next(w for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
+            details = next(w for w in children(root) if isinstance(w, tk.Text))
             settle_until = time.monotonic() + 0.5
             while time.monotonic() < settle_until:
                 root.update()
@@ -213,8 +218,23 @@ class ApprovalLayoutTests(unittest.TestCase):
             pump(lambda: button('Review setup') is not None)
             fill(str(funding))
             click('Review setup')
-            pump(lambda: button('Approve allowance and continue') is not None)
+            pump(lambda: button('Approve allowance') is not None)
             geometry('review')
+            if funding:
+                click('Cancel')
+                pump(lambda: controller.snapshot['plan'] is None)
+                pump(lambda: button('Manage wallet & limits') is not None)
+                self.assertFalse(any(call[0].startswith('approve') for call in controller.calls))
+                self.assertEqual(controller.snapshot['limits']['total_micro_usd'], 10_000_000)
+                click('Manage wallet & limits')
+                click('Continue to allowance')
+                pump(lambda: button('Continue to funding') is not None)
+                fill('25')
+                click('Continue to funding')
+                pump(lambda: button('Review setup') is not None)
+                fill('5')
+                click('Review setup')
+                pump(lambda: button('Approve allowance') is not None)
             self.assertFalse(any(call[0].startswith('approve') for call in controller.calls))
             if funding:
                 controller.snapshot['plan'].update(state='needs_review', error_code='PREPARATION_UNAVAILABLE')
@@ -230,13 +250,13 @@ class ApprovalLayoutTests(unittest.TestCase):
                 click('Manage wallet & limits')
                 pump(lambda: button('Resume original setup') is not None)
                 controller.snapshot['plan'].update(state='draft', error_code=None)
-                pump(lambda: button('Approve allowance and continue') is not None, timeout=8)
-            click('Approve allowance and continue')
+                pump(lambda: button('Approve allowance') is not None, timeout=8)
+            click('Approve allowance')
             if funding:
-                pump(lambda: button('Approve exact funding') is not None)
+                pump(lambda: button('Approve deposit') is not None)
                 geometry('separate funding review')
                 self.assertEqual([call[0] for call in controller.calls if call[0].startswith('approve')], ['approve_permission'])
-                click('Approve exact funding')
+                click('Approve deposit')
                 pump(lambda: controller.snapshot['plan']['state'] == 'funding_submitting')
                 self.assertIsNone(button('Go to wallet overview'))
                 plans_before = len([call for call in controller.calls if call[0] == 'plan'])
@@ -250,20 +270,20 @@ class ApprovalLayoutTests(unittest.TestCase):
                 click('Manage wallet & limits')
                 controller.snapshot['plan']['state'] = 'ready'  # Synthetic independent chain confirmation.
                 controller.snapshot['allocation'] = {
-                    'state': 'accounting_unavailable', 'actual_spent_micro_usd': None,
+                    'state': 'accounting_unavailable', 'actual_spent_micro_usd': None, 'tool_spent_micro_usd': None,
                     'exposure_hold_micro_usd': 1, 'verified_channel_subtotals': {
                         'channel_count': 1, 'missing_channel_count': 1,
                         'escrow_micro_usd': 4999999, 'tool_spent_micro_usd': 0,
                         'funding_charges_micro_usd': 1}}
                 pump(lambda: button('Manage wallet & limits') is not None, timeout=7)
-                visible_text = '\n'.join(w.get('1.0', 'end') for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
-                self.assertIn('verified channels only', visible_text)
-                self.assertIn('Overall accounting is incomplete', visible_text)
+                visible_text = '\n'.join(str(w.cget('text')) for w in children(root) if isinstance(w, ttk.Label) and w.winfo_ismapped())
+                self.assertIn('Tool charges (partial)', visible_text)
+                self.assertIn('Accounting is incomplete', visible_text)
             else:
                 pump(lambda: button('Manage wallet & limits') is not None)
                 self.assertFalse(any(call[0] == 'approve_funding' for call in controller.calls))
-                visible_text = '\n'.join(w.get('1.0', 'end') for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped())
-                self.assertIn('Funding skipped', visible_text)
+                visible_text = '\n'.join(str(w.cget('text')) for w in children(root) if isinstance(w, ttk.Label) and w.winfo_ismapped())
+                self.assertIn('Skipped.', visible_text)
             geometry('ready')
             pump(lambda: button('Manage wallet & limits') is not None)
             geometry('dashboard')
@@ -340,6 +360,45 @@ class ApprovalLayoutTests(unittest.TestCase):
                 if failures:
                     raise failures[0]
                 self.assertEqual(result, action == 'Approve 10 USDC')
+        finally:
+            root.destroy()
+
+    def test_private_backup_starts_masked_and_copy_cleanup_preserves_other_content(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from src.custody.approval_ui import open_secret_dialog
+        root = tk.Tk()
+        clipboard = ['previous synthetic clipboard']
+        root.clipboard_clear = lambda: clipboard.__setitem__(0, '')
+        root.clipboard_append = lambda value: clipboard.__setitem__(0, value)
+        root.clipboard_get = lambda: clipboard[0]
+        closers = []
+        sample = 'sample one two three four five six seven eight nine ten eleven'
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+        try:
+            for replace in (False, True):
+                dialog = open_secret_dialog(root, sample, 'synthetic-wallet', closers)
+                root.update()
+                box = next(w for w in descendants(dialog) if isinstance(w, tk.Text))
+                def button(label):
+                    return next(w for w in descendants(dialog) if isinstance(w, ttk.Button) and w.cget('text') == label)
+                self.assertNotIn(sample, box.get('1.0', 'end'))
+                self.assertIn('xxxx', box.get('1.0', 'end'))
+                button('Show').invoke()
+                self.assertEqual(box.get('1.0', 'end-1c'), sample)
+                button('Hide').invoke()
+                self.assertNotIn(sample, box.get('1.0', 'end'))
+                button('Copy recovery phrase').invoke()
+                self.assertEqual(clipboard[0], sample)
+                if replace:
+                    clipboard[0] = 'different synthetic clipboard'
+                button('Close').invoke()
+                self.assertEqual(clipboard[0], 'different synthetic clipboard' if replace else '')
+                self.assertEqual(closers, [])
+                self.assertFalse(dialog.winfo_exists())
         finally:
             root.destroy()
 

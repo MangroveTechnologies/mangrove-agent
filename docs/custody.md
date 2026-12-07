@@ -755,3 +755,27 @@ creates a replacement deposit, grants approval, signs, or submits a payment.
 Used nonces still require transaction recovery; this expiry worker does not
 claim success or non-payment for them. Recovery runs while the restricted agent
 is running and resumes from its durable schedule after restart.
+
+
+### Compact wallet screens
+
+Setup uses a persistent step bar with **Manage wallets** on the right. Create,
+import, backup viewing, private-key viewing and backup confirmation are grouped
+inside that screen. The overview and setup show compact labeled facts; **View
+details** opens the full accounting and review evidence. Partial, stale,
+restricted and uncertain states remain visible in the summary.
+
+Review uses **Approve allowance** for a changed lifetime permission, **Review
+deposit** for unchanged permission with funding, and **Done** when no change or
+funding is requested. **Approve deposit** remains a separate exact confirmation.
+**Cancel** appears only when custody reports the saved request can be cancelled;
+its original identity is preserved and custody makes the final cancellation check.
+
+Private backup windows start masked. **Show/Hide** changes visibility, and an
+explicit **Copy** action copies only in the enrolled human desktop process.
+The window closes after 60 seconds. Copied content is cleared after 30 seconds
+or on close only if the clipboard still contains that value. Clipboard managers
+may retain copies; this does not guarantee erasure from other applications.
+The agent RPC has no backup or export capability. An imported private-key wallet
+has no recovery phrase; its backup is labeled as a private key. Wallet import
+also starts masked and offers Show/Hide and Cancel.

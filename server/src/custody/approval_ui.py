@@ -1,7 +1,7 @@
 """Independent native human approvals, using a separately authenticated desktop.
 
-No HTTP listener, agent approval RPC, shell command, or clipboard export is
-provided. The installed desktop launcher verifies the enrolled human identity;
+No HTTP listener, agent approval RPC or shell command is provided.
+Clipboard export is an explicit action in the protected human window only. The installed desktop launcher verifies the enrolled human identity;
 custody authenticates it on a separate local socket. The legacy direct human
 administrator mode still requires initialized custody. A native window is only
 a presentation surface; OS identity isolation is the security boundary.
@@ -508,6 +508,100 @@ def confirm_review(parent, title, summary, *, details=None, approve_label='Appro
     return decision[0]
 
 
+def open_secret_dialog(root, secret, address, private_closers, *, private_key=False):
+    """Human-only reveal/copy surface; no secrets in logs, status or agent APIs."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    phrase = not private_key and ' ' in secret.strip()
+    label = 'Recovery phrase' if phrase else 'Private key'
+    dialog = tk.Toplevel(root)
+    dialog.title('View ' + label.lower())
+    dialog.geometry('620x390')
+    dialog.minsize(420, 320)
+    dialog.transient(root)
+    dialog.grab_set()
+    dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(2, weight=1)
+    ttk.Label(dialog, text=label, font=('TkDefaultFont', 16, 'bold'), padding=12).grid(row=0, column=0, sticky='w')
+    ttk.Label(dialog, text=address, wraplength=380, padding=(12, 0)).grid(row=1, column=0, sticky='w')
+    box = tk.Text(dialog, height=4, width=1, wrap='word', exportselection=False, padx=12, pady=12)
+    box.grid(row=2, column=0, sticky='nsew', padx=12, pady=12)
+    value = [secret]
+    copied = [None]
+    revealed = [False]
+    closed = [False]
+    clipboard_timer = [None]
+    info = tk.StringVar(value='Keep this private. Copying exposes it to other clipboard applications.')
+    ttk.Label(dialog, textvariable=info, wraplength=380, padding=12).grid(row=3, column=0, sticky='w')
+    buttons = ttk.Frame(dialog, padding=12)
+    buttons.grid(row=4, column=0, sticky='ew')
+
+    def paint():
+        box.configure(state='normal')
+        box.delete('1.0', 'end')
+        box.insert('1.0', value[0] if revealed[0] else (' '.join('xxxx' for _ in value[0].split()) if phrase else 'x' * 48))
+        box.configure(state='disabled')
+
+    def clear_clipboard():
+        if copied[0] is not None:
+            try:
+                # Do not erase clipboard contents the human replaced elsewhere.
+                if root.clipboard_get() == copied[0]:
+                    root.clipboard_clear()
+            except tk.TclError:
+                pass
+            copied[0] = None
+        clipboard_timer[0] = None
+
+    def copy():
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(value[0])
+            copied[0] = value[0]
+            if clipboard_timer[0] is not None:
+                root.after_cancel(clipboard_timer[0])
+            clipboard_timer[0] = root.after(30000, clear_clipboard)
+            info.set('Copied. Cleared after 30 seconds or when closed, if unchanged.')
+        except tk.TclError:
+            info.set('Clipboard unavailable. Nothing was copied.')
+
+    def toggle():
+        revealed[0] = not revealed[0]
+        reveal.configure(text='Hide' if revealed[0] else 'Show')
+        paint()
+
+    def close():
+        if closed[0]:
+            return
+        closed[0] = True
+        copy_timer = clipboard_timer[0]
+        clear_clipboard()
+        for timer in (copy_timer, expiry):
+            if timer is not None:
+                root.after_cancel(timer)
+        value[0] = ''
+        box.configure(state='normal')
+        box.delete('1.0', 'end')
+        if close in private_closers:
+            private_closers.remove(close)
+        dialog.destroy()
+
+    reveal = ttk.Button(buttons, text='Show', command=toggle)
+    reveal.pack(side='left')
+    ttk.Button(buttons, text='Copy ' + label.lower(), command=copy).pack(side='left', padx=8)
+    ttk.Button(buttons, text='Close', command=close).pack(side='right')
+    for event in ('<<Copy>>', '<Control-c>', '<Command-c>'):
+        box.bind(event, lambda _event: 'break')
+    dialog.bind('<Escape>', lambda _event: close())
+    dialog.protocol('WM_DELETE_WINDOW', close)
+    private_closers.append(close)
+    expiry = root.after(60000, close)
+    paint()
+    reveal.focus_set()
+    return dialog
+
+
 def open_screen(controller):
     """Open only after OS checks; missing native display fails closed."""
     controller.require_role()
@@ -521,7 +615,7 @@ def open_screen(controller):
         # TclError can contain display paths; callers must not echo internals.
         raise RuntimeError('A supported independent native desktop session is required.') from error
     root.title('Mangrove - Wallet approvals')
-    root.geometry('960x680')
+    root.geometry('1040x760')
     root.minsize(760, 540)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(1, weight=1)
@@ -539,8 +633,9 @@ def open_screen(controller):
     brand = tk.PhotoImage(file=str(Path(__file__).with_name('brand-icon.png')))
     brand = brand.subsample(max(1, brand.width() // 36))
     ttk.Label(heading, image=brand).pack(side='left', padx=(0, 8))
-    ttk.Label(heading, text='Mangrove · Wallet approvals', font=('TkDefaultFont', 18, 'bold')).pack(side='left')
-    status = tk.StringVar(value='Installation alone does not authorize payments. Use this window outside the coding client.')
+    ttk.Label(heading, text='Mangrove', font=('TkDefaultFont', 18, 'bold')).pack(side='left')
+    ttk.Label(heading, text='Wallet approvals', padding=(12, 0)).pack(side='left')
+    status = tk.StringVar(value='Protected custody · Approval required for changes.')
     note(root, textvariable=status, padding=12).grid(row=2, column=0, sticky='ew')
     style = ttk.Style(root)
     style.layout('WalletShell.TNotebook.Tab', [])
@@ -622,6 +717,55 @@ def open_screen(controller):
         button.grid(row=index // 2, column=column, sticky='ew', padx=3, pady=3)
         return button
 
+    compact_views = {}
+
+    def details_dialog(title, value):
+        dialog = tk.Toplevel(root)
+        dialog.title(title)
+        dialog.geometry('680x480')
+        dialog.minsize(440, 320)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        details = text_panel(dialog, 0)
+        show_text(details, value)
+        ttk.Button(dialog, text='Close', command=dialog.destroy).grid(row=1, column=0, pady=10)
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+        dialog.transient(root)
+
+    def make_compact(box, kind):
+        parent = box.master.master
+        row = int(box.master.grid_info()['row'])
+        box.master.grid_remove()
+        frame = ttk.Frame(parent, padding=(0, 8))
+        frame.grid(row=row, column=0, sticky='nsew')
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        # Scroll compact rows on small screens; actions remain outside this region.
+        canvas = tk.Canvas(frame, highlightthickness=0, borderwidth=0,
+                           background=style.lookup('TFrame', 'background') or root.cget('background'))
+        canvas.grid(row=0, column=0, sticky='nsew')
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
+        scroll.grid(row=0, column=1, sticky='ns')
+        canvas.configure(yscrollcommand=scroll.set)
+        rows = ttk.Frame(canvas, padding=8)
+        window = canvas.create_window(0, 0, window=rows, anchor='nw')
+        rows.columnconfigure(1, weight=1)
+        rows.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
+        ttk.Button(frame, text='View details', command=lambda: details_dialog('Wallet details', box.get('1.0', 'end-1c'))).grid(row=1, column=0, sticky='w', pady=(8, 0))
+        compact_views[box] = (rows, kind)
+
+    def update_compact(box, value):
+        rows, kind = compact_views[box]
+        for child in rows.winfo_children():
+            child.destroy()
+        from src.custody.presentation import compact_rows
+        for index, (label, text) in enumerate(compact_rows(value, kind)):
+            ttk.Label(rows, text=label).grid(row=index, column=0, sticky='nw', padx=(0, 16), pady=7)
+            field = ttk.Label(rows, text=text, wraplength=390, justify='left')
+            field.grid(row=index, column=1, sticky='ew', pady=7)
+            field.bind('<Configure>', lambda event, widget=field: widget.configure(wraplength=max(140, event.width)))
+
     def show_text(box, value):
         if box.get('1.0', 'end-1c') == value:
             return
@@ -631,22 +775,27 @@ def open_screen(controller):
         box.insert('1.0', value)
         box.configure(state='disabled')
         box.yview_moveto(position)
+        if box in compact_views:
+            update_compact(box, value)
 
     wallet_tab = ttk.Frame(tabs, padding=12)
-    tabs.add(wallet_tab, text='Wallets and backups')
+    tabs.add(wallet_tab, text='Manage wallets')
     wallet_tab.columnconfigure(0, weight=1)
     wallet_tab.rowconfigure(1, weight=1)
     network = tk.StringVar(value=next(iter(NETWORKS)))
     wallet_toolbar = ttk.Frame(wallet_tab)
     wallet_toolbar.grid(row=0, column=0, sticky='ew')
     wallet_toolbar.columnconfigure(0, weight=1)
-    ttk.Combobox(wallet_toolbar, textvariable=network, values=list(NETWORKS), state='readonly', width=34).grid(row=0, column=0, sticky='w')
+    ttk.Label(wallet_toolbar, text='Manage wallets', font=('TkDefaultFont', 16, 'bold')).grid(row=0, column=0, sticky='w')
+    ttk.Combobox(wallet_toolbar, textvariable=network, values=list(NETWORKS), state='readonly', width=28).grid(row=1, column=0, sticky='w', pady=8)
     ttk.Button(wallet_toolbar, text='Back to setup', command=lambda: tabs.select(payments_tab)).grid(row=0, column=1, sticky='e')
     wallet_list = request_list(wallet_tab, 1, columns=('network', 'backup'), show='tree headings', height=4)
     wallet_list.heading('#0', text='Wallet address')
     wallet_list.heading('network', text='Network')
     wallet_list.heading('backup', text='Backup')
-    wallet_list.column('#0', width=440)
+    wallet_list.column('#0', width=360, minwidth=160)
+    wallet_list.column('network', width=100, minwidth=80)
+    wallet_list.column('backup', width=100, minwidth=80)
 
     wallet_cache = []
     wallet_refresh_hooks = []
@@ -661,6 +810,8 @@ def open_screen(controller):
                                values=(item.network, 'Confirmed' if item.backup_confirmed_at else 'Required'))
         if selected and wallet_list.exists(selected[0]):
             wallet_list.selection_set(selected[0])
+        elif len(entries) == 1:
+            wallet_list.selection_set(entries[0].address)
         for hook in wallet_refresh_hooks:
             hook()
 
@@ -684,8 +835,14 @@ def open_screen(controller):
         dialog.transient(root)
         dialog.grab_set()
         ttk.Label(dialog, text='Network: ' + network.get() + '\nEnter the wallet secret here only. Never paste it into chat.', padding=12).pack()
-        entry = ttk.Entry(dialog, show='*', width=66)
-        entry.pack(padx=12, pady=8)
+        entry = ttk.Entry(dialog, show='*', width=48, exportselection=False)
+        entry.pack(padx=12, pady=8, fill='x')
+        def toggle_import():
+            hidden = bool(entry.cget('show'))
+            entry.configure(show='' if hidden else '*')
+            reveal_import.configure(text='Hide' if hidden else 'Show')
+        reveal_import = ttk.Button(dialog, text='Show', command=toggle_import)
+        reveal_import.pack(padx=12, anchor='e')
         backed_up = tk.BooleanVar(value=False)
         ttk.Checkbutton(dialog, text='I have saved this wallet secret securely outside the agent.', variable=backed_up).pack(padx=12, pady=8)
         def close_import():
@@ -694,6 +851,8 @@ def open_screen(controller):
             private_closers.remove(close_import)
         private_closers.append(close_import)
         dialog.protocol('WM_DELETE_WINDOW', close_import)
+        dialog.bind('<Escape>', lambda _event: close_import())
+        ttk.Button(dialog, text='Cancel', command=close_import).pack(side='bottom', pady=8)
 
         def submit():
             if not backed_up.get() or not messagebox.askyesno('Approve import', 'Import this wallet on ' + network.get() + '?\nNo spending permission is granted.', parent=dialog):
@@ -711,34 +870,29 @@ def open_screen(controller):
         ttk.Button(dialog, text='Import wallet', command=submit).pack(pady=12)
         entry.focus_set()
 
-    def backup_wallet():
-        address = perform(selected_wallet, 'Review the selected wallet before displaying its backup.')
-        if not address or not messagebox.askyesno('Display private backup', 'Display the secret for:\n' + address + '\n\nOnly continue in your independent human session. No clipboard copy is provided.', parent=root):
+    def backup_wallet(private_key=False):
+        address = perform(selected_wallet, 'Select a wallet to review its backup.')
+        if not address:
             return
-        secret = perform(lambda: controller.backup_secret(address), 'Backup displayed privately. Confirm only after saving it.')
+        title = 'View private key' if private_key else 'View recovery phrase / backup'
+        if not messagebox.askyesno(title, 'Access the private backup for:\n' + address
+                + '\n\nAnyone with this information can control the wallet.', parent=root):
+            return
+        secret = perform(lambda: controller.backup_secret(address), 'Private backup opened in the human window.')
         if secret is None:
             return
-        dialog = tk.Toplevel(root)
-        dialog.title('Private wallet backup')
-        dialog.transient(root)
-        dialog.grab_set()
-        ttk.Label(dialog, text=address, padding=12).pack()
-        box = tk.Text(dialog, height=5, width=75, wrap='word', exportselection=False)
-        box.pack(padx=12, pady=8)
-        box.insert('1.0', secret)
-        box.configure(state='disabled')
-        for event in ('<<Copy>>', '<Control-c>', '<Command-c>'):
-            box.bind(event, lambda _event: 'break')
+        if private_key:
+            try:
+                from eth_account import Account
+                if ' ' in secret.strip():
+                    Account.enable_unaudited_hdwallet_features()
+                    secret = '0x' + bytes(Account.from_mnemonic(secret).key).hex()
+            except Exception:
+                del secret
+                status.set('Private key could not be derived. No secret was copied.')
+                return
+        open_secret_dialog(root, secret, address, private_closers, private_key=private_key)
         del secret
-        ttk.Label(dialog, text='Clipboard copying is disabled. Save this outside the agent, then confirm backup separately.', padding=12).pack()
-        def close():
-            box.configure(state='normal')
-            box.delete('1.0', 'end')
-            dialog.destroy()
-            private_closers.remove(close)
-        private_closers.append(close)
-        dialog.protocol('WM_DELETE_WINDOW', close)
-        ttk.Button(dialog, text='Hide backup and close', command=close).pack(pady=12)
 
     def confirm_backup():
         address = perform(selected_wallet, 'Backup confirmation is separate from displaying it.')
@@ -749,6 +903,12 @@ def open_screen(controller):
 
     wallet_actions = ttk.Frame(wallet_tab)
     wallet_actions.grid(row=2, column=0, sticky='ew')
+    wallet_actions.columnconfigure(0, weight=1)
+    wallet_actions.columnconfigure(1, weight=1)
+    add_wallet_group = ttk.LabelFrame(wallet_actions, text='Add a wallet', padding=10)
+    add_wallet_group.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+    backup_group = ttk.LabelFrame(wallet_actions, text='Backup & recovery', padding=10)
+    backup_group.grid(row=0, column=1, sticky='nsew')
     wallet_mutation_busy = [False]
     mutation_buttons = []
     wallet_action_buttons = {}
@@ -765,17 +925,21 @@ def open_screen(controller):
             for button in mutation_buttons:
                 button.configure(state='normal')
     for index, (label, action) in enumerate([('Create wallet', create_wallet), ('Import wallet', import_wallet),
-                          ('Show backup', backup_wallet), ('Confirm backup', confirm_backup)]):
+                          ('View recovery phrase / backup', backup_wallet), ('Confirm backup', confirm_backup),
+                          ('View private key', lambda: backup_wallet(private_key=True))]):
         mutation = label in {'Create wallet', 'Import wallet'}
         command = (lambda target=action: wallet_mutation(target)) if mutation else action
-        button = action_button(wallet_actions, index, text=label, command=command)
+        target = add_wallet_group if mutation else backup_group
+        target.columnconfigure(0, weight=1)
+        button = ttk.Button(target, text=label, command=command)
+        button.grid(row=index if mutation else index - 2, column=0, sticky='ew', pady=4)
         wallet_action_buttons[label] = button
         if mutation:
             mutation_buttons.append(button)
     def contextual_wallet_actions(_event=None):
         selected = wallet_list.selection()
         wallet = next((item for item in wallet_cache if selected and item.address == selected[0]), None)
-        for label, visible in [('Show backup', wallet is not None),
+        for label, visible in [('View recovery phrase / backup', wallet is not None), ('View private key', wallet is not None),
                                ('Confirm backup', wallet is not None and not wallet.backup_confirmed_at)]:
             if visible:
                 wallet_action_buttons[label].grid()
@@ -787,10 +951,18 @@ def open_screen(controller):
     payments_tab = ttk.Frame(tabs)
     tabs.add(payments_tab, text='Payments')
     payments_tab.columnconfigure(0, weight=1)
-    payments_tab.rowconfigure(0, weight=1)
+    payments_tab.rowconfigure(1, weight=1)
+    setup_toolbar = ttk.Frame(payments_tab, padding=(16, 8))
+    setup_toolbar.grid(row=0, column=0, sticky='ew')
+    step_buttons = {}
+    for key, label in [('wallet', '1 Wallet'), ('allowance', '2 Allowance'), ('funding', '3 Funding'), ('review', '4 Review')]:
+        button = ttk.Button(setup_toolbar, text=label, command=lambda target=key: set_stage(target))
+        button.pack(side='left', padx=(0, 3))
+        step_buttons[key] = button
+    ttk.Button(setup_toolbar, text='Manage wallets', command=lambda: tabs.select(wallet_tab)).pack(side='right')
     tabs.select(payments_tab)
-    steps = ttk.Notebook(payments_tab)
-    steps.grid(row=0, column=0, sticky='nsew')
+    steps = ttk.Notebook(payments_tab, style='WalletShell.TNotebook')
+    steps.grid(row=1, column=0, sticky='nsew')
     step_pages = {}
     for key, label in [('wallet', '1  Wallet'), ('allowance', '2  Allowance'),
                        ('funding', '3  Funding'), ('review', '4  Review')]:
@@ -825,13 +997,14 @@ def open_screen(controller):
     wallet_picker = ttk.Combobox(form, textvariable=wallet_choice, state='readonly', width=48)
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
-    manage_button = ttk.Button(form, text='Manage wallets and backups', command=lambda: tabs.select(wallet_tab))
+    manage_button = ttk.Button(form, text='Manage wallets', command=lambda: tabs.select(wallet_tab))
     balance_refresh_button = ttk.Button(content, text='Refresh balance',
         command=lambda: task(controller.guided_balance, apply_snapshot, 'Checking wallet and escrow balances.'))
     guide_details = text_panel(content, 3)
     guide_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                             background=style.lookup('TFrame', 'background') or root.cget('background'),
                             foreground=style.lookup('TLabel', 'foreground') or 'black')
+    make_compact(guide_details, 'setup')
     notice = ttk.Frame(content)
     notice.grid(row=4, column=0, sticky='ew')
     notice.columnconfigure(0, weight=1)
@@ -899,6 +1072,8 @@ def open_screen(controller):
             window.destroy()
             history_window[0] = None
         ttk.Button(bar, text='Close ×', command=close).pack(side='right')
+        if hasattr(controller, 'audit_retry'):
+            ttk.Button(bar, text='Retry sync', command=lambda: task(controller.audit_retry, lambda _result: None, 'Syncing saved approval history.')).pack(side='right', padx=8)
         window.protocol('WM_DELETE_WINDOW', close)
         window.bind('<Escape>', lambda _event: close())
         window.grab_set()
@@ -985,6 +1160,7 @@ def open_screen(controller):
     dashboard_details = text_panel(dashboard, 3)
     dashboard_details.configure(font=('TkDefaultFont', 12), borderwidth=0, highlightthickness=0,
                                 background=style.lookup('TFrame', 'background') or root.cget('background'))
+    make_compact(dashboard_details, 'overview')
     def render_dashboard():
         snapshot = guide['snapshot'] or {}
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
@@ -1165,7 +1341,11 @@ def open_screen(controller):
             return
         current = ((guide['snapshot'] or {}).get('limits') or {}).get('total_micro_usd')
         unchanged = current == plan['summary']['total_limit_micro_usd']
-        title = 'Continue with this allowance' if unchanged else 'Approve spending permission'
+        if unchanged and plan['summary']['funding_micro_usd'] == 0:
+            identifier, revision = plan['id'], plan['review_digest']
+            task(lambda: controller.guided_approve(identifier, revision), apply_snapshot, 'Setup complete. No new funding requested.')
+            return
+        title = 'Review deposit' if unchanged else 'Approve spending permission'
         explanation = ('The allowance is unchanged. Continue to prepare funding for separate review?\n\n' if unchanged else '') + guided_review_summary(plan)
         if confirm_review(root, title, explanation, approve_label='Continue' if unchanged else 'Approve allowance'):
             identifier, revision = plan['id'], plan['review_digest']
@@ -1281,9 +1461,14 @@ def open_screen(controller):
                 + ' funding request? Custody will refuse if approval or signing has started. '
                 'Any replacement amount needs a fresh review.', parent=root):
             return
-        task(lambda: controller.guided_cancel(plan['id'], plan['review_digest']),
-             lambda result: apply_snapshot(result, 'allowance'),
-             'Checking and retiring the original unapproved request. No funds are moved.')
+        def cancelled(result):
+            current = (result.get('limits') or {}).get('total_micro_usd')
+            total_choice.set(amount(current).split(' ')[0] if type(current) is int else '')
+            funding_choice.set('0')
+            apply_snapshot(result, 'wallet')
+            show_dashboard()
+        task(lambda: controller.guided_cancel(plan['id'], plan['review_digest']), cancelled,
+             'Original unapproved request cancelled. Existing permission and funds are unchanged.')
 
     def render_guide():
         stage, snapshot = guide['stage'], guide['snapshot'] or {}
@@ -1297,6 +1482,7 @@ def open_screen(controller):
         for key, tab in step_pages.items():
             enabled = key == active or (not guide['busy'] and not locked and order.index(key) <= order.index(active))
             steps.tab(tab, state='normal' if enabled else 'disabled')
+            step_buttons[key].configure(state='normal' if enabled else 'disabled')
         steps.select(page)
         metrics.grid_remove()
         if stage in {'allowance', 'funding'}:
@@ -1345,7 +1531,7 @@ def open_screen(controller):
             input_label.configure(text='Wallet')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             wallet_picker.grid(row=0, column=1, sticky='ew', pady=4)
-            manage_button.grid(row=1, column=0, columnspan=2, sticky='w', pady=4)
+            # Wallet management is available in the persistent setup toolbar.
             address = wallet_choice.get().split(' - ', 1)[0]
             item = next((item for item in wallet_cache if item.address == address), None)
             show_text(guide_details, ('Wallet address: ' + address + '\nNetwork: '
@@ -1393,13 +1579,17 @@ def open_screen(controller):
                 show_text(guide_details, lines)
                 back('Back to funding', lambda: set_stage('funding'))
                 current = (snapshot.get('limits') or {}).get('total_micro_usd')
-                label = ('Finish without funding' if skipped else 'Continue to funding') if current == plan['summary']['total_limit_micro_usd'] else 'Approve allowance and continue'
+                from src.custody.presentation import review_action_label
+                label = review_action_label(current, plan['summary']['total_limit_micro_usd'], plan['summary']['funding_micro_usd'])
+                if plan.get('can_cancel') and hasattr(controller, 'guided_cancel'):
+                    alternate_button.configure(text='Cancel', command=cancel_plan, state='disabled' if guide['busy'] else 'normal')
+                    alternate_button.grid()
                 action(label, approve_plan)
             elif state == 'funding_review' and plan.get('funding_request'):
                 show_text(guide_details, 'Spending permission is active. Funding still needs your separate approval.\n\n'
                           + escrow_summary(plan['funding_request']['request']))
                 if plan['funding_request']['state'] == 'pending':
-                    action('Approve exact funding', approve_plan_funding)
+                    action('Approve deposit', approve_plan_funding)
                     alternate_button.configure(text='Decline funding', command=decline_plan_funding,
                                                state='disabled' if guide['busy'] else 'normal')
                     alternate_button.grid()
@@ -1551,7 +1741,7 @@ def open_screen(controller):
             if audit and audit.get('counts', {}).get('needs_review', 0):
                 if audit_menu is not None:
                     audit_menu.entryconfigure(0, state='normal')
-                status.set('Approval history is saved locally. Server sync needs attention: Activity → Retry approval-history sync.')
+                status.set('History saved locally · Sync needs attention. Open History to retry.')
             elif audit_menu is not None:
                 audit_menu.entryconfigure(0, state='disabled')
         root.after(5000, poll)
