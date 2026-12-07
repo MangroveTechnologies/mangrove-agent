@@ -421,7 +421,8 @@ def test_source_digest_required_before_any_account_mutation(guide, monkeypatch):
     guide.run.assert_not_called()
 
 
-def test_https_pin_is_resolved_without_proxy_redirect_or_agent_endpoint(guide):
+def test_https_pin_is_resolved_without_proxy_redirect_or_agent_endpoint(guide, monkeypatch):
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("HTTPS must not request a manual key")))
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32, 'chain_id': 84532, 'service_origin': 'https://service.example', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
     public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
@@ -1090,3 +1091,21 @@ def test_approval_key_failure_reports_safe_diagnostic(guide, code, output, reaso
     assert 'No installation was started' in message
     assert 'sensitive' not in message
     assert 'private-command' not in message
+
+
+@pytest.mark.parametrize('decision,approved', [('INSTALL', True), ('CANCEL', False), ('', False)])
+def test_installation_details_do_not_grant_consent(guide, monkeypatch, capsys, decision, approved):
+    replies = iter(['DETAILS', decision])
+    monkeypatch.setattr('builtins.input', lambda _: next(replies))
+    assert guide.approve_installation({'Source revision': 'reviewed-revision'}) is approved
+    output = capsys.readouterr().out
+    assert 'Source revision: reviewed-revision' in output
+    assert 'Viewing details does not approve installation.' in output
+    guide.run.assert_not_called()
+
+
+def test_installation_technical_details_hidden_until_requested(guide, monkeypatch, capsys):
+    monkeypatch.setattr('builtins.input', lambda _: 'CANCEL')
+    assert guide.approve_installation({'Source SHA-256': 'technical-value'}) is False
+    assert 'technical-value' not in capsys.readouterr().out
+    guide.run.assert_not_called()

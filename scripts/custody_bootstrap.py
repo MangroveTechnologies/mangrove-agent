@@ -261,20 +261,24 @@ def choose_routing(cfg):
     # developer configuration is preserved; branch names never grant authority.
     public = routing(cfg)
     public.setdefault('X402_MANGROVE_ENVIRONMENT', 'prod')
-    destination = public.get('X402_MANGROVE_BASE_URL') or public['X402_MANGROVE_ENVIRONMENT'] + ' service default'
-    print('MangroveAI connection:', destination)
     return public
 
 
-def approve_installation():
+def approve_installation(details=None):
     while True:
-        answer = input('Type INSTALL to authorize the installation described above, or CANCEL to stop: ').strip()
+        answer = input('[INSTALL]  [DETAILS]  [CANCEL] (default: cancel): ').strip()
+        if answer.upper() == 'DETAILS':
+            print('\nTechnical details')
+            for label, value in (details or {}).items():
+                print(f'{label}: {value}')
+            print('Viewing details does not approve installation.\n')
+            continue
         if answer == 'INSTALL':
             return True
         if not answer or answer.upper() in {'CANCEL', 'N', 'NO'}:
             print('Installation cancelled. No installation was started. Run scripts/setup.sh to begin again.')
             return False
-        print('No approval recorded. Type INSTALL exactly to approve, or CANCEL to stop.')
+        print('No approval recorded. Type INSTALL, DETAILS, or CANCEL.')
 
 
 def protected_record(*, allow_pending=False):
@@ -432,10 +436,11 @@ def receipt_public_key(public):
     # Pin the resolved public route as well as its key; mutable catalog defaults
     # cannot cause the protected installer to select a different destination.
     public['X402_MANGROVE_BASE_URL'] = base.rstrip('/')
-    print('Approval records will be sent to:', public['X402_MANGROVE_BASE_URL'])
+    print('Server:', public['X402_MANGROVE_BASE_URL'])
     independent_pin = None
     if parsed.scheme == 'http':
-        independent_pin = input('LOCAL server approval public key (64 hex characters, copied independently from the server): ').strip().lower()
+        print('Local testing only: verify the server using its public key. This is not an API key.')
+        independent_pin = input('Server public key (64 hex characters, copied directly from your backend): ').strip().lower()
         if not re.fullmatch('[0-9a-f]{64}', independent_pin):
             raise ValueError('An independently verified LOCAL server public key is required; no installation was started')
     challenge = secrets.token_hex(32)
@@ -488,9 +493,7 @@ def receipt_public_key(public):
     public.update({key: validated[key] for key in receivers})
     public['CUSTODY_SERVICE_METADATA'] = metadata
     routing(public)  # Validate the signed envelope shape and every copied term.
-    print('Service payment receiver:', public['X402_PAY_TO'])
-    print('Escrow withdrawal waiting period:', public['X402_BATCH_WITHDRAW_DELAY'], 'seconds')
-    print('Custody will verify these receiver terms before offering payment permissions.')
+    print('Server metadata checked.')
     # HTTP metadata is not authenticated by knowing the public key. Custody
     # verifies the full signed envelope against the independent pin before any
     # spending permission can be reviewed or granted.
@@ -630,8 +633,8 @@ def review_code_update(record):
 def human():
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Open guided setup in the independent human macOS Terminal, without sudo.')
-    print('WALLET SETUP')
-    print('Use this separate Terminal for administrator approval, not a coding client terminal.')
+    print('SET UP MANGROVE\n')
+    print('Administrator approval - use your own Terminal.')
     if INSTALL.exists() or INSTALL.is_symlink():
         record = review_code_update(protected_record(allow_pending=True))
         print('Protected wallet service ready.')
@@ -647,29 +650,37 @@ def human():
             with snapshot.open('rb') as stream:
                 expected = hashlib.file_digest(stream, 'sha256').hexdigest()
             package = prepare_runtime(temporary)
-            print('Reviewed source revision:', revision)
-            print('Approved source SHA-256:', expected)
-            print('Fresh restricted workspace: Base Sepolia; batch payments disabled.')
-            print('MangroveAI connection:', public.get('X402_MANGROVE_BASE_URL') or
-                  public.get('X402_MANGROVE_ENVIRONMENT', 'prod') + ' service default')
-            print('Server approval public key:', receipt_key)
-            print('This creates restricted agent/custody accounts and installs the protected wallet service.')
-            print('The approval window starts at sign-in. Closing hides it; Quit stops desktop notifications.')
-            print('Previously approved synchronization continues in custody. No action is approved automatically.')
-            print('Existing wallets and credentials are not copied; no spending is authorized.')
-            if not approve_installation():
+            print('\nInstall wallet protection\n')
+            print('Network   Base Sepolia - test funds')
+            print('Server    ' + public['X402_MANGROVE_BASE_URL'])
+            print('\nCreates two protected system accounts and a wallet service')
+            print('that starts at sign-in. Your Mac will ask for administrator approval.')
+            print('\nNext: create a wallet, approve spending, then open Claude.')
+            print('No wallet is created and no funds move during installation.\n')
+            details = {
+                'Source revision': revision,
+                'Source SHA-256': expected,
+                'Server public verification key': receipt_key,
+                'Payment receiver': public['X402_PAY_TO'],
+                'Escrow withdrawal waiting period': str(public['X402_BATCH_WITHDRAW_DELAY']) + ' seconds',
+                'System accounts': 'mangrove-agent (restricted login), _mangrove_custody (key custody)',
+                'Initial batch payments': 'Disabled until separately configured and approved',
+                'Existing wallets and credentials': 'Not copied into the new installation',
+                'Background behavior': 'Closing hides the wallet window; Quit stops desktop notifications. Previously approved synchronization continues in custody.',
+            }
+            if not approve_installation(details):
                 return
             stage_and_provision(snapshot, expected, package, revision, public, receipt_key)
         record = protected_record()
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
-    print('2/3 Start the protected agent')
+    print('Starting the restricted agent')
     print('Enter the mangrove-agent account password (not your Mac administrator password).')
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
     run('/usr/bin/su', '-', record['agent_user'], '-c',
         shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
-    print('3/3 Open wallet approvals')
+    print('Opening wallet setup')
     launch_human_approval(record)
     print('Done. Continue in the wallet app. This window will close.')
 
