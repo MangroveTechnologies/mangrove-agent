@@ -151,7 +151,7 @@ class ApprovalLayoutTests(unittest.TestCase):
 
         def geometry(stage):
             for size in ['760x540', '960x680', '1100x800']:
-                root.geometry(size)
+                root.geometry(size + '+20+30')
                 root.update()
                 for box in (w for w in children(root) if isinstance(w, tk.Text) and w.winfo_ismapped()):
                     box.configure(state='normal')
@@ -170,6 +170,14 @@ class ApprovalLayoutTests(unittest.TestCase):
                     assert x >= root.winfo_rootx() and x + control.winfo_width() <= root.winfo_rootx() + root.winfo_width(), (stage, size, control.cget('text'), 'width')
                     assert y + control.winfo_height() <= root.winfo_rooty() + root.winfo_height(), (stage, size, control.cget('text'), 'bottom')
                 self.assertFalse(any(control.cget('text') == 'Refresh' for control in visible_buttons()))
+            artifacts = os.environ.get('MANGROVE_UI_ARTIFACT_DIR')
+            if artifacts and sys.platform == 'darwin':
+                from own_view_render import capture_root
+                destination = Path(artifacts)
+                destination.mkdir(parents=True, exist_ok=True)
+                root.title('Synthetic wallet UI verification')
+                root.update_idletasks()
+                capture_root(root, destination / (stage.replace(' ', '-') + '.png'))
             print('Guided controls fit:', stage, flush=True)
 
         def check():
@@ -457,6 +465,51 @@ class ApprovalLayoutTests(unittest.TestCase):
             open_screen(controller)
         finally:
             tk.Tk = factory
+            root.destroy()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Native NSView paint verification is macOS-only')
+    def test_labels_are_painted_in_every_button_style_and_state(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from src.custody.theme import install
+        from own_view_render import capture_root
+        root = tk.Tk()
+        root.title('Synthetic button paint verification')
+        root.geometry('650x450')
+        style = install(root)
+        names = ['TButton', 'Primary.TButton', 'Nav.TButton', 'Selected.Nav.TButton', 'Link.TButton', 'Action.TButton']
+        buttons = [ttk.Button(root, text='Wallet approval', style=name, width=24) for name in names]
+        for button in buttons:
+            button.pack(pady=4)
+        try:
+            root.update()
+            for state in ((), ('active',), ('focus',), ('disabled',)):
+                for button in buttons:
+                    button.state(('!active', '!focus', '!disabled'))
+                    button.state(state)
+                root.update()
+                for button in buttons:
+                    with self.subTest(style=button.cget('style'), state=state):
+                        before = capture_root(root)
+                        button.configure(text='')
+                        root.update_idletasks()
+                        after = capture_root(root)
+                        self.assertGreater(sum(a != b for a, b in zip(before, after)), 100,
+                                           'Text must change painted pixels, not only widget metadata')
+                        button.configure(text='Wallet approval')
+                        root.update_idletasks()
+            # Negative control: recreate the regression and prove the pixel
+            # check detects text hidden beneath the opaque background.
+            layout = style.layout('Primary.TButton')
+            layout[0][1]['border'] = 1
+            style.layout('Primary.TButton', layout)
+            primary = buttons[1]
+            root.update_idletasks()
+            before = capture_root(root)
+            primary.configure(text='')
+            root.update_idletasks()
+            self.assertEqual(before, capture_root(root))
+        finally:
             root.destroy()
 
     def test_guided_funding_requires_separate_approval_and_confirmation(self):

@@ -646,11 +646,13 @@ def open_screen(controller):
     tabs = ttk.Notebook(root, style='WalletShell.TNotebook')
     tabs.grid(row=1, column=0, sticky='nsew', padx=24, pady=(8, 16))
     private_closers = []
+    private_epoch = [0]
     visibility = None
     audit_menu = None
     previous_wake_handler = None
     if getattr(controller, 'desktop_remote', False):
         def clear_private():
+            private_epoch[0] += 1
             for close in list(private_closers):
                 close()
         visibility = DesktopVisibility(root, clear_private)
@@ -689,6 +691,54 @@ def open_screen(controller):
             return None
         status.set(completed)
         return result
+
+    wallet_results = queue.Queue(maxsize=1)
+    def wallet_task(work, completed, *, private=False):
+        if wallet_mutation_busy[0] or guide['busy']:
+            return
+        wallet_mutation_busy[0] = True
+        guide['generation'] += 1
+        for button in wallet_action_buttons.values():
+            button.configure(state='disabled')
+        status.set('Waiting for protected custody…')
+        epoch = private_epoch[0]
+        def run():
+            try:
+                result = work()
+                wallet_results.put((completed, result, False, private, epoch))
+            except Exception:
+                wallet_results.put((completed, None, True, private, epoch))
+        threading.Thread(target=run, daemon=True).start()
+
+    def complete_wallet():
+        try:
+            completed, result, failed, private, epoch = wallet_results.get_nowait()
+        except queue.Empty:
+            root.after(50, complete_wallet)
+            return
+        wallet_mutation_busy[0] = False
+        for button in wallet_action_buttons.values():
+            button.configure(state='normal')
+        if failed:
+            status.set('Wallet action did not return a confirmed result. Check the wallet list before trying again; it may already have completed. No automatic retry was made.')
+        elif not private or (epoch == private_epoch[0] and root.winfo_viewable()):
+            try:
+                completed(result)
+            except Exception:
+                status.set('Wallet result could not be displayed. Check its original state before trying again.')
+        else:
+            status.set('Private display cancelled because the window was hidden.')
+        # In particular, never display a delayed private result after hiding.
+        del result
+        root.after(50, complete_wallet)
+    root.after(50, complete_wallet)
+
+    def wallet_updated(result):
+        address, entries = result
+        refresh_wallets(entries)
+        if address and wallet_list.exists(address):
+            wallet_list.selection_set(address)
+        status.set('Wallet saved. Spending approval remains separate.')
 
     def text_panel(parent, row):
         frame = ttk.Frame(parent)
@@ -877,11 +927,10 @@ def open_screen(controller):
             status.set('The configured network is not available. Reconnect custody before creating a wallet.')
             return
         if messagebox.askyesno('Create wallet', f'Create a new wallet on {target_network}?\n\nNo spending or escrow funding is approved.', parent=root):
-            address = perform(lambda: controller.create_wallet(target_network), 'Wallet created. Save and confirm its backup separately.', uncertain_wallet=True)
-            if address:
-                perform(refresh_wallets, 'Wallet created. Save and confirm its backup separately.')
-                if wallet_list.exists(address):
-                    wallet_list.selection_set(address)
+            def create():
+                address = controller.create_wallet(target_network)
+                return address, controller.list_wallets()
+            wallet_task(create, wallet_updated)
 
     def import_wallet():
         target_network = network.get()
@@ -917,14 +966,11 @@ def open_screen(controller):
                 return
             secret = entry.get()
             close_import()
-            try:
-                address = perform(lambda value=secret: controller.import_wallet(value, target_network), 'Wallet imported; spending approval remains separate.', uncertain_wallet=True)
-            finally:
-                del secret
-            if address:
-                perform(refresh_wallets, 'Wallet imported; spending approval remains separate.')
-                if wallet_list.exists(address):
-                    wallet_list.selection_set(address)
+            def import_secret(value=secret):
+                address = controller.import_wallet(value, target_network)
+                return address, controller.list_wallets()
+            wallet_task(import_secret, wallet_updated)
+            del secret
         ttk.Button(dialog, text='Import wallet', command=submit).pack(pady=12)
         entry.focus_set()
 
@@ -936,28 +982,25 @@ def open_screen(controller):
         if not messagebox.askyesno(title, 'Access the private backup for:\n' + address
                 + '\n\nAnyone with this information can control the wallet.', parent=root):
             return
-        secret = perform(lambda: controller.backup_secret(address), 'Private backup opened in the human window.')
-        if secret is None:
-            return
-        if private_key:
-            try:
+        def read_backup():
+            secret = controller.backup_secret(address)
+            if private_key and ' ' in secret.strip():
                 from eth_account import Account
-                if ' ' in secret.strip():
-                    Account.enable_unaudited_hdwallet_features()
-                    secret = '0x' + bytes(Account.from_mnemonic(secret).key).hex()
-            except Exception:
-                del secret
-                status.set('Private key could not be derived. No secret was copied.')
-                return
-        open_secret_dialog(root, secret, address, private_closers, private_key=private_key)
-        del secret
+                Account.enable_unaudited_hdwallet_features()
+                secret = '0x' + bytes(Account.from_mnemonic(secret).key).hex()
+            return secret
+        def show_backup(secret):
+            open_secret_dialog(root, secret, address, private_closers, private_key=private_key)
+            status.set('Private backup opened in the human window.')
+        wallet_task(read_backup, show_backup, private=True)
 
     def confirm_backup():
         address = perform(selected_wallet, 'Backup confirmation is separate from displaying it.')
         if address and messagebox.askyesno('Confirm independent backup', 'Have you securely saved the backup for:\n' + address + '\n\noutside the agent?', parent=root):
-            confirmed = perform(lambda: controller.confirm_backup(address), 'Backup confirmed; spending permission remains separate.')
-            if confirmed:
-                perform(refresh_wallets, 'Backup confirmed; spending permission remains separate.')
+            def confirm():
+                controller.confirm_backup(address)
+                return address, controller.list_wallets()
+            wallet_task(confirm, wallet_updated)
 
     wallet_actions = ttk.Frame(wallet_tab)
     wallet_actions.grid(row=2, column=0, sticky='ew')
@@ -970,32 +1013,17 @@ def open_screen(controller):
     ttk.Label(backup_group, text='Backup & recovery', style='Muted.TLabel').grid(row=0, column=0, sticky='w', pady=(0, 6))
     backup_group.grid(row=0, column=1, sticky='new', padx=(8, 0))
     wallet_mutation_busy = [False]
-    mutation_buttons = []
     wallet_action_buttons = {}
-    def wallet_mutation(action):
-        if wallet_mutation_busy[0]:
-            return
-        wallet_mutation_busy[0] = True
-        for button in mutation_buttons:
-            button.configure(state='disabled')
-        try:
-            action()
-        finally:
-            wallet_mutation_busy[0] = False
-            for button in mutation_buttons:
-                button.configure(state='normal')
     for index, (label, action) in enumerate([('Create wallet', create_wallet), ('Import wallet', import_wallet),
                           ('View recovery phrase / backup', backup_wallet), ('Confirm backup', confirm_backup),
                           ('View private key', lambda: backup_wallet(private_key=True))]):
         mutation = label in {'Create wallet', 'Import wallet'}
-        command = (lambda target=action: wallet_mutation(target)) if mutation else action
+        command = action
         target = add_wallet_group if mutation else backup_group
         target.columnconfigure(0, weight=1)
         button = ttk.Button(target, text=label, style='Action.TButton', command=command)
         button.grid(row=index + 1 if mutation else index - 1, column=0, sticky='ew', pady=3)
         wallet_action_buttons[label] = button
-        if mutation:
-            mutation_buttons.append(button)
     def contextual_wallet_actions(_event=None):
         selected = wallet_list.selection()
         wallet = next((item for item in wallet_cache if selected and item.address == selected[0]), None)
@@ -1317,7 +1345,7 @@ def open_screen(controller):
         render_guide()
 
     def task(function, completed, label):
-        if guide['busy']:
+        if guide['busy'] or wallet_mutation_busy[0]:
             return
         guide['busy'] = True
         guide['generation'] += 1
@@ -1763,6 +1791,33 @@ def open_screen(controller):
     poll_running = [False]
     last_wallet_snapshot = [None]
 
+    audit_gate = threading.Lock()
+    audit_outcomes = queue.Queue(maxsize=1)
+    def audit_worker():
+        try:
+            result = controller.audit_poll()
+            try:
+                audit_outcomes.put_nowait(result)
+            except queue.Full:
+                pass
+        except Exception:
+            pass  # History failures never invalidate wallet or approval state.
+        finally:
+            audit_gate.release()
+
+    def complete_audit():
+        try:
+            result = audit_outcomes.get_nowait()
+            needs_review = bool(result.get('counts', {}).get('needs_review', 0))
+            if audit_menu is not None:
+                audit_menu.entryconfigure(0, state='normal' if needs_review else 'disabled')
+            if needs_review and not guide['busy'] and not wallet_mutation_busy[0]:
+                status.set('History saved locally · Sync needs attention. Open History to retry.')
+        except queue.Empty:
+            pass
+        root.after(200, complete_audit)
+    root.after(200, complete_audit)
+
     def poll_worker(generation, current_pending):
         try:
             snapshot = controller.guided_status() if guided_available else None
@@ -1778,11 +1833,10 @@ def open_screen(controller):
                 escrow = controller.list_escrow_requests() if getattr(controller, 'desktop_remote', False) else []
             except Exception:
                 escrow = None
-            try:
-                audit = controller.audit_poll() if getattr(controller, 'desktop_remote', False) else None
-            except Exception:
-                audit = None  # Optional audit delivery never hides the payment workflow.
-            poll_outcomes.put((generation, snapshot, wallets, spending, escrow, audit, False))
+            poll_outcomes.put((generation, snapshot, wallets, spending, escrow, None, False))
+            # Optional history status can never delay publishing wallet state.
+            if getattr(controller, 'desktop_remote', False) and audit_gate.acquire(blocking=False):
+                threading.Thread(target=audit_worker, daemon=True).start()
         except Exception:
             poll_outcomes.put((generation, None, None, [], [], None, True))
 
@@ -1798,7 +1852,7 @@ def open_screen(controller):
         poll_running[0] = False
         if failed:
             status.set('Custody connection unavailable. Existing approvals remain unchanged; reconnecting automatically.')
-        elif generation == guide['generation'] and not guide['busy']:
+        elif generation == guide['generation'] and not guide['busy'] and not wallet_mutation_busy[0]:
             wallet_state = [(item.address, item.backup_confirmed_at, item.network) for item in wallets]
             if wallet_state != last_wallet_snapshot[0]:
                 refresh_wallets(wallets)
@@ -1828,12 +1882,6 @@ def open_screen(controller):
                 newly_pending = visibility.observe(spending, escrow)
                 if newly_pending and guide['stage'] in {'wallet', 'ready'}:
                     review_next()
-            if audit and audit.get('counts', {}).get('needs_review', 0):
-                if audit_menu is not None:
-                    audit_menu.entryconfigure(0, state='normal')
-                status.set('History saved locally · Sync needs attention. Open History to retry.')
-            elif audit_menu is not None:
-                audit_menu.entryconfigure(0, state='disabled')
         root.after(5000, poll)
 
     def complete_jobs():

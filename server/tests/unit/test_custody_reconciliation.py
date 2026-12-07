@@ -63,7 +63,8 @@ def test_one_audit_delivery_per_tick_and_only_when_enrolled(state, monkeypatch, 
             calls.append('installation')
         def capture_events(self):
             calls.append('capture')
-        def sync_pending(self, limit):
+        def sync_pending(self, limit, *, dispatch_lock):
+            assert dispatch_lock is lock and lock.locked()
             calls.append(('sync', limit))
     monkeypatch.setattr(reconciliation, 'AuditSync', AuditDelivery)
     worker = reconciliation.Reconciliation({'state_dir': str(tmp_path), 'installation_consent': consent, 'policy': state._base_settings}, state, lock)

@@ -108,7 +108,7 @@ class HumanBroker:
         consent = self.broker.settings.get('installation_consent')
         if consent is not None:
             audit.capture_installation(consent)
-        return audit.sync_pending(limit=1)
+        return audit.status()
 
     def audit_retry(self):
         return self._audit().retry()

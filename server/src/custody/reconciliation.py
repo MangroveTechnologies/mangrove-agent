@@ -73,7 +73,7 @@ class Reconciliation:
                 audit = AuditSync(self.policy, self.settings['state_dir'])
                 audit.capture_installation(self.settings.get('installation_consent'))
                 audit.capture_events()
-                audit.sync_pending(limit=1)
+                audit.sync_pending(limit=1, dispatch_lock=self.dispatch_lock)
             except Exception:  # noqa: BLE001 -- keep failures visible without echoing private data
                 logger.error('Custody audit synchronization requires inspection')
         finally:

@@ -163,7 +163,7 @@ class AuditSync:
                             "WHERE state='needs_review' AND envelope IS NOT NULL AND error_code!='conflict'")
         return self.status()
 
-    def sync_pending(self, limit=10):
+    def sync_pending(self, limit=10, *, dispatch_lock=None):
         runtime.require()
         if not self.enabled:
             return self.status()
@@ -186,7 +186,18 @@ class AuditSync:
                 error = 'receipt_key_unavailable'
                 pin = SpendingApprovals(self.policy)._receipt_key()
                 error = 'delivery_unavailable'
-                response = receipt_transport.post_json(receipt_url.rsplit('/', 1)[0] + '/events', envelope, timeout_seconds=3)
+                # Only immutable public audit payload delivery runs unlocked.
+                # All SQLite reads, receipt validation and writes remain serialized.
+                if dispatch_lock is not None:
+                    dispatch_lock.release()
+                try:
+                    response = receipt_transport.post_json(receipt_url.rsplit('/', 1)[0] + '/events', envelope, timeout_seconds=3)
+                finally:
+                    if dispatch_lock is not None:
+                        dispatch_lock.acquire()
+                if SpendingApprovals(self.policy)._destination() != (origin, receipt_url):
+                    error = 'configuration_changed'
+                    raise ValueError('Audit destination changed during delivery')
                 if response.status_code not in {200, 409}:
                     response.raise_for_status()
                 error = 'invalid_acknowledgment'
@@ -206,7 +217,7 @@ class AuditSync:
             if state == 'needs_review':
                 logger.error('Custody audit delivery requires review: %s', error)
             with self.db:
-                self.db.execute('UPDATE custody_audit_outbox SET state=?,attempts=?,retry_at=?,error_code=?,acknowledgment=? WHERE event_id=?',
+                self.db.execute("UPDATE custody_audit_outbox SET state=?,attempts=?,retry_at=?,error_code=?,acknowledgment=? WHERE event_id=? AND state='pending' AND attempts=? AND envelope=?",
                                 (state, attempts, int(time.time()) + min(300, 2**attempts), error,
-                                 canonical(ack) if ack else None, identifier))
+                                 canonical(ack) if ack else None, identifier, attempts - 1, raw))
         return self.status()

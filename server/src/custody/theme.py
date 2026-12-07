@@ -94,15 +94,20 @@ def rounded_image(root, fill, outline=None, radius=9):
 def rounded_elements(root, style):
     c = PALETTE
     images = []
+    tiles = {}
+    def tile(fill, border=None):
+        key = (fill, border)
+        if key not in tiles:
+            tiles[key] = rounded_image(root, fill, border)
+            images.append(tiles[key])
+        return tiles[key]
     def element(name, fill, border=None, interactive=False):
-        normal=rounded_image(root,fill,border)
-        images.append(normal)
+        normal=tile(fill,border)
         states=[]
         if interactive:
-            disabled=rounded_image(root,c['bg'],c['line'])
-            focused=rounded_image(root,fill,c['accent'])
-            hover=rounded_image(root,c['selected'] if fill!=c['accent'] else '#a6e8e2',c['accent'])
-            images.extend([disabled,focused,hover])
+            disabled=tile(c['bg'],c['line'])
+            focused=tile(fill,c['accent'])
+            hover=tile(c['selected'] if fill!=c['accent'] else '#a6e8e2',c['accent'])
             states=[('disabled',disabled),('focus',focused),('active',hover)]
         style.element_create(name,'image',normal,*states,border=9,sticky='nsew')
     for name,fill,border in [('TButton',c['surface'],c['line']),('Primary.TButton',c['accent'],c['accent']),
@@ -114,7 +119,7 @@ def rounded_elements(root, style):
         # remain the page color, including focus/hover/disabled states.
         style.configure(name, background=c['bg'], padding=(10, 3))
         style.map(name, background=[])
-        style.layout(name,[(element_name,{'sticky':'nsew','border':1,'children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+        style.layout(name,[(element_name,{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
     element('Mangrove.card',c['surface'],c['line'])
     style.layout('Card.TFrame',[('Mangrove.card',{'sticky':'nsew'})])
     # The native clam Notebook.client and Treeview.field draw bright square

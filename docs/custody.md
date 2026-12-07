@@ -803,3 +803,29 @@ confirmation remains the network submitted by that action.
 The desktop uses filled navigation controls and content-sized setup summaries,
 with scrolling when the window is small. Installed startup wallet reads run in
 the background so a slow custody response does not block first paint or input.
+
+### Native rendering and responsiveness verification
+
+The native test suite renders only its own synthetic macOS window into an
+NSView bitmap. It compares painted pixels with and without button text for
+normal, hover, focused and disabled states, and recreates the opaque-over-text
+regression as a negative control. It does not capture another application,
+connect to custody or use a real wallet. Full-page captures can be requested
+with `MANGROVE_UI_ARTIFACT_DIR`.
+
+Wallet creation, import, backup display and confirmation still require the
+existing human confirmations and authenticated human endpoint. Their waits run
+in a background thread, with duplicate actions disabled. Hiding the window
+invalidates pending private displays, including after reopening. Uncertain
+operations are not automatically retried.
+
+History polling reads status only. The existing custody reconciliation worker
+sends enrolled audit events. It releases the dispatch lock only around the
+bounded network send; database access and signed acknowledgment validation stay
+serialized. Changed outbox records cannot be overwritten by an older delivery.
+
+Run synthetic checks on macOS with the supported Tk-enabled Python:
+
+```bash
+MANGROVE_NATIVE_UI_TEST=1 PYTHONPATH=server /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 -m unittest discover -s server/tests/native -p 'test_*.py'
+```

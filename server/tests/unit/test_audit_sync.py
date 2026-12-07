@@ -135,3 +135,55 @@ def test_corrupted_outbox_never_sends_unknown_secret_field(audit):
     assert result['counts'] == {'needs_review': 1}
     assert result['issues'][0]['error_code'] == 'invalid_local_event'
     assert captured == []
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_network_delivery_releases_dispatch_lock_and_reacquires_for_record(audit, monkeypatch, failure):
+    import threading
+    store, captured = audit
+    store.enqueue(event())
+    lock = threading.Lock()
+    original = receipt_transport.post_json
+    def delayed(url, envelope, **kwargs):
+        assert lock.acquire(timeout=0.1), 'Network delivery must not hold the custody lock'
+        try:
+            if failure:
+                raise httpx.ConnectError('synthetic network failure')
+            return original(url, envelope, **kwargs)
+        finally:
+            lock.release()
+    monkeypatch.setattr(receipt_transport, 'post_json', delayed)
+    with lock:
+        result = store.sync_pending(limit=1, dispatch_lock=lock)
+        assert lock.locked()
+    assert result['counts'] == ({'pending': 1} if failure else {'synced': 1})
+
+
+def test_outbox_change_during_network_wait_is_not_overwritten(audit, monkeypatch):
+    import threading
+    store, _ = audit
+    store.enqueue(event())
+    lock = threading.Lock()
+    original = receipt_transport.post_json
+    def concurrent_change(url, envelope, **kwargs):
+        with lock:
+            store.db.execute("UPDATE custody_audit_outbox SET state='needs_review',error_code='conflict'")
+            store.db.commit()
+        return original(url, envelope, **kwargs)
+    monkeypatch.setattr(receipt_transport, 'post_json', concurrent_change)
+    with lock:
+        store.sync_pending(limit=1, dispatch_lock=lock)
+    assert store.status()['counts'] == {'needs_review': 1}
+    assert store.status()['issues'][0]['error_code'] == 'conflict'
+
+
+def test_human_audit_poll_only_reads_status(audit, monkeypatch):
+    from src.custody.human_channel import HumanBroker
+    from types import SimpleNamespace
+    store, captured = audit
+    store.enqueue(event())
+    broker = object.__new__(HumanBroker)
+    broker.broker = SimpleNamespace(settings={})
+    monkeypatch.setattr(broker, '_audit', lambda: store)
+    assert broker.audit_poll()['counts'] == {'pending': 1}
+    assert captured == []
