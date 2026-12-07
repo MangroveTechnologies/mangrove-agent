@@ -1021,6 +1021,8 @@ def open_screen(controller):
         render_dashboard()
         tabs.select(dashboard)
 
+    ttk.Button(heading, text='Wallet overview', command=show_dashboard).pack(side='right', padx=(0, 8))
+
     def wallet_options():
         chain = (guide['snapshot'] or {}).get('chain_id')
         labels = [item.address + ' - ' + item.network + (' - backup required' if not item.backup_confirmed_at else '')

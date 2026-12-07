@@ -40,6 +40,9 @@ The independent human approval window has four setup tabs:
 Completed tabs can be revisited before authorization. Wallet creation/import and
 backup management are reached from Wallet. Approval-history recovery is in the
 Activity menu rather than the primary setup actions.
+The header's **Wallet overview** button is available from every setup step, even
+before setup is complete. Opening it does not approve or submit anything. Use
+**Manage wallet & limits** to return to setup.
 Approval status is monitored quietly; unchanged results do not redraw the screen
 or reset its scroll position. Balance refresh preserves entered amounts. Chain
 checks required for an actual approval remain enforced independently.
