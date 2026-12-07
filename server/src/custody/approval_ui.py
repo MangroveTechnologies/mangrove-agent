@@ -1005,19 +1005,28 @@ def open_screen(controller):
             return
         dialog = tk.Toplevel(root)
         dialog.title('Import a wallet - private human input')
+        dialog.configure(background=style.lookup('TFrame', 'background'))
+        dialog.minsize(620, 300)
         dialog.transient(root)
         dialog.grab_set()
-        ttk.Label(dialog, text='Network: ' + target_network + '\nEnter the wallet secret here only. Never paste it into chat.', padding=12).pack()
-        entry = ttk.Entry(dialog, show='*', width=48, exportselection=False)
-        entry.pack(padx=12, pady=8, fill='x')
+        body = ttk.Frame(dialog, padding=24)
+        body.pack(fill='both', expand=True)
+        ttk.Label(body, text='Import wallet', style='CardTitle.TLabel', background=style.lookup('TFrame', 'background')).pack(anchor='w')
+        ttk.Label(body, text=target_network, style='Muted.TLabel').pack(anchor='w', pady=(6, 16))
+        ttk.Label(body, text='Recovery phrase or private key').pack(anchor='w')
+        secret_row = ttk.Frame(body)
+        secret_row.pack(fill='x', pady=(6, 8))
+        entry = ttk.Entry(secret_row, show='*', width=48, exportselection=False)
+        entry.pack(side='left', fill='x', expand=True)
         def toggle_import():
             hidden = bool(entry.cget('show'))
             entry.configure(show='' if hidden else '*')
             reveal_import.configure(text='Hide' if hidden else 'Show')
-        reveal_import = ttk.Button(dialog, text='Show', command=toggle_import)
-        reveal_import.pack(padx=12, anchor='e')
+        reveal_import = ttk.Button(secret_row, text='Show', width=6, command=toggle_import)
+        reveal_import.pack(side='right', padx=(8, 0))
+        ttk.Label(body, text='Enter it here only. Never paste it into chat.', style='Muted.TLabel').pack(anchor='w')
         backed_up = tk.BooleanVar(value=False)
-        ttk.Checkbutton(dialog, text='I have saved this wallet secret securely outside the agent.', variable=backed_up).pack(padx=12, pady=8)
+        ttk.Checkbutton(body, text='I have saved a secure backup outside the agent.', variable=backed_up).pack(anchor='w', pady=(18, 16))
         def close_import():
             entry.delete(0, 'end')
             dialog.destroy()
@@ -1025,7 +1034,8 @@ def open_screen(controller):
         private_closers.append(close_import)
         dialog.protocol('WM_DELETE_WINDOW', close_import)
         dialog.bind('<Escape>', lambda _event: close_import())
-        ttk.Button(dialog, text='Cancel', command=close_import).pack(side='bottom', pady=8)
+        actions = ttk.Frame(body)
+        actions.pack(fill='x', pady=(8, 0))
 
         def submit():
             if not backed_up.get() or not messagebox.askyesno('Approve import', 'Import this wallet on ' + target_network + '?\nNo spending permission is granted.', parent=dialog):
@@ -1037,7 +1047,13 @@ def open_screen(controller):
                 return address, controller.list_wallets()
             wallet_task(import_secret, wallet_updated)
             del secret
-        ttk.Button(dialog, text='Import wallet', command=submit).pack(pady=12)
+        import_button = ttk.Button(actions, text='Import wallet', style='Primary.TButton', command=submit, state='disabled')
+        import_button.pack(side='right')
+        ttk.Button(actions, text='Cancel', command=close_import).pack(side='right', padx=(0, 8))
+        def import_ready(*_):
+            import_button.configure(state='normal' if backed_up.get() and entry.get().strip() else 'disabled')
+        backed_up.trace_add('write', import_ready)
+        entry.bind('<KeyRelease>', import_ready)
         entry.focus_set()
 
     def backup_wallet():
@@ -1148,7 +1164,8 @@ def open_screen(controller):
     wallet_choice = tk.StringVar()
     total_choice = tk.StringVar(value='10')
     funding_choice = tk.StringVar(value='0')
-    wallet_picker = ttk.Combobox(form, textvariable=wallet_choice, state='readonly', width=48)
+    from src.custody.wallet_picker import WalletPicker
+    wallet_picker = WalletPicker(form, textvariable=wallet_choice, width=48)
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
     manage_button = ttk.Button(form, text='Manage wallets', command=lambda: tabs.select(wallet_tab))
@@ -1312,7 +1329,8 @@ def open_screen(controller):
     dash_identity.columnconfigure(0, weight=1)
     wallet_identity = tk.StringVar()
     wallet_progress = tk.StringVar()
-    ttk.Label(dash_identity, textvariable=wallet_identity).grid(row=0, column=0, sticky='w')
+    overview_picker = WalletPicker(dash_identity, textvariable=wallet_choice, width=48)
+    overview_picker.grid(row=0, column=0, sticky='ew')
     wallet_status_box = ttk.Frame(dash_identity, style='Card.TFrame', padding=12)
     wallet_status_box.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 0))
     ttk.Label(wallet_status_box, textvariable=wallet_progress, style='CardMuted.TLabel', wraplength=760).pack(anchor='w')
@@ -1362,13 +1380,16 @@ def open_screen(controller):
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
         plan = snapshot.get('plan') or {}
         has_wallet = bool(snapshot.get('selected_wallet'))
-        for widget in (dash_metrics, dashboard_summary, dash_identity):
+        for widget in (dash_metrics, dashboard_summary):
             widget.grid() if has_wallet else widget.grid_remove()
+        dash_identity.grid() if has_wallet or wallet_cache else dash_identity.grid_remove()
+        wallet_status_box.grid() if has_wallet else wallet_status_box.grid_remove()
+        dashboard_refresh.configure(state='normal' if has_wallet and not guide['busy'] else 'disabled')
         if not has_wallet:
             dashboard_settings.pack_forget()
-            empty_overview.grid()
+            empty_overview.grid(row=2, rowspan=2) if wallet_cache else empty_overview.grid(row=1, rowspan=3)
             empty_title.set('Loading wallets…' if not wallets_loaded[0] else 'No wallets yet' if not wallet_cache else 'Choose your payment wallet')
-            empty_description.set('' if not wallets_loaded[0] else 'Create a wallet or import one to get started.' if not wallet_cache else 'Select a wallet in Wallet & limits to see its balances.')
+            empty_description.set('' if not wallets_loaded[0] else 'Create a wallet or import one to get started.' if not wallet_cache else 'Select a wallet above to see its balances and limits.')
             empty_manage.configure(state='normal' if wallets_loaded[0] else 'disabled',
                                    text='Manage wallets' if not wallet_cache else 'Select wallet',
                                    command=(lambda: tabs.select(wallet_tab)) if not wallet_cache else manage_settings)
@@ -1427,12 +1448,12 @@ def open_screen(controller):
         labels = [item.address + ' - ' + item.network + (' - backup required' if not item.backup_confirmed_at else '')
                   for item in wallet_cache if getattr(item, 'chain', 'evm') == 'evm'
                   and (chain is None or getattr(item, 'chain_id', chain) == chain)]
-        wallet_picker.configure(values=labels, state='readonly' if labels else 'disabled')
+        enabled = bool(labels) and not guide['busy'] and not request_locked((guide['snapshot'] or {}).get('plan'))
+        for picker in (wallet_picker, overview_picker):
+            picker.configure(values=labels, state='normal' if enabled else 'disabled')
         selected = (guide['snapshot'] or {}).get('selected_wallet')
-        current = wallet_choice.get().split(' - ', 1)[0]
-        address = current if any(label.startswith(current + ' - ') for label in labels) else selected
-        match = next((label for label in labels if label.startswith(str(address) + ' - ')), None)
-        wallet_choice.set(match or (labels[0] if len(labels) == 1 else 'Select a wallet' if labels else 'No wallets yet — create or import one'))
+        match = next((label for label in labels if label.split(' - ', 1)[0].lower() == str(selected).lower()), None)
+        wallet_choice.set(match or ('Select a wallet' if labels else 'No wallets yet — create or import one'))
     wallet_refresh_hooks.append(wallet_options)
 
     def action(label, callback, enabled=True):
@@ -1462,6 +1483,7 @@ def open_screen(controller):
             return
         guide['busy'] = True
         guide['generation'] += 1
+        wallet_options()
         status.set(label)
         render_guide()
         progress_indicator.grid(row=0, column=1, sticky='w', padx=8)
@@ -1511,7 +1533,7 @@ def open_screen(controller):
 
     def choose_wallet():
         address = wallet_choice.get().split(' - ', 1)[0]
-        item = next((item for item in wallet_cache if item.address == address), None)
+        item = next((item for item in wallet_cache if item.address.lower() == address.lower()), None)
         if not item:
             status.set('Choose a wallet, or create/import one first.')
             return
@@ -1522,6 +1544,22 @@ def open_screen(controller):
             return
         task(lambda: controller.guided_select(address), lambda result: apply_snapshot(result, 'allowance'),
              'Selecting this wallet for the payment guide. No payment is authorized.')
+
+    def wallet_selected(_event):
+        address = wallet_choice.get().split(' - ', 1)[0]
+        snapshot = guide['snapshot'] or {}
+        if guide['busy'] or request_locked(snapshot.get('plan')):
+            wallet_options()
+            return
+        if str(snapshot.get('selected_wallet')).lower() == address.lower():
+            return
+        if not any(item.address.lower() == address.lower() for item in wallet_cache):
+            wallet_options()
+            return
+        # Both screens use custody's durable selection. Existing permission is
+        # never transferred to a different wallet and balance is invalidated.
+        task(lambda: controller.guided_select(address), lambda result: apply_snapshot(result, 'wallet'),
+             'Selecting wallet. No spending or deposit is approved.')
 
     def choose_allowance():
         try:
@@ -1881,10 +1919,11 @@ def open_screen(controller):
                                        state='disabled' if guide['busy'] else 'normal')
             alternate_button.grid()
         if guide['busy'] or locked:
-            for widget in (wallet_picker, amount_entry):
+            for widget in (wallet_picker, overview_picker, amount_entry):
                 widget.configure(state='disabled')
         else:
             wallet_picker.configure(state='readonly' if wallet_picker.cget('values') else 'disabled')
+            overview_picker.configure(state='normal' if overview_picker.cget('values') else 'disabled')
             amount_entry.configure(state='normal')
 
     def allowance_edited(*_args):
@@ -1892,7 +1931,8 @@ def open_screen(controller):
             render_guide()
     total_choice.trace_add('write', allowance_edited)
 
-    wallet_picker.bind('<<ComboboxSelected>>', lambda _event: render_guide())
+    wallet_picker.bind('<<WalletSelected>>', wallet_selected)
+    overview_picker.bind('<<WalletSelected>>', wallet_selected)
     def change_step(_event):
         selected = steps.select()
         target = next((key for key, page in step_pages.items() if str(page) == selected), None)

@@ -59,6 +59,10 @@ def install(root):
     style.configure('TRadiobutton', background=c['bg'], foreground=c['ink'], padding=(0, 6))
     style.map('TRadiobutton', background=[('active', c['bg'])], indicatorbackground=[('selected', c['accent'])])
     style.configure('TCheckbutton', background=c['bg'], foreground=c['ink'], padding=6)
+    style.map('TCheckbutton', background=[('active', c['bg']), ('disabled', c['bg'])],
+              foreground=[('disabled', c['muted']), ('active', c['ink'])],
+              indicatorbackground=[('selected', c['accent']), ('active', c['surface']), ('!selected', c['surface'])],
+              indicatorforeground=[('selected', c['on_accent'])])
     style.configure('TSeparator', background=c['line'])
     rounded_elements(root, style)
     return style
@@ -113,7 +117,8 @@ def rounded_elements(root, style):
         style.element_create(name,'image',normal,*states,border=9,sticky='nsew')
     for name,fill,border in [('TButton',c['surface'],c['line']),('Primary.TButton',c['accent'],c['accent']),
                              ('Nav.TButton',c['surface'],c['line']),('Selected.Nav.TButton',c['selected'],None),
-                             ('Link.TButton',c['bg'],None),('CardHelp.TButton',c['surface'],None),('Action.TButton',c['surface'],c['line'])]:
+                             ('Link.TButton',c['bg'],None),('CardHelp.TButton',c['surface'],None),('Action.TButton',c['surface'],c['line']),
+                             ('WalletPicker.TButton',c['surface'],c['line'])]:
         element_name='Mangrove.'+name
         element(element_name,fill,border,True)
         # The image owns state colors; the rectangular widget background must
@@ -130,6 +135,12 @@ def rounded_elements(root, style):
     style.layout('WalletShell.TNotebook',[('Mangrove.shell',{'sticky':'nsew'})])
     style.layout('Treeview',[('Mangrove.card',{'sticky':'nsew','children':[('Treeview.padding',{'sticky':'nsew','children':[('Treeview.treearea',{'sticky':'nsew'})]})]})])
     style.configure('Action.TButton',anchor='w',padding=(12,6))
+    style.configure('WalletPicker.TButton',anchor='w',padding=(14,10))
+    style.layout('WalletPicker.TButton', [('Mangrove.WalletPicker.TButton', {'sticky':'nsew', 'children':[
+        ('Button.padding', {'sticky':'nsew', 'children':[
+            ('Combobox.downarrow', {'side':'right', 'sticky':'e'}),
+            ('Button.label', {'side':'left', 'sticky':'w'})]})]})])
+    style.configure('WalletPicker.TButton', arrowcolor=c['accent'], arrowsize=16)
     # Keep the native field element: Tk uses it to render editable/readonly
     # text. Replacing it with an image produces a blank field on macOS.
     for name in ('TEntry', 'TCombobox'):

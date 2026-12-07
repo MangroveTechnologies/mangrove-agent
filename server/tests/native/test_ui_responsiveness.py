@@ -3,6 +3,7 @@ import os
 import time
 import threading
 import unittest
+from src.custody.wallet_picker import WalletPicker
 from unittest.mock import patch
 
 from test_approval_layout import SyntheticGuide
@@ -55,7 +56,7 @@ class ResponsivenessTests(unittest.TestCase):
             ticks.append(time.monotonic())
             root.after(20, tick)
         def check():
-            pump(lambda: any(isinstance(w, ttk.Combobox) and w.get() for w in children(root)))
+            pump(lambda: any(isinstance(w, WalletPicker) and w.get() for w in children(root)))
             self.assertFalse(audit_finished.is_set(), 'Wallet must display before slow history status returns')
             if operation is None:
                 return

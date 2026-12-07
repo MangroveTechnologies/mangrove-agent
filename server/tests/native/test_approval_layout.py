@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from src.custody.wallet_picker import WalletPicker
 from types import SimpleNamespace
 
 
@@ -199,9 +200,9 @@ class ApprovalLayoutTests(unittest.TestCase):
             geometry('wallet')
             next_button = button('Continue to allowance')
             self.assertLess(next_button.winfo_rooty() - root.winfo_rooty(), 680, 'Wallet action must follow content, not the window bottom')
-            picker = next(w for w in children(root) if isinstance(w, ttk.Combobox) and w.winfo_ismapped())
+            picker = next(w for w in children(root) if isinstance(w, WalletPicker) and w.winfo_ismapped())
             self.assertTrue(picker.get())
-            self.assertIn('Combobox.field', str(ttk.Style(root).layout('TCombobox')))
+            self.assertIn('Button.label', str(ttk.Style(root).layout('WalletPicker.TButton')))
             before = list(controller.calls)
             click('Wallet overview')
             pump(lambda: button('Manage wallet & limits') is not None)
@@ -301,7 +302,9 @@ class ApprovalLayoutTests(unittest.TestCase):
                 shown = '\n'.join(str(root.getvar(w.cget('textvariable'))) for w in children(root)
                                   if isinstance(w, ttk.Label) and w.winfo_ismapped() and w.cget('textvariable'))
                 self.assertIn('Pending ·', shown)
-                self.assertIn(controller.snapshot['selected_wallet'], shown)
+                pending_picker = next(w for w in children(root) if isinstance(w, WalletPicker) and w.winfo_ismapped())
+                self.assertIn(controller.snapshot['selected_wallet'], pending_picker.get())
+                self.assertTrue(pending_picker.instate(['disabled']))
                 self.assertIsNone(button('Go to wallet overview'))
                 plans_before = len([call for call in controller.calls if call[0] == 'plan'])
                 click('Wallet overview')
@@ -354,7 +357,7 @@ class ApprovalLayoutTests(unittest.TestCase):
             notebook.select(notebook.tabs()[0])
             root.update()
             geometry('wallet management')
-            self.assertFalse(any(isinstance(w, ttk.Combobox) and w.winfo_ismapped() for w in children(root)))
+            self.assertFalse(any(isinstance(w, WalletPicker) and w.winfo_ismapped() for w in children(root)))
             wallet_tree = next(w for w in children(root) if isinstance(w, ttk.Treeview) and w.winfo_ismapped())
             self.assertEqual(int(wallet_tree.cget('height')), 1)
             self.assertEqual(button('Create wallet').cget('style'), 'Action.TButton')
@@ -512,7 +515,7 @@ class ApprovalLayoutTests(unittest.TestCase):
                 capture('empty-manage-wallets')
                 button('Wallet & limits').invoke()
                 root.update_idletasks()
-                picker = next(w for w in children(root) if isinstance(w, ttk.Combobox) and w.winfo_ismapped())
+                picker = next(w for w in children(root) if isinstance(w, WalletPicker) and w.winfo_ismapped())
                 self.assertIn('No wallets yet', picker.get())
                 self.assertTrue(picker.instate(['disabled']))
                 self.assertTrue(button('Continue to allowance').instate(['disabled']))
