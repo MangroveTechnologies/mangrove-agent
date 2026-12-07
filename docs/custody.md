@@ -229,6 +229,13 @@ with automatic read-only verification every two seconds; no completion answer
 is required. It checks the requested installed revision, custody service and
 running approval app before finishing. Ctrl-C stops waiting without cancelling
 the independent installation, and an unverified wait times out after 30 minutes.
+A rerun automatically removes a verified dead setup owner's lock. It can also
+stop an orphaned, unprivileged setup waiter when the exact checkout, user,
+process start time and helper command match and no administrator setup window
+is running. It never signals an agent server, Claude, custody service, another
+checkout, or an active installation. Unverifiable or actively working sessions
+remain locked with a specific message; there is no process-name-wide kill.
+
 The original setup never requests administrator
 credentials or elevates. Wallet decisions continue in the independent approval
 window after the restricted agent starts.

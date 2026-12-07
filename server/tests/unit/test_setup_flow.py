@@ -336,7 +336,7 @@ def checkout(tmp_path):
     (repo / 'scripts').mkdir(parents=True)
     (repo / 'server/src/config').mkdir(parents=True)
     (repo / '.claude').mkdir()
-    for name in ['setup.sh', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
+    for name in ['setup.sh', 'setup_lock.py', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
                  'agent_context.py', 'local_mcp_bridge.py']:
         shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
     # Shell orchestration never opens real administrator windows. The handoff
