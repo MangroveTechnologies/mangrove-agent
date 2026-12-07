@@ -947,3 +947,83 @@ def test_existing_home_is_never_adopted_or_replaced(guide, monkeypatch, tmp_path
     assert target.is_dir()
     if kind == 'file':
         assert home.read_text() == 'preserve'
+
+
+@pytest.fixture
+def managed_offer(guide, monkeypatch):
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.os, 'getuid', lambda: 501)
+    settings = {'agent_uid': 502, 'custody_uid': 503, 'human_uid': 501,
+                'socket_path': str(guide.INSTALL / 'run/agent.sock')}
+    cfg = {'MANGROVE_ACCESS_MODE': 'x402', 'CUSTODY_SOCKET': settings['socket_path'], 'CUSTODY_UID': 503}
+    guide.POLICY.parent.mkdir()
+    guide.POLICY.write_text(json.dumps(settings))
+    monkeypatch.setattr(guide, 'owned', lambda *args: None)
+    monkeypatch.setattr(guide, 'protected_record', Mock(return_value={'human_uid': 501}))
+    connector = Mock()
+    support = SimpleNamespace(read_config=lambda _: cfg)
+    monkeypatch.setattr(guide, 'module', lambda name, path: support if name == 'bootstrap_setup' else connector)
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='reviewed-revision\n')
+    monkeypatch.setattr(guide, 'wait_for_installation', Mock())
+    return cfg, settings, connector
+
+
+@pytest.mark.parametrize('consent', ['y', 'n'])
+def test_managed_socket_enters_normal_setup_handoff_only_after_consent(guide, managed_offer, monkeypatch, consent):
+    cfg, settings, connector = managed_offer
+    before = dict(cfg)
+    monkeypatch.setattr('builtins.input', lambda _: consent)
+    assert guide.offer() == (20 if consent == 'y' else 0)
+    assert cfg == before
+    connector.connect.assert_not_called()
+    guide.protected_record.assert_called_once_with(allow_pending=True)
+    if consent == 'y':
+        guide.run.assert_called_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
+        guide.wait_for_installation.assert_called_once_with('reviewed-revision')
+    else:
+        guide.run.assert_not_called()
+        guide.wait_for_installation.assert_not_called()
+
+
+def test_configured_managed_agent_reconnects_without_human_handoff(guide, managed_offer, monkeypatch):
+    cfg, settings, connector = managed_offer
+    monkeypatch.setattr(guide.os, 'getuid', lambda: 502)
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('Agent cannot authorize setup')))
+    assert guide.offer() == 0
+    connector.connect.assert_called_once_with(guide.POLICY, guide.ROOT / 'server/src/config/local-config.json')
+    guide.run.assert_not_called()
+    guide.protected_record.assert_not_called()
+
+
+@pytest.mark.parametrize('mismatch', ['socket', 'custody_uid', 'human_uid', 'record_uid', 'missing_policy'])
+def test_managed_mismatch_never_launches_or_rewrites_connection(guide, managed_offer, monkeypatch, mismatch):
+    cfg, settings, connector = managed_offer
+    if mismatch == 'socket':
+        settings['socket_path'] = '/other/agent.sock'
+    elif mismatch == 'custody_uid':
+        cfg['CUSTODY_UID'] = 999
+    elif mismatch == 'human_uid':
+        settings['human_uid'] = 999
+    elif mismatch == 'record_uid':
+        guide.protected_record.return_value = {'human_uid': 999}
+    guide.POLICY.write_text(json.dumps(settings))
+    if mismatch == 'missing_policy':
+        guide.POLICY.unlink()
+    before = dict(cfg)
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No approval prompt on mismatch')))
+    with pytest.raises(ValueError):
+        guide.offer()
+    assert cfg == before
+    connector.connect.assert_not_called()
+    guide.run.assert_not_called()
+
+
+def test_custom_socket_skips_managed_record_even_for_enrolled_human(guide, managed_offer, monkeypatch):
+    cfg, _, connector = managed_offer
+    cfg['CUSTODY_SOCKET'] = '/custom/service.sock'
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No custom service handoff')))
+    assert guide.offer() == 0
+    guide.protected_record.assert_not_called()
+    connector.connect.assert_not_called()
+    guide.run.assert_not_called()

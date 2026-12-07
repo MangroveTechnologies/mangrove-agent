@@ -161,16 +161,29 @@ def offer():
     cfg = support.read_config(ROOT / 'server/src/config/local-config.json')
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402':
         return 0
-    if cfg.get('CUSTODY_SOCKET'):
-        # A custom service always wins over the default installation shortcut.
+    configured_socket = cfg.get('CUSTODY_SOCKET')
+    managed_socket = str(INSTALL / 'run/agent.sock')
+    if configured_socket and configured_socket != managed_socket:
+        # Never inspect, replace or redirect a custom custody connection.
         return 0
+    if configured_socket and not POLICY.exists():
+        raise ValueError('The configured managed custody installation is missing. Existing configuration was preserved; administrator inspection is required.')
     if POLICY.exists():
         owned(POLICY, 0)
         settings = json.loads(POLICY.read_text())
+        if configured_socket and (settings.get('socket_path') != managed_socket
+                                  or (cfg.get('CUSTODY_UID') is not None
+                                      and cfg['CUSTODY_UID'] != settings.get('custody_uid'))):
+            raise ValueError('The configured custody endpoint does not match the protected installation. No connection was changed.')
         if settings.get('agent_uid') == os.getuid():
             connector = module('bootstrap_connector', ROOT / 'scripts/connect-custody.py')
             connector.connect(POLICY, ROOT / 'server/src/config/local-config.json')
             return 0
+        record = protected_record(allow_pending=True)
+        if (record.get('human_uid') != os.getuid()
+                or settings.get('human_uid') != os.getuid()):
+            raise ValueError('Run setup from the enrolled human desktop account to update or open the managed wallet app.')
+        print('Managed wallet installation detected. Setup will check its version and open wallet approvals.')
     print('\nWallet setup needs a separate administrator window.')
     print('It prepares the protected accounts and agent. Existing wallets and payment records are preserved.')
     if input('Open the guided setup in macOS Terminal? [y/N] ').strip().lower() not in {'y', 'yes'}:

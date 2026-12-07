@@ -72,6 +72,21 @@ backend, not a production onboarding requirement.
 
 ## Updating an existing guided macOS installation
 
+Use the normal interactive entry point from the enrolled human account:
+
+```bash
+./scripts/setup.sh
+```
+
+For x402 on macOS, setup recognizes the managed installation even when its
+`CUSTODY_SOCKET` is already configured. After consent it opens the independent
+Terminal to review any code update, starts the restricted agent, and opens or
+reveals the wallet app. No separate wallet-launch command is needed. The
+restricted account only reconnects to its existing service; it never opens the
+administrator handoff. Custom socket paths remain untouched, and a mismatched
+managed endpoint or enrolled identity requires inspection rather than replacement.
+Unattended setup and API-key/OAuth setup retain their existing behavior.
+
 Rerun normal interactive setup from a clean, committed checkout. When its
 revision differs from the protected installed version, the independent Terminal
 shows both revisions and the archive SHA-256 and asks the human to type
