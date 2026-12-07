@@ -9,9 +9,12 @@ path (`scripts/setup.sh`, `scripts/run-bare.sh`, `scripts/plugin-start-agent.sh`
 
 ## Current locked release
 
-The normal and custody installs pin published `mangroveai==2.8.1`, while
-`mangrovemarkets==1.1.1` is unchanged. MangroveAI SDK 2.8.1 surfaces the
-organization's `CALLER_LIMIT_REACHED` response immediately, preserving its
+The normal and custody installs pin published `mangroveai==2.9.0`, while
+`mangrovemarkets==1.1.1` is unchanged. MangroveAI SDK 2.9.0 adds
+`execution.paper_cost_quote`, which the agent calls before every simulated paper
+fill; see [paper execution costs](confirmed-execution.md#paper-execution-costs).
+It retains SDK 2.8.1's handling of the
+organization's `CALLER_LIMIT_REACHED` response, surfaced immediately with its
 `retry_after` value for the caller instead of sleeping and retrying until the
 daily allowance resets. Other retryable HTTP 429 responses keep their existing
 retry behavior. It retains SDK 2.8.0's Oracle

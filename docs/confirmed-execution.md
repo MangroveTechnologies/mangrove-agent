@@ -27,8 +27,12 @@ quotes are informative; they cannot substitute for this fresh request.
 The fresh `execution_cost_quote` carries fee and slippage rates, model identities
 and `basis: "reference_notional"`. Slippage moves price against the order and
 already includes the per-fill floor; `floor_topup_bps` is informational. The fee
-applies to the resulting fill notional. On-chain quotes use zero separate venue
-fee because DEX fees sit in the swap price. Booked entry spend is returned as
+applies to the resulting fill notional. The engine prices each fill with the
+execution venue's fee schedule and modeled slippage unless the strategy uses
+net reward policy and states its own `taker_fee_rate` or `execution_costs`; a
+gross strategy's stated fee and stored `slippage_pct` do not price the fill. The
+on-chain venue model charges zero separate venue fee because DEX fees sit in the
+swap price. The agent applies the returned rates as given. Booked entry spend is returned as
 `entry_cash_flow`; complete rolling volume is independent of the risk-close
 acknowledgment cursor. Cash and PnL use actual booked amounts exactly once.
 
@@ -47,9 +51,13 @@ fees. Fee rates are preserved and slippage covers any floor shortfall, with
 fee-on-fill arithmetic accounted for separately for buys and sells. Historical
 fills and stored settings are unchanged. LIVE receipts are unchanged.
 
-This path requires the SDK release containing `execution.paper_cost_quote` and
-the matching engine deployment. A source candidate does not establish either;
-the consumer pin must advance to that actual release before rollout.
+This path requires MangroveAI SDK 2.9.0 or later, which contains
+`execution.paper_cost_quote` and is the locked release, and MangroveAI API
+7.14.0 or later, which serves `POST /api/v1/execution/paper-cost-quote`. The
+venue pricing rule above is served from API 7.14.1. With an older installed SDK
+the quote request fails, so entries are refused and exits use the flagged
+fallback. `server/tests/integration/test_installed_sdk_paper_cost_quote.py` sends
+the installed SDK's real request to a loopback server and books its response.
 
 Paper opening capital is immutable after adoption. Paper risk, receipts and
 cash remain separate from LIVE history. A closed LIVE position does not poison
