@@ -279,6 +279,9 @@ def resolve_payer_wallet(wallet_address: str | None = None) -> str:
                 "cannot reach allocated funds."
             ),
         )
+    from src.custody import client as custody_client
+    if custody_client.configured():
+        custody_client.call('wallet_selection_check', {'wallet_address': _checksum(candidate)})
     return _checksum(candidate)
 
 

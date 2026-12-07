@@ -840,6 +840,9 @@ def claude_terminal():
         raise ValueError('Open Claude from the enrolled human desktop Terminal')
     launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
     owned(launcher, 0)
+    check = INSTALL / 'app/scripts/custody-claude-check.py'
+    owned(check, 0)
+    run(INSTALL / 'app/.venv/bin/python', '-I', check, '--config', POLICY)
     print('Continue in Claude under the restricted mangrove-agent account.')
     print('Enter that account’s password below. First use may require Claude sign-in.')
     run('/usr/bin/su', '-', AGENT, '-c', shlex.join([str(PYTHON), '-I', str(launcher), 'claude-session']))

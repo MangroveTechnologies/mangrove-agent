@@ -310,15 +310,32 @@ the background worker owns execution of already-approved operations.
 The separate Terminal must be controlled by the human, outside the coding
 client. Opening a window or checking a TTY cannot prove human independence, and
 this does not remove privileges from an already-running desktop coding client.
-After reviewing wallet setup, choose **Continue in Claude**. It appears when
-permissions are ready or the separately approved deposit is queued. **Open Claude**
-is also available in Wallet overview. The installed desktop opens Terminal,
+After reviewing wallet setup, choose **Continue in Claude**, or **Open Claude**
+in Wallet overview. Both stay disabled until custody verifies setup and the agent
+acknowledges the selected wallet. The app displays **Wallet setup required**,
+**Switching wallet**, or **Waiting for agent**, then **Using wallet ADDRESS**.
+The installed desktop rechecks that selection before opening Terminal,
 asks for the `mangrove-agent` account password, starts the restricted agent, and
 runs the existing constrained `chat.sh` launcher. Claude uses that account's own
 sign-in; the first launch may require login. Claude Code must be installed and
 available to that account. A failed launch stays in Terminal with a diagnostic;
 it never falls back to running Claude as the desktop user. The button does not
 approve spending, submit a deposit, or expose custody secrets.
+
+Wallet selection is shared across the agent, including already-open Claude
+sessions; it is not a separate wallet per chat. Each new paid request checks the
+selected wallet, and custody checks again before producing a new payment
+signature. Exact signed-request recovery keeps its original evidence and replay
+checks. A switch does not transfer allowances or release existing holds.
+
+An authenticated local notification wakes selection synchronization immediately.
+The agent also checks on startup/reconnect and uses a 60-second fallback job.
+The local notification wait is bounded at 30 seconds; pending selections get up
+to 15 faster retries. Acknowledgments expire after 90 seconds, bind the selection
+version and protected policy, and are discarded on custody restart. These local
+checks do not change the chain-finality polling interval. Update custody and the
+restricted agent together through the protected updater; old clients cannot
+acknowledge the new launch/signing gate.
 
 Run the coding client under the restricted account using its own sign-in.
 The installer no longer leaves a coding shell open. Open a separate restricted

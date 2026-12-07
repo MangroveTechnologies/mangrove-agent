@@ -495,3 +495,58 @@ def test_uncertain_standalone_checks_original_receipt_without_resubmission(guide
     recover.assert_not_called()
     bridge.progress()
     assert observe.call_count == 1  # Failed/stale UI polls cannot become busy RPC polling.
+
+
+def test_existing_approved_wallet_switch_mirrors_before_ack_without_new_plan(guided):
+    snapshot, _, config, report, prepare, submit = guided
+    snapshot['plan'] = None
+    snapshot['wallet_selection'] = {'token': 'new-version', 'wallet': ADDRESS, 'state': 'switching'}
+    def ack(operation, arguments):
+        assert operation == 'wallet_selection_ack'
+        assert json.loads(config.read_text())['X402_PAYER_WALLET'] == ADDRESS
+        assert bridge.app_config.X402_PAYER_WALLET == ADDRESS
+        assert arguments == {'token': 'new-version', 'wallet_address': ADDRESS}
+        return {'state': 'ready'}
+    report.side_effect = ack
+    assert bridge._mirror(snapshot)
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_stale_ack_does_not_convert_original_deposit_to_failure(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['wallet_selection'] = {'token': 'old-version', 'wallet': ADDRESS, 'state': 'switching'}
+    report.side_effect = bridge.client.CustodyRefused('selection changed')
+    result = bridge.progress()
+    assert result['bridge_error'] == 'wallet_selection_pending'
+    assert report.call_count == 1
+    assert report.call_args.args[0] == 'wallet_selection_ack'
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_selection_watch_bounds_fast_retries_and_slows_after_ack(monkeypatch):
+    monkeypatch.setattr(bridge, '_SELECTION_RETRY', {'token': None, 'attempts': 0, 'failures': 0, 'after': 0.0})
+    monkeypatch.setattr(bridge, '_background_tick', Mock())
+    current = {'token': 'a' * 64, 'state': 'switching'}
+    monkeypatch.setattr(bridge, 'status', lambda: {'wallet_selection': current})
+    call = Mock()
+    monkeypatch.setattr(bridge.client, 'call', call)
+    for _ in range(16):
+        bridge._selection_tick()
+    assert [c.args[1]['timeout'] for c in call.call_args_list] == [2] * 15 + [30]
+    current.update(token='b' * 64, state='ready')
+    bridge._selection_tick()
+    assert call.call_args.args[1]['timeout'] == 30
+
+
+def test_watch_reschedules_after_completion_and_stops_at_shutdown(monkeypatch):
+    scheduler = Mock(running=True)
+    monkeypatch.setattr(bridge, '_selection_tick', Mock())
+    bridge._selection_cycle(scheduler)
+    assert scheduler.add_job.call_args.args[1] == 'date'
+    assert scheduler.add_job.call_args.kwargs['replace_existing'] is True
+    scheduler.reset_mock()
+    scheduler.running = False
+    bridge._selection_cycle(scheduler)
+    scheduler.add_job.assert_not_called()

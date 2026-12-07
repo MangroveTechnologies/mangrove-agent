@@ -102,10 +102,11 @@ class RemoteApprovals:
     def require_role(self):
         self.client.require_role()
 
-    def open_claude(self):
+    def open_claude(self, token, wallet_address):
         self.require_role()
         if sys.platform != 'darwin':
             raise ValueError('The installed Claude Terminal handoff requires macOS')
+        self.client.call('wallet_launch_check', {'token': token, 'wallet_address': wallet_address})
         launcher = Path('/Library/MangroveCustody/client-template/scripts/custody-claude.command')
         check_ancestors(launcher.parent, allowed_owners={0})
         check_owned_path(launcher, owner=0)
@@ -121,6 +122,9 @@ class RemoteApprovals:
 
     def guided_balance(self):
         return self.client.call('guided_balance', {})
+
+    def guided_selection_retry(self, token):
+        return self.client.call('guided_selection_retry', {'token': token})
 
     def guided_new_channel(self, identifier, expected_wallet, expected_channel_salt, expected_service_origin):
         return self.client.call('guided_new_channel', {'identifier': identifier,

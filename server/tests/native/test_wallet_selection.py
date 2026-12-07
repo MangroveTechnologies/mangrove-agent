@@ -19,6 +19,13 @@ class WalletSelectionTests(unittest.TestCase):
         from src.custody.wallet_picker import WalletPicker
         root = tk.Tk()
         controller = SyntheticGuide()
+        controller.snapshot['wallet_selection'] = {'state': 'setup_required', 'wallet': controller.wallet.address, 'token': 'first'}
+        controller.open_claude = lambda token, wallet: controller.calls.append(('launch', token, wallet))
+        def retry(token):
+            self.assertEqual(token, controller.snapshot['wallet_selection']['token'])
+            controller.snapshot['wallet_selection'].update(state='switching', token='retry')
+            return controller.guided_status()
+        controller.guided_selection_retry = retry
         second = SimpleNamespace(address='0x' + 'ab' * 20, chain='evm', network='testnet', backup_confirmed_at='synthetic')
         controller.list_wallets = lambda: [controller.wallet, second]
         refuse = [False]
@@ -28,6 +35,7 @@ class WalletSelectionTests(unittest.TestCase):
                 raise ValueError('Synthetic selection refusal')
             controller.snapshot.update(selected_wallet=address.lower(), plan=None, balance=None)
             controller.snapshot['allocation'] = {'accounting_state': 'wallet_mismatch', 'actual_spent_micro_usd': None}
+            controller.snapshot['wallet_selection'] = {'state': 'switching', 'wallet': address.lower(), 'token': 'second'}
             return controller.guided_status()
         controller.guided_select = select
         def children(widget):
@@ -35,7 +43,7 @@ class WalletSelectionTests(unittest.TestCase):
                 yield child
                 yield from children(child)
         def pump(condition):
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 root.update()
                 if condition():
@@ -76,6 +84,7 @@ class WalletSelectionTests(unittest.TestCase):
             pump(lambda: any(isinstance(w, WalletPicker) and w.winfo_ismapped()
                             and controller.wallet.address in w.get() for w in children(root)))
             capture(root, 'overview-wallet-selector')
+            self.assertTrue(button('Open Claude').instate(['disabled']))
             choose(1)
             pump(lambda: second.address in picker().get() and not picker().instate(['disabled']))
             self.assertEqual(controller.snapshot['selected_wallet'], second.address)
@@ -86,6 +95,19 @@ class WalletSelectionTests(unittest.TestCase):
             self.assertIn('Select Refresh balance to check', displayed)
             self.assertFalse(any('Needs attention' in value for value in displayed))
             capture(root, 'wallet-switched-not-checked')
+            self.assertTrue(button('Open Claude').instate(['disabled']))
+            capture(root, 'wallet-switching')
+            controller.snapshot['wallet_selection']['state'] = 'sync_failed'
+            pump(lambda: any(isinstance(w, ttk.Button) and w.winfo_ismapped() and w.cget('text') == 'Retry wallet sync' for w in children(root)))
+            self.assertTrue(button('Open Claude').instate(['disabled']))
+            capture(root, 'wallet-sync-retry')
+            button('Retry wallet sync').invoke()
+            pump(lambda: not picker().instate(['disabled']))
+            controller.snapshot['wallet_selection']['state'] = 'ready'
+            pump(lambda: not button('Open Claude').instate(['disabled']))
+            capture(root, 'wallet-ready-for-claude')
+            button('Open Claude').invoke()
+            pump(lambda: ('launch', 'retry', second.address) in controller.calls and not button('Open Claude').instate(['disabled']))
             button('Wallet & limits').invoke()
             root.update()
             self.assertIn(second.address, picker().get())

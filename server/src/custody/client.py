@@ -39,12 +39,13 @@ def call(operation: str, arguments: dict):
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != expected_uid:
             raise ValueError
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(15)
+            timeout = 40 if operation == 'wallet_selection_wait' else 15
+            connection.settimeout(timeout)
             connection.connect(str(path))
             if peer_uid(connection) != expected_uid:
                 raise ValueError
             send(connection, {"operation": operation, "arguments": arguments})
-            result = receive(connection)
+            result = receive(connection, timeout_seconds=timeout)
     except (OSError, ValueError, TypeError):
         raise SigningError("The isolated custody service is unavailable or its OS identity could not be verified.") from None
     if result.get("ok") is not True:

@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,6 +27,11 @@ _LOCK = threading.Lock()
 _ACTIVE = {'funding_requested', 'funding_review', 'funding_queued', 'funding_submitting', 'funding_finalizing', 'ready'}
 _ACCOUNTING_RETRY = {'challenge': None, 'attempts': 0, 'after': 0.0}
 _FUNDING_OBSERVATION = {'deposit': None, 'after': 0.0}
+_SELECTION_RETRY = {'token': None, 'attempts': 0, 'failures': 0, 'after': 0.0}
+
+
+class SelectionSyncPending(Exception):
+    pass
 
 
 def _background_tick():
@@ -35,14 +41,53 @@ def _background_tick():
         logging.getLogger(__name__).warning('Guided wallet connection unavailable; original setup retained')
 
 
+def _selection_tick():
+    """Immediate authenticated wakeup, with bounded fast retries and fallback."""
+    if time.monotonic() < _SELECTION_RETRY['after']:
+        return
+    try:
+        _background_tick()
+        selection = status().get('wallet_selection') or {}
+        token = selection.get('token')
+        if not isinstance(token, str):
+            _SELECTION_RETRY['after'] = time.monotonic() + 60
+            return  # Old custody is handled by the slower compatibility check.
+        if token != _SELECTION_RETRY['token']:
+            _SELECTION_RETRY.update(token=token, attempts=0)
+        pending = selection.get('state') != 'ready' and _SELECTION_RETRY['attempts'] < 15
+        _SELECTION_RETRY['attempts'] += 1
+        client.call('wallet_selection_wait', {'token': token, 'timeout': 2 if pending else 30})
+        _SELECTION_RETRY.update(failures=0, after=0.0)
+        _background_tick()
+    except Exception:
+        # No busy loop after disconnect; the scheduled retry is bounded.
+        logging.getLogger(__name__).warning('Wallet selection sync unavailable; paid requests remain guarded')
+        failures = min(6, _SELECTION_RETRY['failures'] + 1)
+        _SELECTION_RETRY.update(failures=failures, after=time.monotonic() + min(60, 2 ** failures))
+
+
+def _selection_cycle(scheduler):
+    try:
+        _selection_tick()
+    finally:
+        if scheduler.running:
+            # Schedule after completion; a blocking watch must not produce
+            # recurring max-instances warnings or accumulate queued jobs.
+            scheduler.add_job(_selection_cycle, 'date', args=[scheduler], id='wallet-selection',
+                              run_date=datetime.now(timezone.utc) + timedelta(seconds=2),
+                              replace_existing=True, max_instances=1, coalesce=True)
+
+
 def start_background():
     """Memory-only worker: approved setup survives closing its installer terminal."""
     if getattr(app_config, 'MANGROVE_ACCESS_MODE', None) != 'x402' or not client.configured():
         return None
     from apscheduler.executors.pool import ThreadPoolExecutor
     from apscheduler.schedulers.background import BackgroundScheduler
-    scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(max_workers=1)})
-    scheduler.add_job(_background_tick, 'interval', seconds=3, max_instances=1, coalesce=True)
+    scheduler = BackgroundScheduler(executors={'default': ThreadPoolExecutor(max_workers=2)})
+    scheduler.add_job(_background_tick, 'interval', seconds=60, max_instances=1, coalesce=True)
+    scheduler.add_job(_selection_cycle, 'date', args=[scheduler], id='wallet-selection',
+                      run_date=datetime.now(timezone.utc), max_instances=1, coalesce=True)
     scheduler.start()
     return scheduler
 
@@ -123,24 +168,32 @@ def _mirror(snapshot):
         return False
     updates = {'X402_PAYER_WALLET': wallet}
     plan = snapshot.get('plan') or {}
-    active = plan.get('state') in _ACTIVE and readiness.get('payment_policy') in {'configured', 'limit_reached'}
+    selected_ready = bool(snapshot.get('wallet_selection')) and not plan
+    active = (plan.get('state') in _ACTIVE or selected_ready) and readiness.get('payment_policy') in {'configured', 'limit_reached'}
     if active:
-        if not _plan_channel_matches(snapshot):
+        if not selected_ready and not _plan_channel_matches(snapshot):
             return False
         limits = readiness.get('limits') or {}
         total = limits.get('lifetime_micro_usd')
         summary = plan.get('summary') or {}
-        if (type(total) is not int or total <= 0
-                or (plan.get('state') != 'ready' and total != summary.get('total_limit_micro_usd'))
-                or summary.get('wallet_address', '').lower() != wallet.lower()
-                or summary.get('chain_id') != snapshot.get('chain_id')
-                or summary.get('service_origin') != snapshot.get('service_origin')):
+        mismatched_plan = (not selected_ready and (
+            (plan.get('state') != 'ready' and total != summary.get('total_limit_micro_usd'))
+            or summary.get('wallet_address', '').lower() != wallet.lower()
+            or summary.get('chain_id') != snapshot.get('chain_id')
+            or summary.get('service_origin') != snapshot.get('service_origin')))
+        if type(total) is not int or total <= 0 or mismatched_plan:
             return False
         schemes = readiness.get('payment_schemes')
         if not isinstance(schemes, list) or 'batch' not in schemes:
             return False
         updates.update(X402_SPEND_CAP_USD=total / 1_000_000, X402_BATCH_ENABLED=True)
     _save_public(updates)
+    selection = snapshot.get('wallet_selection')
+    if active and selection and readiness.get('payment_policy') == 'configured':
+        try:
+            client.call('wallet_selection_ack', {'token': selection['token'], 'wallet_address': wallet})
+        except Exception as error:
+            raise SelectionSyncPending() from error
     return active
 
 
@@ -317,6 +370,9 @@ def _progress_locked():
                     details['transaction'] = result['transaction']
                 _report(plan, phase, **details)
         return status()
+    except SelectionSyncPending:
+        # Selection races/disconnects are not evidence of a funding failure.
+        return {**snapshot, 'bridge_state': 'waiting', 'bridge_error': 'wallet_selection_pending'}
     except Exception as error:  # noqa: BLE001 -- uncertain operations retain original custody/deposit identities
         if failure_code == 'DEPOSIT_REVIEW_UNAVAILABLE':
             if isinstance(error, client.CustodyRefused):

@@ -59,7 +59,30 @@ def wallet_setup_status(snapshot):
         return 'Needs attention · Open Wallet & limits to review the original request.'
     if state == 'ready':
         return 'Setup complete · Paid tools remain subject to your allowance and available funds.'
+    selection = snapshot.get('wallet_selection') or {}
+    if selection.get('state') == 'ready':
+        return 'Spending permission active · Paid tools remain subject to your allowance and available funds.'
+    if selection.get('state') == 'switching':
+        return 'Switching wallet… Waiting for agent confirmation.'
+    if selection.get('state') == 'waiting_for_agent':
+        return 'Waiting for agent · Your selected wallet has not been confirmed.'
+    if selection.get('state') == 'sync_failed':
+        return 'Wallet switch not confirmed · Retry wallet sync.'
+    if selection.get('state') == 'setup_required':
+        return 'Wallet setup required · Open Wallet & limits.'
     return 'Not set up · Configure spending in Wallet & limits.'
+
+
+def wallet_launch_status(snapshot):
+    selection = (snapshot or {}).get('wallet_selection') or {}
+    state = selection.get('state')
+    wallet = (snapshot or {}).get('selected_wallet')
+    if state == 'ready' and wallet and selection.get('wallet') == wallet and selection.get('token'):
+        return True, 'Using wallet ' + wallet
+    return False, {'switching': 'Switching wallet…', 'waiting_for_agent': 'Waiting for agent',
+                   'sync_failed': 'Could not confirm wallet switch · Retry wallet sync',
+                   'setup_required': 'Wallet setup required · Open Wallet & limits'}.get(
+                       state, 'Waiting for wallet verification')
 
 
 def recovery_feedback(snapshot):
@@ -1389,8 +1412,23 @@ def open_screen(controller):
     ttk.Label(empty_overview, textvariable=empty_description, style='Muted.TLabel').grid(row=2, column=0, pady=(0, 18))
     empty_manage = ttk.Button(empty_overview, text='Manage wallets', style='Primary.TButton', command=lambda: tabs.select(wallet_tab))
     empty_manage.grid(row=3, column=0)
+    claude_button = None
+    selection_retry_button = None
+    launch_status = tk.StringVar()
     def render_dashboard():
         snapshot = guide['snapshot'] or {}
+        can_launch, launch_message = wallet_launch_status(snapshot)
+        if guide.get('connection_failed'):
+            can_launch, launch_message = False, 'Waiting for custody connection'
+        launch_status.set(launch_message)
+        if claude_button is not None:
+            claude_button.configure(state='normal' if can_launch and not guide['busy'] else 'disabled')
+        if selection_retry_button is not None:
+            if (snapshot.get('wallet_selection') or {}).get('state') == 'sync_failed':
+                selection_retry_button.pack(side='right', padx=8)
+                selection_retry_button.configure(state='disabled' if guide['busy'] else 'normal')
+            else:
+                selection_retry_button.pack_forget()
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
         plan = snapshot.get('plan') or {}
         has_wallet = bool(snapshot.get('selected_wallet'))
@@ -1451,13 +1489,27 @@ def open_screen(controller):
     overview_button.pack(side='right', padx=(0, 4))
 
     def open_claude():
+        snapshot = guide['snapshot'] or {}
+        if guide['busy'] or guide.get('connection_failed') or not wallet_launch_status(snapshot)[0]:
+            return
+        selection = snapshot['wallet_selection']
         def opened(_):
             render_guide()
             status.set('Continue in Terminal. Enter the restricted account password; sign in to Claude if prompted.')
-        task(controller.open_claude, opened, 'Opening restricted Claude Terminal…')
+        task(lambda: controller.open_claude(selection['token'], selection['wallet']), opened,
+             'Opening Claude with the selected wallet…')
 
     if callable(getattr(controller, 'open_claude', None)):
-        ttk.Button(dashboard, text='Open Claude', command=open_claude).grid(row=4, column=0, sticky='e', pady=8)
+        launch_row = ttk.Frame(dashboard)
+        launch_row.grid(row=4, column=0, sticky='ew', pady=8)
+        ttk.Label(launch_row, textvariable=launch_status, style='Muted.TLabel', wraplength=500).pack(side='left', fill='x', expand=True)
+        claude_button = ttk.Button(launch_row, text='Open Claude', command=open_claude, state='disabled')
+        claude_button.pack(side='right')
+        if callable(getattr(controller, 'guided_selection_retry', None)):
+            def retry_selection():
+                token = ((guide['snapshot'] or {}).get('wallet_selection') or {}).get('token')
+                task(lambda: controller.guided_selection_retry(token), apply_snapshot, 'Retrying wallet synchronization…')
+            selection_retry_button = ttk.Button(launch_row, text='Retry wallet sync', command=retry_selection)
 
     def wallet_options():
         chain = (guide['snapshot'] or {}).get('chain_id')
@@ -1501,6 +1553,7 @@ def open_screen(controller):
         guide['generation'] += 1
         wallet_options()
         status.set(label)
+        render_dashboard()
         render_guide()
         progress_indicator.grid(row=0, column=1, sticky='w', padx=8)
         progress_indicator.start(12)
@@ -1887,7 +1940,9 @@ def open_screen(controller):
                           + guided_review_summary(plan, include_next_steps=False)
                           + '\n\n' + allocation_summary(snapshot))
                 if callable(getattr(controller, 'open_claude', None)):
-                    action('Continue in Claude', open_claude)
+                    action('Continue in Claude', open_claude, enabled=wallet_launch_status(snapshot)[0] and not guide.get('connection_failed', False))
+                    if not wallet_launch_status(snapshot)[0]:
+                        status.set(wallet_launch_status(snapshot)[1])
                 else:
                     action('Go to wallet overview', show_dashboard)
                 back('Back to payment guide', lambda: set_stage('wallet'))
@@ -1899,7 +1954,9 @@ def open_screen(controller):
                 show_text(guide_details, text + '\n\n' + guided_review_summary(plan, include_next_steps=False)
                           + '\n\nYou can change wallets or request a new allowance later.')
                 if callable(getattr(controller, 'open_claude', None)):
-                    action('Continue in Claude', open_claude)
+                    action('Continue in Claude', open_claude, enabled=wallet_launch_status(snapshot)[0] and not guide.get('connection_failed', False))
+                    if not wallet_launch_status(snapshot)[0]:
+                        status.set(wallet_launch_status(snapshot)[1])
                 else:
                     action('Go to wallet overview', show_dashboard)
                 back('Manage payment settings', lambda: set_stage('wallet'))
@@ -1971,6 +2028,7 @@ def open_screen(controller):
     poll_outcomes = queue.Queue(maxsize=1)
     poll_running = [False]
     last_wallet_snapshot = [None]
+    selection_poll = {'token': None, 'attempts': 0}
 
     audit_gate = threading.Lock()
     audit_outcomes = queue.Queue(maxsize=1)
@@ -2032,8 +2090,12 @@ def open_screen(controller):
             return
         poll_running[0] = False
         if failed:
+            guide['connection_failed'] = True
+            render_dashboard()
             status.set('Custody connection unavailable. Existing approvals remain unchanged; reconnecting automatically.')
         elif generation == guide['generation'] and not guide['busy'] and not wallet_mutation_busy[0]:
+            guide['connection_failed'] = False
+            render_dashboard()
             wallet_state = [(item.address, item.backup_confirmed_at, item.network) for item in wallets]
             if wallet_state != last_wallet_snapshot[0]:
                 refresh_wallets(wallets)
@@ -2063,7 +2125,12 @@ def open_screen(controller):
                 newly_pending = visibility.observe(spending, escrow)
                 if newly_pending and guide['stage'] in {'wallet', 'ready'}:
                     review_next()
-        root.after(5000, poll)
+        selection = (guide['snapshot'] or {}).get('wallet_selection') or {}
+        if selection.get('token') != selection_poll['token']:
+            selection_poll.update(token=selection.get('token'), attempts=0)
+        fast = selection.get('state') in {'switching', 'waiting_for_agent'} and selection_poll['attempts'] < 15
+        selection_poll['attempts'] += 1
+        root.after(1000 if fast else 5000, poll)
 
     def complete_jobs():
         try:
@@ -2072,6 +2139,7 @@ def open_screen(controller):
             root.after(100, complete_jobs)
             return
         guide['busy'] = False
+        render_dashboard()
         progress_indicator.stop()
         progress_indicator.grid_remove()
         if error:

@@ -1,0 +1,83 @@
+"""Acknowledged public wallet selection; never grants spending permission.
+
+Called under custody's dispatch lock. Acknowledgments are process-local so a
+custody restart cannot reuse an old agent heartbeat. Selection versions survive
+A -> B -> A and bind wallet, channel, destination and current protected policy.
+"""
+import json
+import time
+
+from src.custody.policy import digest
+
+LEASE_SECONDS = 90
+
+
+def stored(policy):
+    if not policy.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guided_wallet_setup'").fetchone():
+        return {}
+    row = policy.db.execute('SELECT value FROM guided_wallet_setup WHERE id=1').fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def describe(policy, value, chain, origin):
+    from src.custody.readiness import inspect
+    wallet = value.get('selected_wallet')
+    token = digest({'version': value.get('selection_version', 'initial'), 'wallet': wallet,
+                    'channels': value.get('channel_selections'), 'chain': chain, 'origin': origin,
+                    'policy': policy.settings})
+    result = {'token': token, 'wallet': wallet, 'state': 'setup_required'}
+    if not wallet:
+        return result
+    ready = inspect(policy, wallet_address=wallet, chain_id=chain, origin=origin, batch=True)
+    if (ready.get('wallet') != 'backed_up' or ready.get('identity') != 'approved'
+            or ready.get('payment_policy') != 'configured'):
+        return result
+    ack = getattr(policy, '_wallet_selection_ack', {})
+    pending = getattr(policy, '_wallet_selection_pending', {})
+    if pending.get('token') != token:
+        pending = policy._wallet_selection_pending = {'token': token, 'since': time.monotonic()}
+    if ack.get('token') == token and ack.get('wallet') == wallet and time.monotonic() - ack.get('at', 0) < LEASE_SECONDS:
+        result['state'] = 'ready'
+    else:
+        result['state'] = 'switching' if value.get('heartbeat', 0) > time.time() - LEASE_SECONDS else 'waiting_for_agent'
+        if result['state'] == 'switching' and time.monotonic() - pending['since'] > 60:
+            result['state'] = 'sync_failed'
+    return result
+
+
+def current(policy):
+    # Avoid creating schema or committing inside Policy.sign's transaction.
+    value = stored(policy)
+    if not value.get('selected_wallet'):
+        return None
+    from src.config import app_config
+    from src.custody.spending_approvals import SpendingApprovals
+    chain = int(str(app_config.X402_NETWORK).split(':')[1])
+    origin = SpendingApprovals(policy)._destination()[0]
+    return describe(policy, value, chain, origin)
+
+
+def acknowledge(policy, *, token, wallet_address):
+    selected = current(policy)
+    if not selected or selected['token'] != token or selected['wallet'] != wallet_address:
+        raise ValueError('Wallet selection changed; synchronize the latest selection')
+    # Readiness is independently evaluated by custody, never accepted from agent.
+    if selected['state'] == 'setup_required':
+        raise ValueError('Wallet setup required')
+    policy._wallet_selection_ack = {'token': token, 'wallet': wallet_address, 'at': time.monotonic()}
+    return current(policy)
+
+
+def require_ready(policy, *, token=None, wallet_address=None):
+    selected = current(policy)
+    if (not selected or selected['state'] != 'ready'
+            or (token is not None and selected['token'] != token)
+            or (wallet_address is not None and selected['wallet'] != wallet_address.lower())):
+        raise ValueError('Selected wallet is not ready; complete setup and wait for agent acknowledgment')
+    return selected
+
+
+def require_new_payment(policy, wallet):
+    # Existing nonguided installations retain their original policy boundary.
+    if stored(policy).get('selected_wallet'):
+        require_ready(policy, wallet_address=wallet)

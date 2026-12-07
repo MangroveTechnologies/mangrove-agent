@@ -292,12 +292,14 @@ class GuidedSetup:
                 channel_id = chain_context(value['selected_wallet'], {**terms(self.policy), 'channel_salt': selected_salt})[2]
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass  # Optional display metadata cannot disable wallet setup.
+        from src.custody.wallet_selection import describe
         return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
+                'wallet_selection': describe(self.policy, value, chain, origin),
                 'channel_salt': selected_salt, 'channel_id': channel_id,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
                 'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
                 'accounting_refresh': value.get('accounting_refresh'),
-                'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 20}
+                'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 90}
 
     def select(self, wallet_address):
         runtime.require()
@@ -307,7 +309,19 @@ class GuidedSetup:
             return self.status()
         if value.get('plan') and value['plan']['state'] not in {'draft', 'ready'}:
             raise ValueError('Finish the existing setup before switching wallets')
-        value.update(selected_wallet=wallet.address.lower(), plan=None, balance=None, accounting_refresh=None)
+        value.update(selected_wallet=wallet.address.lower(), plan=None, balance=None, accounting_refresh=None,
+                     selection_version=str(uuid.uuid4()))
+        self._save(value)
+        return self.status()
+
+    def retry_selection(self, token):
+        runtime.require()
+        from src.custody.wallet_selection import current
+        selected = current(self.policy)
+        if not selected or selected['token'] != token:
+            raise ValueError('Selection changed; refresh before retrying')
+        value = self._load()
+        value['selection_version'] = str(uuid.uuid4())
         self._save(value)
         return self.status()
 

@@ -22,6 +22,13 @@ class Broker:
     def __init__(self, settings):
         self.settings = settings
         self.policy = Policy(settings.get("policy", {}), Path(settings["state_dir"]))
+        self.selection_changed = threading.Condition()
+        self.selection_generation = 0
+
+    def notify_selection(self):
+        with self.selection_changed:
+            self.selection_generation += 1
+            self.selection_changed.notify_all()
 
     def dispatch(self, request):
         from src.services import wallet_manager
@@ -29,6 +36,12 @@ class Broker:
         if set(request) != {"operation", "arguments"} or not isinstance(request["arguments"], dict):
             raise ValueError("Invalid custody request")
         operation, arguments = request["operation"], request["arguments"]
+        if operation == 'wallet_selection_ack':
+            from src.custody.wallet_selection import acknowledge
+            return acknowledge(self.policy, **arguments)
+        if operation == 'wallet_selection_check':
+            from src.custody.wallet_selection import require_ready
+            return require_ready(self.policy, **arguments)
         if operation == 'propose_escrow_review':
             from src.custody.action_requests import ActionRequests
             return ActionRequests(self.policy).propose_escrow(**arguments)
@@ -122,6 +135,27 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                 if peer_uid(connection) != agent_uid:
                     raise ValueError("Unauthorized custody peer")
                 request = receive(connection, timeout_seconds=READ_DEADLINE_SECONDS)
+                if request.get('operation') == 'wallet_selection_wait' and isinstance(broker, Broker):
+                    args = request.get('arguments')
+                    if (set(request) != {'operation', 'arguments'} or not isinstance(args, dict)
+                            or set(args) != {'token', 'timeout'} or not isinstance(args['token'], str)
+                            or len(args['token']) != 64 or type(args['timeout']) is not int
+                            or not 1 <= args['timeout'] <= 30):
+                        raise ValueError('Invalid selection watch')
+                    from src.custody.wallet_selection import current
+                    with broker.selection_changed:
+                        generation = broker.selection_generation
+                    with dispatch_lock:
+                        selected = current(broker.policy)
+                    if selected is None or selected['token'] == args['token']:
+                        # Never hold the signing/approval lock while waiting.
+                        with broker.selection_changed:
+                            broker.selection_changed.wait_for(lambda: broker.selection_generation != generation,
+                                                              timeout=args['timeout'])
+                    with dispatch_lock:
+                        result = current(broker.policy)
+                    send(connection, {'ok': True, 'result': result})
+                    return
                 with dispatch_lock:
                     result = broker.dispatch(request)
                 send(connection, {"ok": True, "result": result})

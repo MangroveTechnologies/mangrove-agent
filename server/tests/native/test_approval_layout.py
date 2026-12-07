@@ -556,7 +556,9 @@ class ApprovalLayoutTests(unittest.TestCase):
         factory, mainloop = tk.Tk, root.mainloop
         controller = SyntheticGuide()
         calls = []
-        def launch():
+        controller.snapshot['wallet_selection'] = {'state': 'ready', 'wallet': controller.wallet.address, 'token': 'synthetic'}
+        def launch(token, wallet):
+            self.assertEqual((token, wallet), ('synthetic', controller.wallet.address))
             time.sleep(0.4)
             calls.append('restricted handoff')
         controller.open_claude = launch
