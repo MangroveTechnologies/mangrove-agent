@@ -195,6 +195,18 @@ def setup_just_completed(previous, current):
                 and before.get('state') != 'ready' and after.get('state') == 'ready')
 
 
+def spending_limit_error(snapshot, proposed):
+    """Early guidance only; custody revalidates the latest ledger at review."""
+    limits = snapshot.get('limits') or {}
+    allocation = snapshot.get('allocation') or {}
+    amounts = [value for value in (limits.get('used_micro_usd'), allocation.get('committed_micro_usd'))
+               if type(value) is int and value >= 0]
+    minimum = max([1, *amounts])
+    if proposed < minimum:
+        return 'Set a total of at least ' + amount(minimum) + ' to cover existing spending and commitments.'
+    return ''
+
+
 def allowance_summary(snapshot, *, include_balances=True):
     limits = snapshot.get('limits') or {}
     numbers = [
@@ -1170,7 +1182,7 @@ def open_screen(controller):
     setup_toolbar = ttk.Frame(payments_tab, padding=(16, 8))
     setup_toolbar.grid(row=0, column=0, sticky='ew')
     step_buttons = {}
-    for key, label in [('wallet', '1 Wallet'), ('allowance', '2 Allowance'), ('funding', '3 Funding'), ('review', '4 Review')]:
+    for key, label in [('wallet', '1 Wallet'), ('allowance', '2 Spending limit'), ('funding', '3 Funding'), ('review', '4 Review')]:
         button = ttk.Button(setup_toolbar, text=label, style='Nav.TButton', command=lambda target=key: set_stage(target))
         button.pack(side='left', padx=(0, 3))
         step_buttons[key] = button
@@ -1179,24 +1191,24 @@ def open_screen(controller):
     steps = ttk.Notebook(payments_tab, style='WalletShell.TNotebook')
     steps.grid(row=1, column=0, sticky='nsew')
     step_pages = {}
-    for key, label in [('wallet', '1  Wallet'), ('allowance', '2  Allowance'),
+    for key, label in [('wallet', '1  Wallet'), ('allowance', '2  Spending limit'),
                        ('funding', '3  Funding'), ('review', '4  Review')]:
         page = ttk.Frame(steps)
         page.columnconfigure(0, weight=1)
         page.rowconfigure(0, weight=1)
         steps.add(page, text=label)
         step_pages[key] = page
-    content = ttk.Frame(payments_tab, padding=(12, 20, 12, 8))
+    content = ttk.Frame(payments_tab, padding=(12, 8, 12, 8))
     content.columnconfigure(0, weight=1)
     content.rowconfigure(6, weight=1)
     step_title = tk.StringVar(value='Choose a wallet')
-    note(content, textvariable=step_title, style='Title.TLabel').grid(row=0, column=0, sticky='ew', pady=(0, 18))
+    note(content, textvariable=step_title, style='Title.TLabel').grid(row=0, column=0, sticky='ew', pady=(0, 8))
     metrics = ttk.Frame(content)
     metrics.grid(row=1, column=0, sticky='ew', pady=(0, 12))
     metric_values, metric_labels = [], []
     for index in range(3):
         metrics.columnconfigure(index, weight=1, uniform='metric')
-        card = ttk.Frame(metrics, padding=16, style='Card.TFrame')
+        card = ttk.Frame(metrics, padding=8, style='Card.TFrame')
         card.grid(row=0, column=index, sticky='nsew', padx=(0, 8) if index < 2 else 0)
         label, value = tk.StringVar(), tk.StringVar()
         ttk.Label(card, textvariable=label, style='CardMuted.TLabel').pack(anchor='w')
@@ -1213,6 +1225,7 @@ def open_screen(controller):
     wallet_picker = WalletPicker(form, textvariable=wallet_choice, width=48)
     input_label = ttk.Label(form)
     amount_entry = ttk.Entry(form, width=18)
+    limit_hint = ttk.Label(form, text='Permission to spend. No money moves.', wraplength=700)
     manage_button = ttk.Button(form, text='Manage wallets', command=lambda: tabs.select(wallet_tab))
     funding_mode = tk.StringVar(value='existing')
     funding_options = ttk.Frame(form)
@@ -1389,7 +1402,7 @@ def open_screen(controller):
     for index, (title, explanation) in enumerate([
             ('Wallet balance', 'USDC in the selected wallet. Refresh manually after a transfer.'),
             ('Funds in escrow', 'On-chain unclaimed balance for the current channel. Tool credit is checked before each request; this is not a spendable-credit guarantee.'),
-            ('Allowance not allocated', 'Permission not already spent, allocated or held. This is not a wallet balance.')]):
+            ('Unallocated permission', 'Permission not already spent, allocated or held. This is not a wallet balance.')]):
         dash_metrics.columnconfigure(index, weight=1, uniform='dash')
         card = ttk.Frame(dash_metrics, padding=16, style='Card.TFrame')
         card.grid(row=0, column=index, sticky='nsew', padx=4)
@@ -1641,17 +1654,27 @@ def open_screen(controller):
         task(lambda: controller.guided_select(address), lambda result: apply_snapshot(result, 'wallet'),
              'Selecting wallet. No spending or deposit is approved.')
 
-    def choose_allowance():
+    def choose_allowance(add_funds=False):
         try:
             proposed = parse_amount(total_choice.get())
-            used = ((guide['snapshot'] or {}).get('limits') or {}).get('used_micro_usd')
-            if type(used) is int and proposed < used:
-                raise ValueError
+            error = spending_limit_error(guide['snapshot'] or {}, proposed)
         except ValueError:
-            status.set('Enter an exact total allowance that includes the amount already used.')
+            error = 'Enter a total spending limit in USDC, with up to six decimal places.'
+        if error:
+            limit_hint.configure(text=error)
+            status.set(error)
+            amount_entry.focus_set()
             return
+        if not add_funds:
+            funding_mode.set('existing')
+            funding_choice.set('0')
+            prepare_review()
+            return
+        funding_mode.set('deposit')
+        if funding_choice.get() in {'', '0'}:
+            funding_choice.set('5')
         task(controller.guided_balance, lambda result: apply_snapshot(result, 'funding'),
-             'Checking this wallet and its on-chain escrow balance. No funds are moved.')
+             'Checking balances. No money moves.')
 
     def prepare_review():
         existing = (guide['snapshot'] or {}).get('plan') or {}
@@ -1690,7 +1713,7 @@ def open_screen(controller):
             return
         title = 'Review deposit' if unchanged else 'Approve spending permission'
         explanation = ('The allowance is unchanged. Continue to prepare funding for separate review?\n\n' if unchanged else '') + guided_review_summary(plan)
-        if confirm_review(root, title, explanation, approve_label='Continue' if unchanged else 'Approve allowance'):
+        if confirm_review(root, title, explanation, approve_label='Continue' if unchanged else 'Approve spending limit'):
             identifier, revision = plan['id'], plan['review_digest']
             task(lambda: controller.guided_approve(identifier, revision), apply_snapshot,
                  'Recording your spending approval. Any deposit still needs its own separate approval.')
@@ -1852,7 +1875,7 @@ def open_screen(controller):
             for label, value, name, number in zip(metric_labels, metric_values, labels, values, strict=True):
                 label.set(name)
                 value.set(number)
-        for widget in (wallet_picker, input_label, manage_button, balance_refresh_button, funding_options):
+        for widget in (wallet_picker, input_label, manage_button, balance_refresh_button, funding_options, limit_hint):
             widget.grid_remove()
         # Keep an active entry mapped during status refreshes. Unmapping it
         # makes macOS drop keyboard focus even when the same page is restored.
@@ -1895,17 +1918,22 @@ def open_screen(controller):
                       else 'Getting started: Create or import a wallet in Manage wallets.')
             action('Continue to allowance', choose_wallet, enabled=guided_available and item is not None)
         elif stage == 'allowance':
-            step_title.set('Set your spending allowance')
-            input_label.configure(text='New total allowance (USDC)')
+            step_title.set('Set your spending limit')
+            input_label.configure(text='Total spending limit (USDC)')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
             if str(amount_entry.cget('textvariable')) != str(total_choice):
                 amount_entry.configure(textvariable=total_choice)
             amount_entry.grid(row=0, column=1, sticky='w', pady=4)
             show_text(guide_details, allowance_summary(snapshot, include_balances=True))
             back('Back to wallet', lambda: set_stage('wallet'))
-            action('Continue to funding', choose_allowance)
+            limit_hint.configure(text='Replaces your current limit; it does not add money. Includes existing spending and commitments.')
+            limit_hint.grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 12))
+            action('Review spending limit', choose_allowance)
+            alternate_button.configure(text='Add funds to escrow', command=lambda: choose_allowance(True),
+                                       state='disabled' if guide['busy'] else 'normal')
+            alternate_button.grid()
         elif stage == 'funding':
-            step_title.set('Fund tool payments')
+            step_title.set('Move funds to escrow')
             balance_refresh_button.configure(state='disabled' if guide['busy'] else 'normal')
             balance_refresh_button.grid(row=0, column=0, sticky='e', pady=(0, 10))
             funding_options.grid(row=0, column=0, columnspan=2, sticky='w', pady=(4, 12))
@@ -1936,7 +1964,7 @@ def open_screen(controller):
             lines = guided_review_summary(plan)
             if state == 'draft':
                 show_text(guide_details, lines)
-                back('Back to funding', lambda: set_stage('funding'))
+                back('Back to spending limit' if skipped else 'Back to funding', lambda: set_stage('allowance' if skipped else 'funding'))
                 current = (snapshot.get('limits') or {}).get('total_micro_usd')
                 from src.custody.presentation import review_action_label
                 label = review_action_label(current, plan['summary']['total_limit_micro_usd'], plan['summary']['funding_micro_usd'])
@@ -1988,7 +2016,7 @@ def open_screen(controller):
                     'PREPARATION_UNAVAILABLE': 'Funding preparation could not complete. Check that MangroveAI is running and the wallet policy is ready, then resume this original setup. No replacement deposit was created.',
                     'SUBMISSION_UNCERTAIN': 'The deposit outcome is not confirmed. Resume the original setup to recover its status; do not create another deposit.',
                     'CHAIN_UNAVAILABLE': 'Chain verification is unavailable. The original deposit remains preserved.',
-                    'PERMISSION_REVIEW_REQUIRED': 'Spending permission is not active. Resume original setup to check its approval history.',
+                    'PERMISSION_REVIEW_REQUIRED': 'Recover approval history, then review your spending limit.',
                     'FUNDING_REVIEW_REQUIRED': 'The exact funding request needs review before setup can continue.',
                 }.get(plan.get('error_code'), 'This setup needs attention. The original request is preserved.')
                 reason = review_failure_text(plan.get('error_code')) or reason
@@ -1998,7 +2026,7 @@ def open_screen(controller):
                           + '\nEditing stays locked until the original request is safely resolved.'
                           + '\n\n' + lines + '\n\n' + allocation_summary(snapshot))
                 back('Back to payment guide', lambda: set_stage('wallet'))
-                action('Resume original setup', retry_plan)
+                action('Recover approval history' if plan.get('error_code') == 'PERMISSION_REVIEW_REQUIRED' else 'Resume original setup', retry_plan)
             else:
                 progress = {'permissions_pending': 'Your spending approval is waiting for a verified server acknowledgment.',
                             'funding_requested': 'The agent is preparing this funding request. No deposit is approved yet.',

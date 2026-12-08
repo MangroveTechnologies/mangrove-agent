@@ -8,7 +8,7 @@ def compact_rows(text, kind='setup'):
         'Backup': 'Backup', 'Key storage': 'Key storage', 'Service': 'Service',
         'Accounting check': 'Accounting check',
         'Maximum per payment': 'Per-payment limit',
-        'New total allowance': 'New lifetime allowance', 'Current total allowance': 'Current allowance',
+        'New total allowance': 'Total spending limit', 'Current total allowance': 'Current spending limit',
         'Per-payment safety limit': 'Per-payment limit',
         'Requested deposit': 'Deposit', 'Allowed recipient': 'Allowed recipient',
         'Withdrawal waiting period': 'Withdrawal delay', 'Setup': 'Setup',
@@ -41,7 +41,7 @@ def compact_rows(text, kind='setup'):
     if 'funded channel(s) require review' in text:
         rows.append(('Review needed', 'A funded channel is restricted from new payments.'))
     if 'Maximum per payment:' in text and 'Your new total includes' in text:
-        rows.insert(0, ('Permission', 'Lifetime total, including spending and commitments. No funds move.'))
+        rows.insert(0, ('Permission', 'Total permission, not a top-up. No money moves.'))
         rows.append(('Signing', 'Payments within approved limits can be signed automatically.'))
     if 'Minimum new deposit:' in text:
         rows = [(label, value) for label, value in rows if label not in {'Wallet', 'Network'}]
@@ -64,7 +64,7 @@ def compact_rows(text, kind='setup'):
 
 def review_action_label(current_total, requested_total, funding):
     if current_total != requested_total:
-        return 'Approve allowance'
+        return 'Approve spending limit'
     return 'Done' if funding == 0 else 'Review deposit'
 
 
@@ -78,7 +78,7 @@ def grouped_sections(text, kind='setup'):
         groups = [('Spending allowance', [(k, v) for k, v in facts if k in {'Approved allowance', 'Tool charges', 'Tool charges (partial)', 'Per-payment limit'}]),
                   ('Wallet & escrow', [(k, v) for k, v in facts if k not in {'Approved allowance', 'Tool charges', 'Tool charges (partial)', 'Per-payment limit'}])]
     elif '1. Spending permission' in text:
-        permission = {'New lifetime allowance', 'Per-payment limit', 'Signing', 'Service', 'Allowed recipient'}
+        permission = {'Total spending limit', 'Per-payment limit', 'Signing', 'Service', 'Allowed recipient'}
         funding = {'Deposit', 'Withdrawal delay', 'Funding'}
         groups = [('Spending permission', [(k, v) for k, v in facts if k in permission]),
                   ('Escrow funding', [(k, v) for k, v in facts if k in funding])]

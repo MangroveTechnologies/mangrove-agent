@@ -37,7 +37,7 @@ class AllowanceEditingTests(unittest.TestCase):
             pump(lambda: any(isinstance(w, ttk.Button) and w.winfo_ismapped() and w.cget('text') == 'Wallet & limits' for w in children(root)))
             button('Wallet & limits').invoke()
             root.update()
-            button('Resume original setup').invoke()
+            button('Recover approval history').invoke()
             pump(lambda: any(isinstance(w, ttk.Button) and w.winfo_ismapped() and w.cget('text') == 'Continue to allowance' for w in children(root)))
             button('Continue to allowance').invoke()
             pump(lambda: any(isinstance(w, ttk.Entry) and w.winfo_ismapped() and not w.instate(['disabled']) for w in children(root)))
@@ -69,6 +69,25 @@ class AllowanceEditingTests(unittest.TestCase):
             entry.event_generate('<KeyPress>', keysym='0')
             root.update()
             self.assertEqual(entry.get(), '12.50')
+            # Reject a replacement total below commitments before any RPC/plan.
+            controller.snapshot['allocation'] = {'committed_micro_usd': 8000000}
+            reads = controller.status_reads
+            pump(lambda: controller.status_reads > reads)
+            entry.delete(0, 'end')
+            entry.insert(0, '5')
+            before = list(controller.calls)
+            button('Review spending limit').invoke()
+            root.update()
+            self.assertEqual(controller.calls, before)
+            self.assertTrue(any(isinstance(w, ttk.Label) and w.winfo_ismapped()
+                and 'at least 8 USDC' in str(w.cget('text')) for w in children(root)))
+            entry.delete(0, 'end')
+            entry.insert(0, '10')
+            button('Review spending limit').invoke()
+            pump(lambda: ('plan', 10000000, 0) in controller.calls)
+            self.assertEqual(controller.calls.count(('balance',)), before.count(('balance',)))
+            self.assertFalse(any(call[0] == 'approve_permission' for call in controller.calls))
+
         root.mainloop = check
         try:
             with patch.object(tk, 'Tk', return_value=root):

@@ -152,3 +152,19 @@ def test_included_status_is_distinct_from_finalized_and_remains_locked():
     assert 'collection continue in the background' in text
     assert request_locked(plan)
     assert not setup_just_completed({'plan': {'id': 'same', 'state': 'funding_submitting'}}, {'plan': plan})
+
+
+@pytest.mark.parametrize('used,committed,proposed,blocked', [
+    (120001, 8000000, 5000000, True),
+    (120001, 8000000, 8000000, False),
+    (9000000, 8000000, 8000000, True),
+    (0, 0, 0, True),
+    (0, 0, 5000000, False),
+])
+def test_total_limit_accounts_for_commitments_before_funding(used, committed, proposed, blocked):
+    from src.custody.approval_ui import spending_limit_error
+    snapshot = {'limits': {'used_micro_usd': used}, 'allocation': {'committed_micro_usd': committed}}
+    error = spending_limit_error(snapshot, proposed)
+    assert bool(error) is blocked
+    if blocked:
+        assert 'total of at least' in error

@@ -113,7 +113,7 @@ class WalletSelectionTests(unittest.TestCase):
             self.assertIn(second.address, picker().get())
             button('Continue to allowance').invoke()
             pump(lambda: any(isinstance(w, ttk.Button) and w.winfo_ismapped()
-                            and w.cget('text') == 'Continue to funding' for w in children(root)))
+                            and w.cget('text') == 'Add funds to escrow' for w in children(root)))
             self.assertEqual(controller.calls[-1], ('select', second.address))
             button('Wallet overview').invoke()
             root.update()
