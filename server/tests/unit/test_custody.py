@@ -1122,3 +1122,104 @@ def test_migration_never_prints_a_crafted_skipped_address(custody, protected_dir
     assert "\\x1b[2J\\nMigrated 999 wallets" in printed
     assert all(line.startswith(("Skipped ", "Migrated 1 wallets", "Backup confirmations"))
                for line in printed.splitlines())
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_socket_refusal_reports_only_fixed_reason_and_digest(monkeypatch, known):
+    import threading
+    from src.custody import daemon
+    from src.custody.policy import digest
+    from src.custody.refusal_errors import PolicyRefused
+    from src.custody.transport import send
+    secret = "synthetic-secret-must-never-leak"
+    class RefusingBroker:
+        def dispatch(self, request):
+            if known:
+                raise PolicyRefused("CUSTODY_CHANNEL_POLICY", secret)
+            raise RuntimeError(secret)
+    request = {"operation": "sign_batch_payment", "arguments": {"synthetic": "value"}}
+    left, right = socket.socketpair()
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    thread = threading.Thread(target=daemon._handle,
+        args=(left, RefusingBroker(), os.getuid(), threading.Lock(), slots))
+    thread.start()
+    try:
+        send(right, request)
+        response = receive(right)
+    finally:
+        right.close()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert response['code'] == ("CUSTODY_CHANNEL_POLICY" if known else "CUSTODY_REQUEST_REFUSED")
+    assert response['diagnostic_id'] == digest(request)
+    assert secret not in json.dumps(response)
+    assert "arguments" not in response
+
+
+def test_refusal_diagnostics_preserve_existing_signed_reservations(custody):
+    from src.custody.refusal_errors import PolicyRefused
+    from src.custody.policy import digest
+    wm, wallet, broker, settings = custody
+    wm.confirm_backup(wallet.address)
+    broker.dispatch(payment(wallet, value=2000))
+    before = broker.policy.db.execute('SELECT * FROM slot_claims').fetchall()
+    rejected = payment(wallet, nonce=2, value=2000)
+    with pytest.raises(PolicyRefused) as error:
+        broker.dispatch(rejected)
+    assert error.value.code == 'CUSTODY_BUDGET_EXHAUSTED'
+    assert broker.policy.db.execute('SELECT * FROM slot_claims').fetchall() == before
+    assert broker.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 1
+    assert broker.policy.db.execute('SELECT digest,outcome,reason_code FROM audit ORDER BY id DESC LIMIT 1').fetchone() == (
+        digest(rejected), 'refused', 'CUSTODY_BUDGET_EXHAUSTED')
+    restarted = Broker(settings)
+    assert restarted.policy.db.execute('SELECT * FROM slot_claims').fetchall() == before
+
+
+def test_public_refusal_codes_reject_arbitrary_error_values():
+    from src.custody.client import CustodyRefused
+    from src.custody.refusal_errors import public_code, diagnostic_id
+    assert public_code('private exception') is None
+    assert diagnostic_id('private exception') is None
+    assert CustodyRefused('fixed', code='private exception').code == 'SIGNING_ERROR'
+    assert CustodyRefused('fixed', code='CUSTODY_CHANNEL_POLICY').code == 'CUSTODY_CHANNEL_POLICY'
+
+
+def test_existing_audit_schema_migrates_without_changing_signed_state(custody):
+    wm, wallet, broker, settings = custody
+    wm.confirm_backup(wallet.address)
+    request = payment(wallet)
+    signature = broker.dispatch(request)
+    broker.policy.db.execute('ALTER TABLE audit DROP COLUMN reason_code')
+    broker.policy.db.commit()
+    restarted = Broker(settings)
+    assert 'reason_code' in {r[1] for r in restarted.policy.db.execute('PRAGMA table_info(audit)')}
+    assert restarted.dispatch(request) == signature
+
+
+def test_client_does_not_reflect_untrusted_refusal_text(monkeypatch):
+    from types import SimpleNamespace
+    from src.config import app_config
+    from src.custody import client
+    import stat
+    monkeypatch.setattr(app_config, 'CUSTODY_SOCKET', '/synthetic/agent.sock')
+    monkeypatch.setattr(app_config, 'CUSTODY_UID', os.getuid() + 100)
+    monkeypatch.setattr(client, 'check_ancestors', lambda *a, **k: None)
+    monkeypatch.setattr(client.Path, 'lstat', lambda *a: SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=os.getuid()+100))
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def settimeout(self, value): pass
+        def connect(self, path): pass
+    monkeypatch.setattr(client.socket, 'socket', lambda *a: Connection())
+    monkeypatch.setattr(client, 'peer_uid', lambda *a: os.getuid()+100)
+    monkeypatch.setattr(client, 'send', lambda *a: None)
+    monkeypatch.setattr(client, 'receive', lambda *a, **k: {
+        'ok': False, 'code': 'CUSTODY_CHANNEL_POLICY', 'diagnostic_id': 'a'*64,
+        'error': 'synthetic private exception'})
+    with pytest.raises(client.CustodyRefused) as error:
+        client.call('sign_batch_payment', {})
+    result = error.value.to_dict()
+    assert result['code'] == 'CUSTODY_CHANNEL_POLICY'
+    assert 'a'*64 in result['message']
+    assert 'synthetic private exception' not in json.dumps(result)

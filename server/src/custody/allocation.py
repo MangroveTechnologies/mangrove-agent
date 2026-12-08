@@ -147,7 +147,8 @@ class Allocation:
             "SELECT request FROM spending_requests WHERE state='approved_pending_sync'")]
         ceiling = min([self.total(), *pending])
         if self.components()['committed'] > ceiling:
-            raise ValueError('Deposit or payment exceeds the unallocated spending allowance')
+            from src.custody.refusal_errors import PolicyRefused
+            raise PolicyRefused('CUSTODY_ALLOCATION_LIMIT', 'Deposit or payment exceeds the unallocated spending allowance')
 
     def ensure_not_cancelled(self, args):
         from src.custody.batch import bytes32

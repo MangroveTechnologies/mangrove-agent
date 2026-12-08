@@ -162,6 +162,17 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
             except Exception as error:
                 # Never reflect a request, signature, internal exception or secret.
                 response = {"ok": False, "error": "Custody operation refused"}
+                from src.custody.refusal_errors import PolicyRefused, public_code
+                from src.custody.policy import digest
+                if isinstance(request, dict) and str(request.get('operation', '')).startswith('sign'):
+                    response['code'] = (public_code(error.code) if isinstance(error, PolicyRefused)
+                                        else None) or 'CUSTODY_REQUEST_REFUSED'
+                    # Same digest as the signing audit; no arguments or secrets are exposed.
+                    try:
+                        response['diagnostic_id'] = digest(request)
+                    except (ValueError, TypeError):
+                        pass
+
                 if (isinstance(error, ReviewRefused) and isinstance(request, dict)
                         and request.get('operation') in {'guided_setup_report', 'propose_escrow_review', 'escrow_review_status'}
                         and public_review_code(error.code)):

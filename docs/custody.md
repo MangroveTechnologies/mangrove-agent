@@ -945,3 +945,20 @@ recovery of existing deposits continues. This reduces the usual finality wait;
 it does not eliminate blockchain reorganization risk or guarantee availability
 during an RPC outage. Test with a separately approved testnet deposit before a
 production rollout.
+
+
+### Diagnosing a refused payment
+
+Custody returns fixed `CUSTODY_*` reason codes for known signing policy refusals.
+The public message never includes raw internal exception text, keys or signatures.
+A signing refusal includes a diagnostic ID (the request digest); where policy
+signing was reached this matches `audit.digest`, with `audit.reason_code` recording
+the fixed reason. Validation failures before policy signing may have no audit row.
+Unknown failures remain `CUSTODY_REQUEST_REFUSED`. Older audit rows have no reason
+code; updating cannot reconstruct a historical refusal reason.
+
+A ready wallet is not a guarantee that a particular payment will pass channel,
+amount, expiry, replay and allocation checks. Diagnose the reported condition;
+do not reset reservations, recreate an uncertain deposit, or increase allowance
+just to suppress a refusal. The diagnostic schema upgrade preserves signed state
+and existing holds. No backend deployment is needed for these local diagnostics.

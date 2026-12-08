@@ -76,11 +76,14 @@ def acknowledge(policy, *, token, wallet_address):
 
 
 def require_ready(policy, *, token=None, wallet_address=None):
+    from src.custody.refusal_errors import PolicyRefused
     selected = current(policy)
+    if selected and wallet_address is not None and selected['wallet'] != wallet_address.lower():
+        raise PolicyRefused('CUSTODY_WALLET_MISMATCH', 'Request wallet differs from selected wallet')
     if (not selected or selected['state'] != 'ready'
             or (token is not None and selected['token'] != token)
             or (wallet_address is not None and selected['wallet'] != wallet_address.lower())):
-        raise ValueError('Selected wallet is not ready; complete setup and wait for agent acknowledgment')
+        raise PolicyRefused('CUSTODY_SELECTION_NOT_READY', 'Selected wallet is not ready; complete setup and wait for agent acknowledgment')
     return selected
 
 

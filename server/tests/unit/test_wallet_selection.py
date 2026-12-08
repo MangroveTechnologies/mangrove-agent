@@ -176,3 +176,14 @@ def test_unacknowledged_switch_has_explicit_retry_without_financial_changes(sele
         selection.acknowledge(a.policy, token=first['token'], wallet_address=a.wallet)
     with pytest.raises(ValueError):
         g.retry_selection(first['token'])
+
+
+def test_selection_diagnostics_distinguish_wrong_wallet_from_waiting(selected):
+    from src.custody.refusal_errors import PolicyRefused
+    g, a = selected
+    with pytest.raises(PolicyRefused) as waiting:
+        selection.require_ready(a.policy, wallet_address=a.wallet)
+    assert waiting.value.code == 'CUSTODY_SELECTION_NOT_READY'
+    with pytest.raises(PolicyRefused) as wrong:
+        selection.require_ready(a.policy, wallet_address='0x' + 'ef' * 20)
+    assert wrong.value.code == 'CUSTODY_WALLET_MISMATCH'
