@@ -1818,8 +1818,9 @@ def open_screen(controller):
         stage, snapshot = guide['stage'], guide['snapshot'] or {}
         active = stage if stage in step_pages else 'review'
         page = step_pages[active]
-        content.grid(in_=page, row=0, column=0, sticky='nsew')
-        content.lift()
+        if str(content.grid_info().get('in', '')) != str(page):
+            content.grid(in_=page, row=0, column=0, sticky='nsew')
+            content.lift()
         order = list(step_pages)
         plan = snapshot.get('plan') or {}
         locked = request_locked(plan)
@@ -1827,7 +1828,8 @@ def open_screen(controller):
             enabled = key == active or (not guide['busy'] and not locked and order.index(key) <= order.index(active))
             steps.tab(tab, state='normal' if enabled else 'disabled')
             step_buttons[key].configure(state='normal' if enabled else 'disabled', style='Selected.Nav.TButton' if key == active else 'Nav.TButton')
-        steps.select(page)
+        if steps.select() != str(page):
+            steps.select(page)
         metrics.grid_remove()
         if stage in {'allowance', 'funding'}:
             if stage == 'funding':
@@ -1850,8 +1852,14 @@ def open_screen(controller):
             for label, value, name, number in zip(metric_labels, metric_values, labels, values, strict=True):
                 label.set(name)
                 value.set(number)
-        for widget in (wallet_picker, input_label, amount_entry, manage_button, balance_refresh_button, funding_options):
+        for widget in (wallet_picker, input_label, manage_button, balance_refresh_button, funding_options):
             widget.grid_remove()
+        # Keep an active entry mapped during status refreshes. Unmapping it
+        # makes macOS drop keyboard focus even when the same page is restored.
+        entry_visible = not guide['pending'] and (stage == 'allowance' or
+                         (stage == 'funding' and funding_mode.get() == 'deposit'))
+        if not entry_visible:
+            amount_entry.grid_remove()
         for button in (back_button, primary_button, alternate_button):
             button.grid_remove()
         pending = guide['pending']
@@ -1890,7 +1898,8 @@ def open_screen(controller):
             step_title.set('Set your spending allowance')
             input_label.configure(text='New total allowance (USDC)')
             input_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
-            amount_entry.configure(textvariable=total_choice)
+            if str(amount_entry.cget('textvariable')) != str(total_choice):
+                amount_entry.configure(textvariable=total_choice)
             amount_entry.grid(row=0, column=1, sticky='w', pady=4)
             show_text(guide_details, allowance_summary(snapshot, include_balances=True))
             back('Back to wallet', lambda: set_stage('wallet'))
@@ -1903,7 +1912,8 @@ def open_screen(controller):
             if funding_choice.get() not in {'0', ''}:
                 funding_mode.set('deposit')
             input_label.configure(text='Deposit amount (USDC)')
-            amount_entry.configure(textvariable=funding_choice)
+            if str(amount_entry.cget('textvariable')) != str(funding_choice):
+                amount_entry.configure(textvariable=funding_choice)
             if funding_mode.get() == 'deposit':
                 input_label.grid(row=1, column=0, sticky='w', padx=(0, 8))
                 amount_entry.grid(row=1, column=1, sticky='w', pady=4)
@@ -2012,7 +2022,12 @@ def open_screen(controller):
 
     def allowance_edited(*_args):
         if guide['stage'] == 'allowance' and guide['snapshot'] is not None:
-            render_guide()
+            # Text edits update derived values, not the form's geometry/focus.
+            try:
+                used = (guide['snapshot'].get('limits') or {}).get('used_micro_usd', 0)
+                metric_values[2].set(optional_amount(parse_amount(total_choice.get()) - used))
+            except (ValueError, TypeError):
+                metric_values[2].set('Enter a valid allowance')
     total_choice.trace_add('write', allowance_edited)
 
     wallet_picker.bind('<<WalletSelected>>', wallet_selected)
