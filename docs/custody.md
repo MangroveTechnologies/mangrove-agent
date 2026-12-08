@@ -962,3 +962,31 @@ amount, expiry, replay and allocation checks. Diagnose the reported condition;
 do not reset reservations, recreate an uncertain deposit, or increase allowance
 just to suppress a refusal. The diagnostic schema upgrade preserves signed state
 and existing holds. No backend deployment is needed for these local diagnostics.
+
+### Recovering approval history after a local reset
+
+If a wallet already has backend approval history but the local installation has
+no matching active approval, the server correctly rejects the stale revision.
+For a verified `superseded` approval, **Resume original setup** now reads a
+challenge-bound, server-signed head from `/api/v1/wallet-approvals/head` and returns
+to a fresh human review. Creating a fresh plan from that conflict performs the
+same recovery. This endpoint is free and grants no payment permission.
+
+Custody verifies the independently pinned key, exact wallet/network/origin,
+challenge and timestamp. It retains only an ordering anchor bound to the local
+policy and active revision. No local approval, balance, usage, reservation or
+escrow record is imported or erased. The new review binds that revision; a
+separate human approval signs new exact terms. Only a verified `recorded`
+acknowledgment activates them. Concurrent server changes still conflict.
+
+Uncertain pending approvals must be resolved first. Unavailable, absent, stale
+or invalid server history leaves the original setup intact. The recovery route
+is human-only and is not exposed on the agent socket. Keep funding at zero when
+only restoring permission to use existing escrow.
+
+Deploy the backend head endpoint first, then update the protected custody app
+and restricted agent through the normal installer. No backend schema migration
+or new configuration is required; custody adds a local ordering-anchor table on
+startup without modifying the signing journal. Local verification should use the
+existing selected wallet, Resume original setup, and a new permission-only review.
+This fixes approval recovery; it does not bypass accounting or paid-request checks.

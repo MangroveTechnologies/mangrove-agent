@@ -1978,7 +1978,7 @@ def open_screen(controller):
                     'PREPARATION_UNAVAILABLE': 'Funding preparation could not complete. Check that MangroveAI is running and the wallet policy is ready, then resume this original setup. No replacement deposit was created.',
                     'SUBMISSION_UNCERTAIN': 'The deposit outcome is not confirmed. Resume the original setup to recover its status; do not create another deposit.',
                     'CHAIN_UNAVAILABLE': 'Chain verification is unavailable. The original deposit remains preserved.',
-                    'PERMISSION_REVIEW_REQUIRED': 'The spending permission needs review or server synchronization before funding can continue.',
+                    'PERMISSION_REVIEW_REQUIRED': 'Spending permission is not active. Resume original setup to check its approval history.',
                     'FUNDING_REVIEW_REQUIRED': 'The exact funding request needs review before setup can continue.',
                 }.get(plan.get('error_code'), 'This setup needs attention. The original request is preserved.')
                 reason = review_failure_text(plan.get('error_code')) or reason

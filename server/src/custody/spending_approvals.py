@@ -23,6 +23,8 @@ MAX_LIMIT = 1_000_000_000_000
 def initialize(db):
     from src.custody.wallet_enrollment import initialize as initialize_enrollment
     initialize_enrollment(db)
+    from src.custody.approval_recovery import initialize as initialize_recovery
+    initialize_recovery(db)
     db.executescript('''
         CREATE TABLE IF NOT EXISTS spending_requests (
             id TEXT PRIMARY KEY, request TEXT NOT NULL, revision TEXT NOT NULL,
@@ -127,10 +129,13 @@ class SpendingApprovals:
         active = self._active(wallet_address.lower(), chain_id)
         valid = not active or self.db.execute('SELECT base_revision FROM spending_requests WHERE id=?',
                                               (active['approval_id'],)).fetchone()[0] == digest(self.policy.approval_base_settings)
+        from src.custody.approval_recovery import previous_revision
+        revision = previous_revision(self, wallet_address.lower(), chain_id,
+                                     active['revision'] if active else digest(self.policy.approval_base_settings))
         return {'wallet_address': wallet_address.lower(), 'chain_id': chain_id,
                 'total_limit_micro_usd': cap, 'max_payment_micro_usd': per_payment,
                 'usage_micro_usd': self._used(), 'remaining_micro_usd': max(0, cap - self._used()),
-                'revision': active['revision'] if active else digest(self.policy.approval_base_settings),
+                'revision': revision,
                 'active_approval_id': active['approval_id'] if active else None,
                 'policy_valid': valid,
                 'budget_scope': 'custody_lifetime', 'escrow_funded': False}

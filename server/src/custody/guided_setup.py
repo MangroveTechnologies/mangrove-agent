@@ -397,6 +397,7 @@ class GuidedSetup:
                    'funding_mode': 'standalone_funding',
                    'funding_charge_micro_usdc': 1 if funding else 0,
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
+        summary['permission_revision'] = self.spending.status(wallet, chain)['revision'] if existing else None
         summary['channel_id'] = chain_context(wallet, {**service, 'channel_salt': summary['channel_salt']})[2]
         return summary, enrollment
 
@@ -407,6 +408,9 @@ class GuidedSetup:
         if old and old['state'] == 'needs_review' and old['error_code'] == 'PERMISSION_REVIEW_REQUIRED' and not old.get('deposit_id'):
             record = self.spending._get(old['approval_id']) if old.get('approval_id') else None
             if record and record['state'] in {'expired', 'rejected', 'superseded'}:
+                if record['state'] == 'superseded':
+                    from src.custody.approval_recovery import recover
+                    recover(self.spending, record['approval_id'])
                 old = None
         if old and old['state'] not in {'draft', 'ready'}:
             if (old['summary']['total_limit_micro_usd'], old['summary']['funding_micro_usd']) == (total_limit_micro_usd, funding_micro_usd):
@@ -500,8 +504,11 @@ class GuidedSetup:
                 self._save(value)
             elif (record['state'] in {'expired', 'rejected', 'superseded'}
                   and not plan.get('deposit_id') and plan['state'] == 'needs_review'):
-                # Terminal receipts cannot authorize a new attempt. Return to
-                # an explicit fresh human review without changing any limits.
+                # A conflict needs a verified ordering anchor, not another blind retry.
+                # Fetching it grants nothing; the next plan requires fresh human consent.
+                if record['state'] == 'superseded':
+                    from src.custody.approval_recovery import recover
+                    recover(self.spending, record['approval_id'])
                 value['plan'] = None
                 self._save(value)
                 return self.status()
