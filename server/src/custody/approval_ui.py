@@ -55,9 +55,9 @@ def channel_status_message(snapshot):
     selected = next((c for c in inventory.get('channels', []) if c['channel_id'] == snapshot.get('channel_id')), None)
     if selected and selected.get('can_select'):
         return ''
-    return ('Escrow channel requires review · Open Escrow channels to choose an existing ready channel.'
+    return ('Escrow channel requires review · No verified usable channel is selected.'
             if selected and selected.get('state') == 'review' else
-            'Selected escrow channel is not ready · Open Escrow channels.')
+            'Escrow is not ready · Checking for usable funds in the background.')
 
 
 def wallet_setup_status(snapshot):
@@ -2191,9 +2191,19 @@ def open_screen(controller):
         root.after(200, complete_audit)
     root.after(200, complete_audit)
 
+    balance_poll = {'wallet': None, 'after': 0.0}
+
     def poll_worker(generation, current_pending):
         try:
             snapshot = controller.guided_status() if guided_available else None
+            if (snapshot and snapshot.get('selected_wallet')
+                    and callable(getattr(controller, 'guided_select_channel', None))
+                    and not guide['busy'] and not wallet_mutation_busy[0]):
+                wallet = (snapshot['selected_wallet'], snapshot.get('chain_id'), snapshot.get('service_origin'))
+                now = time.monotonic()
+                if wallet != balance_poll['wallet'] or now >= balance_poll['after']:
+                    balance_poll.update(wallet=wallet, after=now + 60)
+                    snapshot = controller.guided_balance()
             wallets = controller.list_wallets()
             spending = snapshot.get('pending_requests', []) if snapshot is not None else controller.spending.list_requests()
             if current_pending and current_pending[0] == 'spending':

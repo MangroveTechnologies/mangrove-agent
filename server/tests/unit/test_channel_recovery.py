@@ -39,7 +39,8 @@ def funded(guide, monkeypatch):
                 receiver='0x'+'22'*20, asset=channels[0]['channelConfig']['token'], escrow=BATCH_SETTLEMENT_ADDRESS,
                 challenge=Allocation(a.policy).challenge(), issued_at=now, expires_at=now+60, channels=channels)
     receipt = dict(body=body, signature=key.sign((DOMAIN+canonical(body)).encode('ascii')).hex())
-    g.report_accounting(receipt)
+    with g.db:
+        Allocation(a.policy).accept_accounting(receipt, a.wallet, 84532, g._context()[1])
     return g, a, receipt, key
 
 
@@ -207,3 +208,75 @@ def test_mainnet_existing_channel_is_verified_without_granting_permission(funded
     from src.services.batch_channels import ChannelUnavailable
     with pytest.raises(ChannelUnavailable,match='Base Sepolia'):
         service.selected_channel_salt(a.wallet,'eip155:8453')
+
+
+def test_automatic_recovery_preserves_ledgers_rotates_ack_and_is_stable(funded, monkeypatch):
+    from src.custody.channel_recovery import recover_automatically
+    g,a,receipt,_=funded
+    monkeypatch.setattr('src.custody.readiness.inspect',lambda *a,**k:dict(wallet='backed_up',identity='approved',payment_policy='configured'))
+    value=g._load();value['plan']=None;g._save(value)
+    before=g.status()
+    wallet_selection.acknowledge(a.policy,token=before['wallet_selection']['token'],wallet_address=a.wallet)
+    money=monetary_rows(a.policy.db)
+    assert recover_automatically(g)
+    after=g.status()
+    assert after['channel_id']==receipt['body']['channels'][1]['channelId']
+    assert monetary_rows(a.policy.db)==money
+    assert after['wallet_selection']['token']!=before['wallet_selection']['token']
+    assert after['wallet_selection']['state']!='ready'
+    assert not recover_automatically(GuidedSetup(a.policy))
+    assert g.status()['wallet_selection']['token']==after['wallet_selection']['token']
+    assert a.policy.db.execute('SELECT count(*) FROM guided_channel_selections').fetchone()[0]==1
+    with pytest.raises(ValueError):
+        wallet_selection.acknowledge(a.policy,token=before['wallet_selection']['token'],wallet_address=a.wallet)
+
+
+@pytest.mark.parametrize('reason',['wallet','expired','review','withdrawal','pending_setup','pending_approval','draft','origin','chain'])
+def test_automatic_recovery_skips_unsafe_or_unresolved_state(funded,reason):
+    from src.custody.channel_recovery import recover_automatically
+    g,a,receipt,_=funded
+    value=g._load();value['plan']={'state':'draft'} if reason=='draft' else None;g._save(value)
+    body=copy.deepcopy(receipt['body'])
+    if reason=='wallet': body['wallet_address']='0x'+'99'*20
+    if reason=='expired': body['expires_at']=0
+    if reason=='origin': body['service_origin']='https://other.invalid'
+    if reason=='chain': body['network']='eip155:8453'
+    if reason=='review': body['channels'][1].update(state='review',canAuthorize=False)
+    if reason=='withdrawal': body['channels'][1]['withdrawRequestedAt']=1
+    if reason=='pending_setup':
+        value=g._load(); value['plan']={'state':'funding_submitting'};g._save(value)
+    if reason=='pending_approval': g.spending.propose(str(uuid.uuid4()),a.wallet,84532,30000000)
+    a.policy.db.execute('UPDATE allowance_accounting SET body=? WHERE id=1',(canonical(body),));a.policy.db.commit()
+    before=g._load();money=monetary_rows(a.policy.db)
+    assert not recover_automatically(g)
+    assert g._load()==before and monetary_rows(a.policy.db)==money
+
+
+def test_signed_report_recovers_channel_and_notifies_agent(funded):
+    from src.custody.daemon import Broker
+    g,a,receipt,key=funded
+    value=g._load();value['plan']=None;g._save(value)
+    body=copy.deepcopy(receipt['body'])
+    a.policy.db.execute("UPDATE allowance_accounting SET body=json_set(body,'$.expires_at',0) WHERE id=1")
+    a.policy.db.commit()
+    body['challenge']=Allocation(a.policy).challenge()
+    signed=dict(body=body,signature=key.sign((DOMAIN+canonical(body)).encode('ascii')).hex())
+    broker=object.__new__(Broker);broker.policy=a.policy;broker.notify_selection=Mock()
+    result=broker.dispatch(dict(operation='guided_accounting_report',arguments=dict(receipt=signed)))
+    assert result['channel_id']==body['channels'][1]['channelId']
+    broker.notify_selection.assert_called_once()
+
+
+def test_background_balance_refresh_returns_recovered_channel_balance(funded,monkeypatch):
+    g,a,receipt,_=funded
+    monkeypatch.setattr('src.custody.accounting_refresh.refresh_accounting',lambda *args:'current')
+    monkeypatch.setattr(Allocation,'reconcile_returns',lambda *args:None)
+    def balances(wallet):
+        selected=g._selection(g._load(),wallet)
+        return dict(state='verified',wallet_micro_usd=9000000,
+                    escrow_onchain_micro_usd=5000000 if selected else 6000000,checked_at=int(time.time()))
+    monkeypatch.setattr(g,'_balances',balances)
+    result=g.balance()
+    assert result['channel_id']==receipt['body']['channels'][1]['channelId']
+    assert result['balance']['escrow_onchain_micro_usd']==5000000
+    assert result['accounting_refresh']['state']=='current'

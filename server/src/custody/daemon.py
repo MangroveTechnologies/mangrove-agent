@@ -56,7 +56,9 @@ class Broker:
             if operation == 'guided_setup_report':
                 return guide.report(**arguments)
             if operation == 'guided_accounting_report':
-                return guide.report_accounting(**arguments)
+                result = guide.report_accounting(**arguments)
+                self.notify_selection()
+                return result
             raise ValueError('Invalid guided setup inspection')
         if operation in {"propose_spending_limit", "spending_limit_status", "spending_request_status"}:
             from src.custody.spending_approvals import SpendingApprovals

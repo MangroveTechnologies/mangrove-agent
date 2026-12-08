@@ -359,6 +359,17 @@ class GuidedSetup:
         except Exception:  # noqa: BLE001 -- never expose identity proofs or raw service errors
             value['accounting_refresh'] = {'state': 'unavailable', 'checked_at': int(time.time())}
         self._save(value)
+        from src.custody.channel_recovery import recover_automatically
+        if recover_automatically(self):
+            # Never display the previous channel's balance under the recovered ID.
+            refreshed = self._load()
+            refreshed['accounting_refresh'] = value['accounting_refresh']
+            try:
+                refreshed['balance'] = self._balances(refreshed['selected_wallet'])
+            except Exception:  # noqa: BLE001 -- preserve selection, no raw RPC errors
+                refreshed['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
+                                        'escrow_onchain_micro_usd': None, 'checked_at': None}
+            self._save(refreshed)
         return self.status()
 
     def _summary(self, wallet, total, funding):
@@ -696,4 +707,6 @@ class GuidedSetup:
         chain, origin = self._context()
         with self.db:
             Allocation(self.policy).accept_accounting(receipt, value['selected_wallet'], chain, origin)
+        from src.custody.channel_recovery import recover_automatically
+        recover_automatically(self)
         return self.status()

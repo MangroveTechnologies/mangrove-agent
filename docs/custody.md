@@ -63,9 +63,13 @@ it does not prepare a deposit, collect a payment, or release a hold. A matching
 fresh receipt is reused without another sign-in request. The receipt must pass
 the pinned signature, wallet, network, service, challenge, and accounting checks.
 
-**Escrow channels** lists existing channels from fresh, custody-verified signed
-accounting. Select a ready channel and confirm **Use this channel** to restore its
-selection without another deposit. Custody rechecks wallet, network, service,
+The desktop checks balances in the background on wallet changes and at most once
+per minute while open. Fresh signed accounting automatically restores an eligible
+existing channel when the current channel is unusable. A working channel stays
+selected; otherwise the largest available channel is chosen (channel ID breaks
+ties). Active setup drafts and pending approvals defer recovery. No deposit or
+spending permission is created. **Escrow channels** remains an optional manual
+inspection and selection control. Custody rechecks wallet, network, service,
 authorizers, token and withdrawal terms; reviewed or withdrawing channels cannot
 be selected. The previous setup is archived and a new agent acknowledgment is
 required. Existing charges, reservations, spending limits and signatures remain

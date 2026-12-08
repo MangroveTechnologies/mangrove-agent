@@ -1,4 +1,4 @@
-"""Human selection of existing escrow, using fresh custody-verified accounting.
+"""Existing escrow selection and recovery using fresh custody-verified accounting.
 
 Never discovers funds from unsigned agent input or changes a financial ledger.
 """
@@ -90,3 +90,41 @@ def select_existing(guide, identifier, channel_id, expected_token):
         guide.db.execute('INSERT INTO guided_wallet_setup VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
                          (canonical(value),))
     return guide.status()
+
+
+def recover_automatically(guide):
+    """Reuse verified credit without creating funding or spending authority.
+
+    Keep a usable selection stable. When recovery is needed, use the largest
+    available channel, with its ID as a deterministic tie breaker. Pending setup
+    and approval identities retain precedence over channel recovery.
+    """
+    runtime.require()
+    value = guide._load()
+    if not value.get('selected_wallet'):
+        return False
+    old = value.get('plan')
+    if old and old['state'] != 'ready':
+        return False
+    if guide.db.execute("SELECT 1 FROM spending_requests WHERE state IN ('pending','approved_pending_sync') LIMIT 1").fetchone():
+        return False
+    candidates = inventory(guide, value)
+    ready = [item for item in candidates['channels'] if item['can_select']]
+    if not ready:
+        return False
+    selected = guide._selection(value, value['selected_wallet'])
+    salt = selected['salt'] if selected else '0x' + '00' * 32
+    if any(item['salt'] == salt for item in ready):
+        return False
+    from src.custody.wallet_selection import current
+    token = (current(guide.policy) or {}).get('token')
+    if not token:
+        return False
+    # A wallet without confirmed backup is never made usable by recovery.
+    try:
+        guide._wallet(value['selected_wallet'], backup=True)
+    except ValueError:
+        return False
+    target = sorted(ready, key=lambda item: (-item['available_micro_usd'], item['channel_id']))[0]
+    select_existing(guide, str(uuid.uuid4()), target['channel_id'], token)
+    return True
