@@ -50,6 +50,7 @@ def selected_channel_salt(wallet, network, *, expected=None):
     """
     from src.custody import client
     salt = LEGACY_CHANNEL_SALT
+    verified_selection = False
     if client.configured():
         snapshot = client.call('guided_setup_status', {})
         endpoint = httpx.URL(_endpoint('channel-status'))
@@ -64,9 +65,10 @@ def selected_channel_salt(wallet, network, *, expected=None):
                 or (origin.scheme, origin.host, origin.port) != (endpoint.scheme, endpoint.host, endpoint.port)):
             raise ChannelUnavailable('Protected channel selection does not match this wallet and service.')
         salt = snapshot.get('channel_salt', LEGACY_CHANNEL_SALT)
+        verified_selection = snapshot.get('channel_selection_source') == 'verified_accounting'
     if not isinstance(salt, str) or not re.fullmatch(r'0x[0-9a-f]{64}', salt):
         raise ChannelUnavailable('Protected channel selection is invalid.')
-    if salt != LEGACY_CHANNEL_SALT and network != 'eip155:84532':
+    if salt != LEGACY_CHANNEL_SALT and network != 'eip155:84532' and not verified_selection:
         raise ChannelUnavailable('Separate test channels are restricted to Base Sepolia.')
     if expected is not None and expected != salt:
         raise ChannelUnavailable('Channel selection changed; recover the saved setup without replacing it.')

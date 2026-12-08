@@ -387,7 +387,8 @@ class Policy:
                 return json.loads(previous[0])
             if operation in {'sign_x402_authorization', 'sign_batch_payment'}:
                 from src.custody.wallet_selection import require_new_payment
-                require_new_payment(self, args['wallet_address'])
+                require_new_payment(self, args['wallet_address'],
+                                    args.get('channel_config') if operation == 'sign_batch_payment' else None)
             replay_key, claims = self.authorize(operation, args)
             self._release_unsigned(replay_key)
             other = self.db.execute("SELECT 1 FROM signatures WHERE replay_key=? AND digest<>? AND result IS NOT NULL",

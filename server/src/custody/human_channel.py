@@ -61,7 +61,7 @@ class HumanBroker:
             guide = self._guide()
             methods.update(guided_status=guide.status, guided_select=guide.select,
                            guided_selection_retry=guide.retry_selection,
-                           guided_new_channel=guide.new_channel,
+                           guided_new_channel=guide.new_channel, guided_select_channel=guide.select_channel,
                            guided_balance=guide.balance, guided_plan=guide.plan,
                            guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
         if request['operation'] == 'wallet_launch_check':
@@ -87,7 +87,7 @@ class HumanBroker:
                 # The committed local event is retained for the next poll.
                 # Never misreport a completed wallet action as failed or retry it.
                 pass
-        if request['operation'] in {'guided_select', 'guided_selection_retry', 'guided_new_channel', 'guided_approve', 'approve',
+        if request['operation'] in {'guided_select', 'guided_selection_retry', 'guided_new_channel', 'guided_select_channel', 'guided_approve', 'approve',
                                     'sync', 'enrollment_approve', 'confirm_backup', 'authority_approve'}:
             self.broker.notify_selection()
         return result

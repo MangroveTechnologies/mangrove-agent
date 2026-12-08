@@ -201,6 +201,10 @@ class GuidedSetup:
                             (canonical(value),))
         return self.status()
 
+    def select_channel(self, identifier, channel_id, expected_token):
+        from src.custody.channel_recovery import select_existing
+        return select_existing(self, identifier, channel_id, expected_token)
+
     def _context(self):
         from src.config import app_config
         network = str(app_config.X402_NETWORK)
@@ -293,9 +297,12 @@ class GuidedSetup:
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass  # Optional display metadata cannot disable wallet setup.
         from src.custody.wallet_selection import describe
+        from src.custody.channel_recovery import inventory
+        channels = inventory(self, value)
         return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
                 'wallet_selection': describe(self.policy, value, chain, origin),
                 'channel_salt': selected_salt, 'channel_id': channel_id,
+                'channel_selection_source': (selected_channel or {}).get('source'), 'channel_inventory': channels,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
                 'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
                 'accounting_refresh': value.get('accounting_refresh'),

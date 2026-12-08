@@ -63,6 +63,15 @@ it does not prepare a deposit, collect a payment, or release a hold. A matching
 fresh receipt is reused without another sign-in request. The receipt must pass
 the pinned signature, wallet, network, service, challenge, and accounting checks.
 
+**Escrow channels** lists existing channels from fresh, custody-verified signed
+accounting. Select a ready channel and confirm **Use this channel** to restore its
+selection without another deposit. Custody rechecks wallet, network, service,
+authorizers, token and withdrawal terms; reviewed or withdrawing channels cannot
+be selected. The previous setup is archived and a new agent acknowledgment is
+required. Existing charges, reservations, spending limits and signatures remain
+unchanged. Every new batch signature must match the acknowledged wallet and
+channel; exact recovery of previously signed requests remains available.
+
 Verified balances on channels under review remain shown as allocated escrow,
 with their restriction stated separately. If a held channel has no verified
 accounting, the screen labels the known subtotal as partial and retains the

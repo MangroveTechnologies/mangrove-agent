@@ -2,6 +2,7 @@
 import re
 
 REASONS = {
+    "CUSTODY_CHANNEL_MISMATCH": "Payment channel changed. Refresh the wallet selection before making a new payment.",
     "CUSTODY_SELECTION_NOT_READY": "Wait for the selected wallet to finish synchronizing with the agent.",
     "CUSTODY_WALLET_MISMATCH": "The request wallet differs from the selected wallet. Synchronize the agent before making a new request.",
     "CUSTODY_PAYMENT_POLICY": "The payment wallet, network, recipient, amount or validity does not match the approved policy.",

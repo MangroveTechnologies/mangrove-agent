@@ -134,7 +134,12 @@ class GuardedBatchScheme(BatchSettlementEvmScheme):
         if pending_deposit and not included:
             funding = batch_payment_service.funding_for_tool(key, config.to_dict(), requirements, operation_id, current)
         elif not current or current.get('state') != 'ready' or current.get('canAuthorize') is not True:
-            raise ChannelUnavailable('A ready funded channel is required. No deposit was made.')
+            reason = ('The selected escrow channel requires review. Existing funds remain in escrow.'
+                      if current and current.get('state') == 'review' else
+                      'The selected escrow channel has a pending withdrawal.'
+                      if current and current.get('state') == 'withdrawing' else
+                      'The selected escrow channel is not ready for payments. Refresh its status in Wallet overview.')
+            raise ChannelUnavailable(reason + ' No new deposit was made by this request.')
         context = self._storage.get(key)
         if context is None:
             raise ChannelUnavailable("Channel metadata is missing.")

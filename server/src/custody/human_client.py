@@ -126,6 +126,10 @@ class RemoteApprovals:
     def guided_selection_retry(self, token):
         return self.client.call('guided_selection_retry', {'token': token})
 
+    def guided_select_channel(self, identifier, channel_id, expected_token):
+        return self.client.call('guided_select_channel', {'identifier': identifier,
+            'channel_id': channel_id, 'expected_token': expected_token})
+
     def guided_new_channel(self, identifier, expected_wallet, expected_channel_salt, expected_service_origin):
         return self.client.call('guided_new_channel', {'identifier': identifier,
             'expected_wallet': expected_wallet, 'expected_channel_salt': expected_channel_salt,

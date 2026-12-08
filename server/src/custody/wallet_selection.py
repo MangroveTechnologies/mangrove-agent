@@ -25,7 +25,10 @@ def describe(policy, value, chain, origin):
     token = digest({'version': value.get('selection_version', 'initial'), 'wallet': wallet,
                     'channels': value.get('channel_selections'), 'chain': chain, 'origin': origin,
                     'policy': policy.settings})
-    result = {'token': token, 'wallet': wallet, 'state': 'setup_required'}
+    scope = digest({'wallet': wallet.lower() if wallet else None, 'chain': chain, 'origin': origin})
+    channel = (value.get('channel_selections') or {}).get(scope)
+    salt = channel['salt'] if channel else '0x' + '00' * 32
+    result = {'token': token, 'wallet': wallet, 'channel_salt': salt, 'state': 'setup_required'}
     if not wallet:
         return result
     ready = inspect(policy, wallet_address=wallet, chain_id=chain, origin=origin, batch=True)
@@ -87,7 +90,10 @@ def require_ready(policy, *, token=None, wallet_address=None):
     return selected
 
 
-def require_new_payment(policy, wallet):
+def require_new_payment(policy, wallet, channel_config=None):
     # Existing nonguided installations retain their original policy boundary.
     if stored(policy).get('selected_wallet'):
-        require_ready(policy, wallet_address=wallet)
+        selected = require_ready(policy, wallet_address=wallet)
+        if channel_config is not None and channel_config.get('salt', '').lower() != selected['channel_salt']:
+            from src.custody.refusal_errors import PolicyRefused
+            raise PolicyRefused('CUSTODY_CHANNEL_MISMATCH', 'Request channel differs from acknowledged selection')

@@ -48,8 +48,22 @@ def wallet_permission_message(selection):
                 selection.get('reason'), 'Wallet setup required · Open Wallet & limits.')
 
 
+def channel_status_message(snapshot):
+    inventory = snapshot.get('channel_inventory') or {}
+    if inventory.get('state') != 'verified':
+        return ''
+    selected = next((c for c in inventory.get('channels', []) if c['channel_id'] == snapshot.get('channel_id')), None)
+    if selected and selected.get('can_select'):
+        return ''
+    return ('Escrow channel requires review · Open Escrow channels to choose an existing ready channel.'
+            if selected and selected.get('state') == 'review' else
+            'Selected escrow channel is not ready · Open Escrow channels.')
+
+
 def wallet_setup_status(snapshot):
     state = (snapshot.get('plan') or {}).get('state')
+    if state in {None, 'draft', 'ready'} and channel_status_message(snapshot):
+        return channel_status_message(snapshot)
     if state in {'permissions_pending', 'funding_requested', 'funding_submitting'}:
         message = {
             'permissions_pending': 'Spending approval is syncing in the background.',
@@ -87,6 +101,8 @@ def wallet_launch_status(snapshot):
     state = selection.get('state')
     wallet = (snapshot or {}).get('selected_wallet')
     if state == 'ready' and wallet and selection.get('wallet') == wallet and selection.get('token'):
+        if channel_status_message(snapshot or {}):
+            return False, channel_status_message(snapshot)
         return True, 'Using wallet ' + wallet
     if state == 'setup_required' and selection.get('reason'):
         return False, wallet_permission_message(selection)
@@ -1382,6 +1398,65 @@ def open_screen(controller):
     settings_button.pack(side='right', padx=4)
     dashboard_settings = ttk.Button(dash_bar, text='Manage wallet & limits', command=manage_settings)
     dashboard_settings.pack(side='right')
+    channel_window = [None]
+    def choose_channel():
+        snapshot = guide['snapshot'] or {}
+        if guide['busy'] or request_locked(snapshot.get('plan')):
+            return
+        if channel_window[0] is not None and channel_window[0].winfo_exists():
+            channel_window[0].lift()
+            return
+        inventory = snapshot.get('channel_inventory') or {}
+        if inventory.get('state') != 'verified':
+            task(controller.guided_balance, lambda result: (apply_snapshot(result),
+                 choose_channel() if (result.get('channel_inventory') or {}).get('state') == 'verified'
+                 else status.set('Could not verify escrow channels. Refresh balance to retry.')),
+                 'Verifying existing escrow channels…')
+            return
+        window = tk.Toplevel(root)
+        channel_window[0] = window
+        window.title('Choose escrow channel')
+        window.geometry('760x380')
+        window.transient(root)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill='both', expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        ttk.Label(frame, text='Select existing escrow. No money moves.').grid(row=0, column=0, sticky='w', pady=(0, 12))
+        tree = ttk.Treeview(frame, columns=('channel', 'credit', 'state'), show='headings', selectmode='browse', height=8)
+        for name, title, width in [('channel', 'Channel', 300), ('credit', 'Unspent USDC', 140), ('state', 'Status', 140)]:
+            tree.heading(name, text=title)
+            tree.column(name, width=width, minwidth=80)
+        tree.grid(row=1, column=0, sticky='nsew')
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        scroll.grid(row=1, column=1, sticky='ns')
+        tree.configure(yscrollcommand=scroll.set)
+        records = {c['channel_id']: c for c in inventory.get('channels', [])}
+        for key, item in records.items():
+            tree.insert('', 'end', iid=key, values=(key[:12] + '…' + key[-8:],
+                amount(item['available_micro_usd']), 'Ready' if item['can_select'] else str(item['state']).replace('_', ' ').title()))
+        def select_existing():
+            if not tree.selection():
+                return
+            key = tree.selection()[0]
+            item = records[key]
+            if not item['can_select']:
+                return
+            token = (snapshot.get('wallet_selection') or {}).get('token')
+            details = ('Wallet: ' + snapshot['selected_wallet'] + '\nChannel: ' + key
+                       + '\nAvailable: ' + amount(item['available_micro_usd'])
+                       + '\nNo deposit or spending-limit change. Existing holds remain reserved.')
+            if not confirm_review(window, 'Use existing escrow', details, approve_label='Use this channel'):
+                return
+            window.destroy()
+            channel_window[0] = None
+            task(lambda: controller.guided_select_channel(str(uuid.uuid4()), key, token), apply_snapshot,
+                 'Switching escrow channel. Waiting for agent confirmation…')
+        select_button = ttk.Button(frame, text='Use this channel', command=select_existing, state='disabled')
+        select_button.grid(row=2, column=0, sticky='e', pady=(12, 0))
+        tree.bind('<<TreeviewSelect>>', lambda _: select_button.configure(state='normal'
+                  if tree.selection() and records[tree.selection()[0]]['can_select'] else 'disabled'))
+    channel_button = ttk.Button(dash_bar, text='Escrow channels', command=choose_channel)
     dash_identity = ttk.Frame(dashboard)
     dash_identity.grid(row=1, column=0, sticky='ew', pady=8)
     dash_identity.columnconfigure(0, weight=1)
@@ -1456,6 +1531,11 @@ def open_screen(controller):
         limits, balance = snapshot.get('limits') or {}, snapshot.get('balance') or {}
         plan = snapshot.get('plan') or {}
         has_wallet = bool(snapshot.get('selected_wallet'))
+        if has_wallet and callable(getattr(controller, 'guided_select_channel', None)):
+            channel_button.pack(side='right', padx=8)
+            channel_button.configure(state='disabled' if guide['busy'] or request_locked(snapshot.get('plan')) else 'normal')
+        else:
+            channel_button.pack_forget()
         for widget in (dash_metrics, dashboard_summary):
             widget.grid() if has_wallet else widget.grid_remove()
         dash_identity.grid() if has_wallet or wallet_cache else dash_identity.grid_remove()
