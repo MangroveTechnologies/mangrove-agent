@@ -1128,6 +1128,7 @@ def test_migration_never_prints_a_crafted_skipped_address(custody, protected_dir
 @pytest.mark.parametrize("known", [True, False])
 def test_socket_refusal_reports_only_fixed_reason_and_digest(monkeypatch, known):
     import threading
+
     from src.custody import daemon
     from src.custody.policy import digest
     from src.custody.refusal_errors import PolicyRefused
@@ -1159,8 +1160,8 @@ def test_socket_refusal_reports_only_fixed_reason_and_digest(monkeypatch, known)
 
 
 def test_refusal_diagnostics_preserve_existing_signed_reservations(custody):
-    from src.custody.refusal_errors import PolicyRefused
     from src.custody.policy import digest
+    from src.custody.refusal_errors import PolicyRefused
     wm, wallet, broker, settings = custody
     wm.confirm_backup(wallet.address)
     broker.dispatch(payment(wallet, value=2000))
@@ -1179,7 +1180,7 @@ def test_refusal_diagnostics_preserve_existing_signed_reservations(custody):
 
 def test_public_refusal_codes_reject_arbitrary_error_values():
     from src.custody.client import CustodyRefused
-    from src.custody.refusal_errors import public_code, diagnostic_id
+    from src.custody.refusal_errors import diagnostic_id, public_code
     assert public_code('private exception') is None
     assert diagnostic_id('private exception') is None
     assert CustodyRefused('fixed', code='private exception').code == 'SIGNING_ERROR'
@@ -1199,10 +1200,11 @@ def test_existing_audit_schema_migrates_without_changing_signed_state(custody):
 
 
 def test_client_does_not_reflect_untrusted_refusal_text(monkeypatch):
+    import stat
     from types import SimpleNamespace
+
     from src.config import app_config
     from src.custody import client
-    import stat
     monkeypatch.setattr(app_config, 'CUSTODY_SOCKET', '/synthetic/agent.sock')
     monkeypatch.setattr(app_config, 'CUSTODY_UID', os.getuid() + 100)
     monkeypatch.setattr(client, 'check_ancestors', lambda *a, **k: None)

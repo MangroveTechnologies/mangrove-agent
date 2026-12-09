@@ -8,7 +8,6 @@ and spending-policy changes are deliberately absent.
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import importlib.util
 import json
@@ -24,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -923,7 +923,7 @@ def claude_terminal():
 
 def claude_session():
     """Start existing constrained chat with only the restricted user's environment."""
-    record = protected_record()
+    protected_record()
     settings = json.loads(POLICY.read_text())
     agent = account(AGENT)
     if (agent is None or os.geteuid() != agent.pw_uid
