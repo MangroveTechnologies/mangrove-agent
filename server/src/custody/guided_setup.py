@@ -145,6 +145,21 @@ class GuidedSetup:
             return read_balances(wallet, service_terms=service)
         return read_balances(wallet)
 
+    def _balance_scope(self, value):
+        chain, origin = self._context()
+        selected = self._selection(value, value['selected_wallet'])
+        return [value['selected_wallet'], chain, origin, (selected or {}).get('salt', DEFAULT_CHANNEL_SALT)]
+
+    def _display_balance(self, value):
+        from src.custody.balance_refresh import failed_balance
+        scope = self._balance_scope(value)
+        previous = value.get('balance') or {}
+        try:
+            result = self._balances(value['selected_wallet'])
+        except Exception:  # noqa: BLE001 -- raw RPC errors are not display data
+            result = failed_balance(previous if previous.get('scope') == scope else None)
+        return {**result, 'scope': scope}
+
     def _selection(self, value, wallet):
         chain, origin = self._context()
         scope = digest({'wallet': wallet.lower() if wallet else None, 'chain': chain, 'origin': origin})
@@ -227,7 +242,7 @@ class GuidedSetup:
         chain, _ = self._context()
         rule = self.policy.settings.get('x402', {})
         matching = wallet and rule.get('wallet_address', '').lower() == wallet.lower() and rule.get('chain_id') == chain
-        used = self.spending._used()
+        used = self.spending._used(wallet, chain)
         cap = integer(rule.get('lifetime_micro_usd', 0)) if matching else 0
         maximum = integer(rule.get('max_payment_micro_usd', DEFAULT_PAYMENT)) if matching else DEFAULT_PAYMENT
         return {'total_micro_usd': cap, 'used_micro_usd': used, 'remaining_micro_usd': max(0, cap-used),
@@ -255,6 +270,10 @@ class GuidedSetup:
             plan.update(state='needs_review', error_code='PERMISSION_REVIEW_REQUIRED')
             return
         plan['state'] = 'funding_requested' if terms['funding_micro_usd'] else 'ready'
+
+    def reconcile_funding(self, channel_id, transactions, expected_token):
+        from src.custody.funding_provenance import reconcile
+        return reconcile(self, channel_id, transactions, expected_token)
 
     def status(self, *, agent=False):
         value = self._load()
@@ -285,8 +304,10 @@ class GuidedSetup:
         allocation = Allocation(self.policy)
         challenge = allocation.challenge() if value['selected_wallet'] else None
         self._save(value)
-        balance = value.get('balance') or {'state': 'not_checked', 'wallet_micro_usd': None,
-                                         'escrow_onchain_micro_usd': None, 'checked_at': None}
+        balance = value.get('balance') or {}
+        if balance.get('scope') != self._balance_scope(value):
+            balance = {'state': 'not_checked', 'wallet_micro_usd': None,
+                       'escrow_onchain_micro_usd': None, 'checked_at': None}
         selected_channel = self._selection(value, value['selected_wallet'])
         selected_salt = selected_channel['salt'] if selected_channel else DEFAULT_CHANNEL_SALT
         from src.custody.service_authority import terms
@@ -296,17 +317,26 @@ class GuidedSetup:
                 channel_id = chain_context(value['selected_wallet'], {**terms(self.policy), 'channel_salt': selected_salt})[2]
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass  # Optional display metadata cannot disable wallet setup.
-        from src.custody.wallet_selection import describe
         from src.custody.channel_recovery import inventory
+        from src.custody.wallet_selection import describe
         channels = inventory(self, value)
-        return {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
+        result = {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
                 'wallet_selection': describe(self.policy, value, chain, origin),
                 'channel_salt': selected_salt, 'channel_id': channel_id,
                 'channel_selection_source': (selected_channel or {}).get('source'), 'channel_inventory': channels,
                 'limits': self._limits(value['selected_wallet']), 'balance': balance, 'plan': plan,
-                'allocation': allocation.snapshot(value['selected_wallet']), 'accounting_challenge': challenge,
+                'allocation': allocation.snapshot(value['selected_wallet'], chain), 'accounting_challenge': challenge,
                 'accounting_refresh': value.get('accounting_refresh'),
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 90}
+        from src.custody.financial_summary import summarize
+        result['financial_summary'] = summarize(self.policy, result)
+        return result
+
+    def select_checked(self, wallet_address, expected_token):
+        runtime.require()
+        if self.status()['wallet_selection']['token'] != expected_token:
+            raise ValueError('Wallet selection changed; refresh before selecting')
+        return self.select(wallet_address)
 
     def select(self, wallet_address):
         runtime.require()
@@ -343,11 +373,7 @@ class GuidedSetup:
         runtime.require()
         value = self._load()
         wallet = self._wallet(value['selected_wallet'])
-        try:
-            value['balance'] = self._balances(value['selected_wallet'])
-        except Exception:  # noqa: BLE001 -- RPC payloads/errors are not display data
-            value['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
-                                'escrow_onchain_micro_usd': None, 'checked_at': None}
+        value['balance'] = self._display_balance(value)
         try:
             Allocation(self.policy).reconcile_returns(value['selected_wallet'])
         except Exception:  # noqa: BLE001 -- a return scan cannot invalidate a successful wallet read
@@ -356,30 +382,78 @@ class GuidedSetup:
             from src.custody.accounting_refresh import refresh_accounting
             state = refresh_accounting(self.policy, wallet.address, self._context()[0])
             value['accounting_refresh'] = {'state': state, 'checked_at': int(time.time())}
-        except Exception:  # noqa: BLE001 -- never expose identity proofs or raw service errors
-            value['accounting_refresh'] = {'state': 'unavailable', 'checked_at': int(time.time())}
+        except Exception as error:  # noqa: BLE001 -- only allowlisted diagnostic codes leave custody
+            from src.custody.accounting_refresh import failure_code
+            value['accounting_refresh'] = {'state': 'unavailable', 'checked_at': int(time.time()),
+                                         'error_code': failure_code(error)}
         self._save(value)
         from src.custody.channel_recovery import recover_automatically
         if recover_automatically(self):
             # Never display the previous channel's balance under the recovered ID.
             refreshed = self._load()
             refreshed['accounting_refresh'] = value['accounting_refresh']
-            try:
-                refreshed['balance'] = self._balances(refreshed['selected_wallet'])
-            except Exception:  # noqa: BLE001 -- preserve selection, no raw RPC errors
-                refreshed['balance'] = {'state': 'unavailable', 'wallet_micro_usd': None,
-                                        'escrow_onchain_micro_usd': None, 'checked_at': None}
+            refreshed['balance'] = self._display_balance(refreshed)
             self._save(refreshed)
         return self.status()
 
-    def _summary(self, wallet, total, funding):
+    def _budget_terms(self, wallet, remaining):
+        """Translate a funds-backed remaining budget without resetting exposure."""
+        remaining = integer(remaining, minimum=1)
+        chain, _ = self._context()
+        allocation = Allocation(self.policy).snapshot(wallet, chain)
+        if (allocation['accounting_state'] != 'current'
+                or allocation['actual_spent_micro_usd'] is None
+                or allocation['escrow_allocation_micro_usd'] is None
+                or allocation['pending_deposit_micro_usd']
+                or allocation['exposure_hold_micro_usd']):
+            raise ValueError('Refresh accounting and resolve existing holds before changing the budget')
+        status = self.status()
+        financial = status['financial_summary']
+        if (status['selected_wallet'] != wallet or financial['accounting_state'] != 'current'
+                or financial['restricted_escrow_micro_usd'] != 0):
+            raise ValueError('Escrow needs review; existing funds remain reserved')
+        if status['wallet_selection']['state'] not in {'ready', 'setup_required'}:
+            raise ValueError('Wait for the wallet selection acknowledgement')
+        if any(item.get('channel_id') == status['channel_id'] and item.get('state') in {'review', 'withdrawing', 'pending'}
+               for item in status['channel_inventory'].get('channels', [])):
+            raise ValueError('Resolve the original channel review before changing funding')
+        balance = self._balances(wallet)
+        if balance.get('state') != 'verified':
+            raise ValueError('Wallet balance could not be verified')
+        latest = Allocation(self.policy).snapshot(wallet, chain)
+        bound_fields = ('accounting_state', 'actual_spent_micro_usd', 'escrow_allocation_micro_usd',
+                        'pending_deposit_micro_usd', 'exposure_hold_micro_usd', 'committed_micro_usd')
+        if any(latest[field] != allocation[field] for field in bound_fields):
+            raise ValueError('Accounting changed while checking funds; refresh and review again')
+        cash = integer(balance['wallet_micro_usd'])
+        spent = allocation['actual_spent_micro_usd']
+        escrow = allocation['escrow_allocation_micro_usd']
+        minimum = max(0, allocation['committed_micro_usd'] - spent,
+                      self._limits(wallet)['used_micro_usd'] - spent)
+        if remaining < minimum:
+            raise ValueError('Budget must include the funds already reserved in escrow')
+        if remaining > cash + escrow:
+            raise ValueError('Budget cannot exceed verified wallet funds plus existing escrow')
+        return {'remaining_budget_micro_usd': remaining, 'actual_spent_micro_usd': spent,
+                'wallet_micro_usd': cash, 'escrow_micro_usd': escrow,
+                'minimum_budget_micro_usd': minimum}
+
+    def budget_plan(self, remaining_budget_micro_usd, funding_micro_usd):
+        runtime.require()
+        return self.plan(None, funding_micro_usd,
+                         remaining_budget_micro_usd=integer(remaining_budget_micro_usd, minimum=1))
+
+    def _summary(self, wallet, total, funding, remaining_budget=None):
         from src.config import app_config
         self._wallet(wallet, backup=True)
+        budget = self._budget_terms(wallet, remaining_budget) if remaining_budget is not None else None
+        if total is None and budget is not None:
+            total = budget['actual_spent_micro_usd'] + budget['remaining_budget_micro_usd']
         total, funding = integer(total, minimum=1), integer(funding)
         limits = self._limits(wallet)
-        if total > MAX_LIMIT or total < max(limits['used_micro_usd'], Allocation(self.policy).components()['committed']) or funding > MAX_LIMIT or (funding and funding < 5_000_000):
-            raise PlanRefused('PLAN_ALLOWANCE_LIMIT')
         chain, origin = self._context()
+        if total > MAX_LIMIT or total < max(limits['used_micro_usd'], Allocation(self.policy).components(wallet, chain)['committed']) or funding > MAX_LIMIT or (funding and funding < 5_000_000):
+            raise PlanRefused('PLAN_ALLOWANCE_LIMIT')
         per_payment = limits['max_payment_micro_usd'] or DEFAULT_PAYMENT
         rule = self.policy.approval_base_settings.get('x402', {})
         existing = rule.get('wallet_address', '').lower() == wallet.lower() and rule.get('chain_id') == chain
@@ -387,10 +461,10 @@ class GuidedSetup:
         if enrollment:
             per_payment = enrollment['per_payment_micro_usd']
         if funding:
-            if funding + Allocation(self.policy).components()['committed'] > total:
+            if funding + Allocation(self.policy).components(wallet, chain)['committed'] > total:
                 raise PlanRefused('PLAN_UNALLOCATED_LIMIT')
             try:
-                balance = self._balances(wallet)
+                balance = {'wallet_micro_usd': budget['wallet_micro_usd']} if budget is not None else self._balances(wallet)
             except Exception:
                 raise PlanRefused('PLAN_BALANCE_UNAVAILABLE') from None
             if balance['wallet_micro_usd'] < funding:
@@ -415,11 +489,18 @@ class GuidedSetup:
                    'funding_mode': 'standalone_funding',
                    'funding_charge_micro_usdc': 1 if funding else 0,
                    'withdraw_delay_seconds': int(app_config.X402_BATCH_WITHDRAW_DELAY)}
+        if budget is not None:
+            if total != budget['actual_spent_micro_usd'] + budget['remaining_budget_micro_usd']:
+                raise ValueError('Spending changed; review the budget again')
+            if (funding > budget['wallet_micro_usd']
+                    or funding + budget['minimum_budget_micro_usd'] > remaining_budget):
+                raise ValueError('Deposit exceeds current funds or remaining budget')
+            summary['budget_review'] = budget
         summary['permission_revision'] = self.spending.status(wallet, chain)['revision'] if existing else None
         summary['channel_id'] = chain_context(wallet, {**service, 'channel_salt': summary['channel_salt']})[2]
         return summary, enrollment
 
-    def plan(self, total_limit_micro_usd, funding_micro_usd):
+    def plan(self, total_limit_micro_usd, funding_micro_usd, remaining_budget_micro_usd=None):
         runtime.require()
         value = self._load()
         old = value.get('plan')
@@ -436,7 +517,7 @@ class GuidedSetup:
             raise PlanRefused('PLAN_EXISTING_REQUEST')
         if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
             raise PlanRefused('PLAN_EXISTING_REQUEST')
-        summary, enrollment = self._summary(value['selected_wallet'], total_limit_micro_usd, funding_micro_usd)
+        summary, enrollment = self._summary(value['selected_wallet'], total_limit_micro_usd, funding_micro_usd, remaining_budget_micro_usd)
         reviewed = digest({'summary': summary, 'base': self.policy.approval_base_settings, 'enrollment': enrollment})
         if old and old['state'] == 'draft' and old['review_digest'] == reviewed:
             return self.status()
@@ -453,7 +534,7 @@ class GuidedSetup:
             raise ValueError('Review the current setup terms')
         if plan['state'] != 'draft':
             return self.status()  # Exact replay never creates a second approval.
-        summary, enrollment = self._summary(value['selected_wallet'], plan['summary']['total_limit_micro_usd'], plan['summary']['funding_micro_usd'])
+        summary, enrollment = self._summary(value['selected_wallet'], plan['summary']['total_limit_micro_usd'], plan['summary']['funding_micro_usd'], (plan['summary'].get('budget_review') or {}).get('remaining_budget_micro_usd'))
         if digest({'summary': summary, 'base': self.policy.approval_base_settings, 'enrollment': enrollment}) != review_digest:
             raise ValueError('Wallet, policy or usage changed; review again')
         if any(r['state'] in {'pending', 'approved_pending_sync'} for r in self.spending.list_requests()):
@@ -491,6 +572,11 @@ class GuidedSetup:
             if record is None or record['state'] == 'pending':
                 summary = plan['summary']
                 enrollment = plan.get('enrollment')
+                if summary.get('budget_review'):
+                    checked, _ = self._summary(summary['wallet_address'], summary['total_limit_micro_usd'],
+                                               summary['funding_micro_usd'], summary['budget_review']['remaining_budget_micro_usd'])
+                    if checked != summary:
+                        raise ValueError('Budget terms changed; a new review is required')
                 if enrollment:
                     # Enrollment may already be durable when a process stops
                     # before creating its receipt. Its original review binds
@@ -499,7 +585,7 @@ class GuidedSetup:
                     if current != enrollment:
                         raise ValueError('Terms changed; a new review is required')
                 else:
-                    current, _ = self._summary(summary['wallet_address'], summary['total_limit_micro_usd'], summary['funding_micro_usd'])
+                    current, _ = self._summary(summary['wallet_address'], summary['total_limit_micro_usd'], summary['funding_micro_usd'], (summary.get('budget_review') or {}).get('remaining_budget_micro_usd'))
                     if digest({'summary': current, 'base': self.policy.approval_base_settings, 'enrollment': None}) != plan['review_digest']:
                         raise ValueError('Terms changed; a new review is required')
                 if enrollment:
@@ -635,7 +721,8 @@ class GuidedSetup:
                     from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
 
                     from src.services.batch_payment_service import (
-                        confirm_deposit_transaction, verify_included_deposit_transaction,
+                        confirm_deposit_transaction,
+                        verify_included_deposit_transaction,
                     )
                     # These immutable terms were validated before exact human
                     # approval. Expiry cannot prevent recovering a mined receipt.

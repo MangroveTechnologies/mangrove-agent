@@ -150,6 +150,7 @@ class AuditSync:
     def status(self):
         runtime.require()
         return {'enabled': self.enabled, 'provenance': 'self_enrolled_device',
+                'retryable': self.db.execute("SELECT count(*) FROM custody_audit_outbox WHERE state='needs_review' AND envelope IS NOT NULL AND error_code IN ('delivery_unavailable','invalid_acknowledgment')").fetchone()[0],
                 'counts': dict(self.db.execute('SELECT state,count(*) FROM custody_audit_outbox GROUP BY state').fetchall()),
                 'issues': [dict(event_id=r[0] if valid_uuid(r[0]) else None, state=r[1], error_code=r[2]) for r in self.db.execute(
                     "SELECT event_id,state,error_code FROM custody_audit_outbox WHERE error_code IS NOT NULL ORDER BY rowid LIMIT 20").fetchall()]}
@@ -158,9 +159,8 @@ class AuditSync:
         """Explicit human retry of delivery failures, never malformed events."""
         runtime.require()
         with self.db:
-            self.db.execute("DELETE FROM custody_audit_outbox WHERE state='needs_review' AND envelope IS NULL")
             self.db.execute("UPDATE custody_audit_outbox SET state='pending',attempts=0,retry_at=0 "
-                            "WHERE state='needs_review' AND envelope IS NOT NULL AND error_code!='conflict'")
+                            "WHERE state='needs_review' AND envelope IS NOT NULL AND error_code IN ('delivery_unavailable','invalid_acknowledgment')")
         return self.status()
 
     def sync_pending(self, limit=10, *, dispatch_lock=None):

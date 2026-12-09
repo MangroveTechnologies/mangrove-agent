@@ -123,7 +123,7 @@ class GuardedBatchScheme(BatchSettlementEvmScheme):
         config = self.build_channel_config(requirements)
         key = compute_channel_id(config, str(requirements.network)).lower()
         recover_channel_operation(key)
-        inventory = batch_payment_service.status()
+        inventory = batch_payment_service.status(accounting=True)
         current = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
         operation_id = payment_operations.current_operation.get()
         with spend_service._budget_transaction() as conn:

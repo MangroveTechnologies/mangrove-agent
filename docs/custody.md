@@ -63,8 +63,12 @@ it does not prepare a deposit, collect a payment, or release a hold. A matching
 fresh receipt is reused without another sign-in request. The receipt must pass
 the pinned signature, wallet, network, service, challenge, and accounting checks.
 
-The desktop checks balances in the background on wallet changes and at most once
-per minute while open. Fresh signed accounting automatically restores an eligible
+The desktop checks balances on opening, explicit refresh, wallet/channel changes,
+and funding completion, not on an idle timer. Local status reads and wallet
+acknowledgement continue without renewing accounting. A new paid batch request
+obtains signed accounting during its channel-status check and passes it to
+custody before signing; approved funding progress can also refresh accounting.
+Fresh signed accounting automatically restores an eligible
 existing channel when the current channel is unusable. A working channel stays
 selected; otherwise the largest available channel is chosen (channel ID breaks
 ties). Active setup drafts and pending approvals defer recovery. No deposit or
@@ -80,8 +84,10 @@ Verified balances on channels under review remain shown as allocated escrow,
 with their restriction stated separately. If a held channel has no verified
 accounting, the screen labels the known subtotal as partial and retains the
 missing channel's hold. Signed accounting expires after sixty seconds: the
-escrow card then says **Refresh to verify** instead of displaying an old balance
-as current. A failed refresh is reported separately from the independently
+escrow card retains the same-scope last checked amount with **refresh to verify**.
+A neutral notice replaces the current-status banner; cached amounts cannot
+enable Claude, approvals or signatures. Switching wallet, channel or policy
+clears this display cache. A failed refresh is reported separately from the independently
 checked wallet balance. Use **Refresh balance** again to verify the figures;
 there is no automatic repeated sign-in or paid call.
 
@@ -271,6 +277,20 @@ shown in Terminal. Failures point to that log and do not report success. Passwor
 prompts remain directly on the human Terminal and are never captured in this log.
 The following restricted-account prompt identifies which password is needed;
 after login, progress messages explain workspace preparation and first startup.
+
+Password prompts name the account and purpose before macOS reads any input:
+the administrator password authorizes software installation; a new
+`mangrove-agent` password is created once and reused for restricted-agent startup
+and **Open Claude**. Existing accounts keep their passwords. The non-login
+`_mangrove_custody` service does not request a user password. Native password entry
+stays hidden; Return submits it and Ctrl-C cancels. Claude account sign-in is a
+separate step after the restricted-account login.
+
+The local candidate updater now hands off to restricted-agent startup after
+verifying the installed revision and clearing the administrator ticket. It only
+reports both components ready after that startup succeeds. If login or startup
+is interrupted, it distinguishes installed software from the incomplete agent
+handoff and prints the resume command; it does not undo or repeat wallet actions.
 
 In that independent human window, review the source revision and public service
 destination, then type `INSTALL`. Production is the default with no environment
@@ -875,59 +895,26 @@ The agent RPC has no backup or export capability. An imported private-key wallet
 has no recovery phrase; its backup is labeled as a private key. Wallet import
 also starts masked and offers Show/Hide and Cancel.
 
-### Desktop visual theme
+### Desktop and private-dialog verification
 
-The approval app uses a dedicated dark teal theme with portable ttk elements,
-so macOS does not replace primary actions with default grey buttons. The active
-setup step and navigation are highlighted. Review separates spending permission,
-escrow funding, and wallet/network context; restrictions and verification failures
-appear above the sections. The overview labels current-channel escrow separately
-from total allocation details. Unallocated allowance is permission, not funds.
-Funding offers existing escrow or a separately approved new deposit. Long details
-remain available on demand, and the decision footer stays outside scrolling content.
+The Tauri/React wallet owns overview, wallet selection, spending setup, escrow,
+history and recovery presentation. The old Python dashboard, theme, picker and
+layout-patch command are removed. Its display-only tests were retired; controller,
+accounting and financial-hold tests remain, importing their current modules.
 
-### Wallet management appearance and network
+Private create/import/backup actions still use authenticated Python dialogs.
+They mask secrets, require explicit human actions, clear owned clipboard content
+on close, and prevent duplicate actions. No secret is returned to the WebView.
 
-Manage wallets uses compact wallet rows and rounded action controls. Create and
-Import use the configured custody chain (Base Sepolia for testnet, Base for
-mainnet); there is no independent network picker. The header and confirmation
-show that network. An unrecognized or unavailable chain blocks creation/import
-instead of falling back to testnet. The network displayed when opening a
-confirmation remains the network submitted by that action.
-
-The desktop uses filled navigation controls and content-sized setup summaries,
-with scrolling when the window is small. Installed startup wallet reads run in
-the background so a slow custody response does not block first paint or input.
-
-### Native rendering and responsiveness verification
-
-The native test suite renders only its own synthetic macOS window into an
-NSView bitmap. It compares painted pixels with and without button text for
-normal, hover, focused and disabled states, and recreates the opaque-over-text
-regression as a negative control. It does not capture another application,
-connect to custody or use a real wallet. Full-page captures can be requested
-with `MANGROVE_UI_ARTIFACT_DIR`.
-
-Wallet creation, import, backup display and confirmation still require the
-existing human confirmations and authenticated human endpoint. Their waits run
-in a background thread, with duplicate actions disabled. Hiding the window
-invalidates pending private displays, including after reopening. Uncertain
-operations are not automatically retried.
-
-History polling reads status only. The existing custody reconciliation worker
-sends enrolled audit events. It releases the dispatch lock only around the
-bounded network send; database access and signed acknowledgment validation stay
-serialized. Changed outbox records cannot be overwritten by an older delivery.
-
-Run synthetic checks on macOS with the supported Tk-enabled Python:
+Run the desktop tests with `npm test` from `desktop/`. Run the remaining synthetic
+private-dialog checks on macOS with a supported Tk-enabled Python:
 
 ```bash
 MANGROVE_NATIVE_UI_TEST=1 PYTHONPATH=server /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 -m unittest discover -s server/tests/native -p 'test_*.py'
 ```
 
-Native tests open, resize and close synthetic windows automatically. Leave those
-windows running until the test command finishes; no manual approval or closing
-is needed. Timer teardown is checked before the next Tk window is created.
+These native tests open and close only synthetic private dialogs. No real wallet
+or custody service is used. Do not interact with the test windows.
 
 ### Paid tools while an included deposit finalizes
 
@@ -1003,3 +990,223 @@ or new configuration is required; custody adds a local ordering-anchor table on
 startup without modifying the signing journal. Local verification should use the
 existing selected wallet, Resume original setup, and a new permission-only review.
 This fixes approval recovery; it does not bypass accounting or paid-request checks.
+
+### Wallet-scoped allocation accounting
+
+Guided custody allowance accounting is scoped to the wallet and chain. Original
+`usage`, `slot_claims`, signatures, deposit proposals, approval receipts and exact
+retry identities remain intact. Explicit nonguided administrator signing ceilings
+retain their installation-wide semantics; enrollment does not silently widen them.
+
+The additive `allowance_channel_owners` table retains channel ownership derived
+from validated channel configurations. Startup backfills it from original custody
+deposit proposals and the last custody-verified accounting body. New validated
+signing requests and accepted signed accounting retain that evidence before a
+wallet switch can replace the current snapshot. Direct-payment and deposit replay
+keys already bind wallet and chain. Expired accounting may establish historical
+ownership, but never current spendable credit.
+
+Historical exposure without attributable evidence stays reserved against every
+wallet as `unattributed_hold_micro_usd`. It is not silently assigned to the selected
+wallet, deleted, or treated as a billed charge. Inconsistent ownership or signing
+journals fail closed. A verified attribution moves an existing hold to its proven
+owner without changing the monetary journal. All channels for that owner remain
+included; reviewed funds and uncertain operations are not released by selection.
+
+`guided_status.financial_summary` is a versioned public projection for desktop
+clients. It distinguishes wallet cash, selected-channel credit, eligible escrow
+across channels, pending tool reservations, restricted escrow, lifetime permission,
+commitments and unknown historical holds. Eligible credit uses the existing
+verified channel inventory and subtracts billed charges and reservations, not
+only collected payments. Unknown or stale values are null, never synthetic zero.
+The summary is not permission to pay; every request still passes current custody
+and server checks. No refresh schedule or approval workflow changes with this
+accounting update.
+
+Spending status advertises accounting version 2. The agent mirrors the corrected
+remaining permission once per wallet/approval/accounting version, preserving its
+period and payment journal. Deploy the protected runtime and restricted agent
+source together through the normal reviewed installer. Existing signed approval
+revisions are not rewritten, and no backend schema migration is required. The
+SQLite ownership addition is automatic and idempotent; do not edit live state.
+Older code ignores the extra table but restores its old cross-wallet accounting
+behavior, so rollback must not be mistaken for a successful reconciliation.
+
+Before live acceptance, inspect the installed version and public per-wallet
+accounting, switch wallets and verify acknowledgement, then test only an explicitly
+authorized payment. A remaining restriction on the selected wallet's own funds or
+unattributable history is a separate recovery case, not a reason to raise limits
+or clear holds.
+
+### Balance refresh and display readiness
+
+The native display checks balances once on wallet/channel selection and after an
+observed deposit confirmation/completion. It no longer reads chain balances on
+an idle timer. Refresh balance explicitly checks chain cash and signed accounting;
+opening the Funding step uses the existing reading. Approval, wallet acknowledgement,
+and pending-transaction status tracking continue independently. Funding preparation
+and payment authorization still revalidate their own prerequisites.
+
+After a failed chain refresh, current balance fields remain unavailable. A separate
+`last_verified` record retains the prior reading and timestamp for display only;
+it cannot satisfy a funding balance check. Switching wallets/channels clears the
+old reading. The overview and setup distinguish wallet cash from verified credit
+in the selected escrow after charges and pending payments. Expired accounting
+shows unavailable credit and asks for Refresh balance, never a guessed zero.
+Readiness messages distinguish exhausted permission, empty escrow, reserved payments,
+restricted channels and unverified accounting. They are guidance, not authorization.
+
+### Read-only Tauri desktop shell (local batch 3)
+
+`desktop/` contains the React/TypeScript interface and Tauri native boundary.
+The approved top navigation exposes Overview, Wallet & limits, Escrow, Wallets,
+and History. Default builds use labelled synthetic data and cannot connect to
+installed custody. Run `scripts/run-wallet-preview.sh` for local acceptance.
+
+Financial mutations, imports and recovery secrets remain in the existing
+protected Python screen. The shell has no approval/signing/secret IPC commands.
+Its separately gated installed bridge uses the existing isolated human client
+and an allowlisted public projection, not an HTTP listener or DB access.
+The protected-release path is prepared but neither installed nor live-tested.
+See `desktop/README.md` for scope, tests, and deployment restrictions.
+
+### Local desktop batch 4: budget and funding review
+
+The Tauri preview now includes an editable remaining-budget and escrow wizard,
+with the Mangrove logo and contextual actions. Backup confirmation is hidden
+when already confirmed. See `desktop/README.md` for the local acceptance matrix.
+No installation or live authority is enabled by the default preview build.
+
+`guided_budget_plan` translates verified remaining budget into the existing
+lifetime allowance, retaining signing usage, commitments, and all holds. Draft
+and approval checks bind cash, escrow, actual charges, wallet, channel, service,
+and budget into the existing review digest. Unknown actual charges, stale
+accounting, unresolved exposure, pending deposits, and reviewed channels refuse
+this path. Existing lifetime-limit workflows retain their previous semantics.
+
+The closed desktop setup adapter reuses guided plan/approve/cancel/retry and
+exact escrow approval through the authenticated human channel. It exposes no
+keys, signatures, generic RPC, or unchecked authorization. Live use remains
+behind the immutable installed-release boundary; local acceptance is synthetic.
+
+
+### Local desktop batch 5: wallet management
+
+Wallet creation/import, recovery display and backup confirmation now have focused
+private human dialogs launched from the Tauri Wallets page. Secrets never cross
+the WebView/native request protocol: private import input and recovery display
+stay in the existing protected Python human client. The default local preview
+uses synthetic public wallet metadata only, with no secret input or real keys.
+
+Checked wallet selection binds the displayed context token before the existing
+pending-plan guards, per-wallet policy activation and agent acknowledgement.
+A newly selected wallet receives an explicit balance check; status polling does
+not become balance polling. Wrong-network and unknown-network wallets are omitted
+from the public list. Confirmed backups have no repeat confirmation action.
+All installed-release/role guards remain required; nothing is installed by a
+preview build. Advanced escrow/recovery and private Tk surfaces remain until
+installed acceptance and the remaining migration are complete.
+
+### Historical external funding reconciliation
+
+An enrolled wallet can have funded escrow without retained custody approval
+requests. Signed service balances preserve that funding as external exposure;
+they do not recreate human approval. `guided_reconcile_funding` is available
+only through the authenticated human socket. It accepts an existing channel,
+original public transaction hashes, and the current wallet selection token.
+There is no amount override, approval, signature, transfer, or allowance change.
+
+Custody rebinds the channel to fresh signed service accounting and current
+protected wallet/network/service terms, then independently checks successful
+finalized canonical receipts and exact escrow deposit events. The complete sum
+must equal both the retained external allocation and the finalized on-chain
+gross channel balance. Missing, partial, conflicting or overlapping local
+deposit evidence refuses attribution. All chain reads share one deadline.
+
+Verified provenance is stored separately from approved deposits. Committed
+capacity, observed holds, signing journals and channel restrictions are never
+reduced or rewritten. Fresh matching accounting can classify that capacity as
+verified escrow and display billed charges; expiry, changed funding or local
+deposit overlap returns the display to unverified. A reviewed channel remains
+reviewed, and commitments above the approved allowance still block payment.
+
+The installed `scripts/custody-reconcile-funding.py` is a human Terminal recovery
+entry point, using `--wallet`, `--channel` and one or more `--transaction` values.
+Refresh accounting in the wallet app first. Reconcile one channel at a time and
+inspect the returned totals. Do not run it through the agent, use it to approve
+funding, or substitute service journal status for independent chain evidence.
+The source-side `scripts/wallet-funding-diagnostic.py` projects only public
+funding fields from a read-only service database transaction; it never fetches
+signature-bearing payloads. Neither script is an automatic background repair.
+
+### Discover escrow before activating an allowance
+
+The protected accounting refresh can discover escrow before spending enrollment.
+Its internal `sign_accounting_identity` operation requires the installed pinned
+service's signed metadata, the exact accounting endpoint and current custody
+challenge, the wallet's actual chain, and the existing fixed SIWX message/time
+validation. It is not exposed on either signing RPC interface and does not grant
+general SIWX or spending permission. Empty base identity allowlists remain empty;
+wallet switches and incomplete enrollment do not require broadening them merely
+to inspect balances. Signatures remain inside custody and its bounded HTTP helper.
+
+Before proposing its first spending receipt, custody
+requires fresh signed accounting for that exact wallet and network; if missing,
+it performs one bounded accounting read. Existing imported escrow is therefore
+included in the commitment check before approval. An unavailable read leaves
+payment permission inactive and preserves the enrollment for human recovery.
+No recurring balance polling is introduced.
+
+Refresh failures retain only fixed public diagnostic codes for configuration,
+identity creation, transport, response parsing, and receipt verification. Raw
+exceptions, proofs, response bodies, and signatures are never copied into status.
+An expired display disables review until a successful explicit refresh; a draft
+screen states that its budget has not been approved. Refresh does not approve it.
+
+The SIWX client encodes its fixed payload as base64 JSON without importing the
+SDK's optional extension registry. That registry eagerly imports unrelated Bazaar
+validation, which requires `jsonschema` absent from the minimal custody lock.
+Fresh installation and supported code-update readiness exercise this encoder with
+synthetic public inputs in the installed interpreter, without keys or network.
+Older rollback targets retain their original readiness contract. Wire-format
+parity and a runtime with extension imports blocked are regression-tested.
+
+For managed enrolled wallets, allowance proposal, human approval and local
+activation after acknowledgement each require fresh wallet-scoped accounting.
+The existing commitment checks still run at all three stages. Known commitments
+also constrain enrollment review. Explicit legacy administrator policies retain
+their existing separate workflow; this does not claim control over deposits
+made outside this custody service or an administrator replacing installation
+policy/state. Newly discovered external commitments fail closed.
+
+The overview labels cash in escrow as "In selected escrow" and the approved
+limit less billed charges as "Unspent allowance". Neither is a promise that a
+payment can execute. A blocked wallet shows that status beside its escrow amount,
+and the allowance warning states both committed and approved totals.
+
+### Reopening setup from a development checkout
+
+Standard `setup.sh` installs committed source. If an existing protected installation
+has a different revision and the checkout contains uncommitted changes, setup
+explains the difference and offers `CONTINUE` with the verified installed version
+or `CANCEL` (the default). Continuing does not install the checkout changes or
+approve spending; the normal restricted-agent login and protected app checks still
+run. Development updates use the separately reviewed local-candidate installer.
+An interrupted code update cannot use this option to skip recovery.
+
+The parent setup window accepts either the requested checkout revision or the
+previously verified installed revision, since the human may decline an update.
+It still verifies protected installation state, account identities, socket owners,
+and the running custody service and approval app. Fresh installation from a
+modified checkout stops with a specific source diagnostic before staging anything.
+
+### Desktop startup after the Tauri migration
+
+The stable human LaunchAgent entry remains `scripts/custody-approval.py`, but now
+opens the root-owned `scripts/desktop/Mangrove Wallet.app` bundle through macOS
+LaunchServices. It authenticates the human role and validates bundle ownership
+before launch. Repeated setup brings the existing app forward; Quit ends the
+launcher successfully. A missing or unsafe bundle does not fall back to the
+legacy Python dashboard. The separate Python private dialogs remain available
+through the authenticated desktop bridge. The local-candidate updater reopens
+this desktop entry after installation and restricted-agent synchronization.

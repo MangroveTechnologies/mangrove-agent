@@ -63,9 +63,16 @@ def _read_and_apply_policy():
         remaining = policy.get('remaining_micro_usd')
         if type(remaining) is not int or remaining < 0:
             raise ValidationError('Custody returned an invalid spending allowance.')
+        # Accounting upgrades change the interpretation of remaining authority
+        # without changing an already signed approval revision. Re-sync once,
+        # retaining the agent ledger and all past usage.
+        revision = policy['revision']
+        if policy.get('accounting_version') == 2:
+            from src.custody.policy import digest
+            revision = digest({'revision': revision, 'accounting_version': 2, **identity})
         state = spend_service._get_state(conn)
         old = conn.execute('SELECT revision FROM x402_policy_sync WHERE id=1').fetchone()
-        if old and old[0] == policy['revision']:
+        if old and old[0] == revision:
             return policy
         spent = spend_service._spent_micro_usd(state['period_id'], conn)
         # The local period may have a different history than custody's lifetime
@@ -74,5 +81,5 @@ def _read_and_apply_policy():
                                     exhausted=int(remaining == 0), exhausted_at=None, exhausted_reason=None)
         conn.execute('INSERT INTO x402_policy_sync(id,revision,approval_id) VALUES(1,?,?) '
                      'ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,approval_id=excluded.approval_id',
-                     (policy['revision'], identifier))
+                     (revision, identifier))
         return policy

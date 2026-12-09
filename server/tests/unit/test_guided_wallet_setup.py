@@ -239,6 +239,22 @@ def test_accounting_receipt_relay_cannot_approve_or_block_deposit(guided, monkey
     assert bridge.progress().get('bridge_error') is None
 
 
+@pytest.mark.parametrize('state', [None, 'draft', 'ready'])
+def test_idle_acknowledgement_never_polls_accounting(guided, monkeypatch, state):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan'] = None if state is None else {**snapshot['plan'], 'state': state}
+    snapshot['wallet_selection'] = {'token': 'current', 'wallet': ADDRESS, 'state': 'ready'}
+    snapshot['accounting_challenge'] = 'aa' * 32
+    request = Mock()
+    monkeypatch.setattr(batch, 'request', request)
+    for _ in range(5):
+        bridge._background_tick()
+    request.assert_not_called()
+    report.assert_any_call('wallet_selection_ack', {'token': 'current', 'wallet_address': ADDRESS})
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
 @pytest.mark.parametrize('mode', ['api-key', 'oauth'])
 def test_non_wallet_mode_never_contacts_custody(monkeypatch, mode):
     monkeypatch.setattr(bridge.app_config, 'MANGROVE_ACCESS_MODE', mode)
@@ -509,6 +525,21 @@ def test_existing_approved_wallet_switch_mirrors_before_ack_without_new_plan(gui
         return {'state': 'ready'}
     report.side_effect = ack
     assert bridge._mirror(snapshot)
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_draft_does_not_deadlock_existing_wallet_acknowledgement(guided):
+    snapshot, readiness, config, report, prepare, submit = guided
+    snapshot['plan']['state'] = 'draft'
+    snapshot['plan']['summary']['total_limit_micro_usd'] = 11_000_000
+    readiness['limits']['lifetime_micro_usd'] = 8_000_000
+    snapshot['wallet_selection'] = {'token': 'after-restart', 'wallet': ADDRESS, 'state': 'sync_failed'}
+    draft = copy.deepcopy(snapshot['plan'])
+    bridge.progress()
+    report.assert_called_once_with('wallet_selection_ack', {'token': 'after-restart', 'wallet_address': ADDRESS})
+    assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == 8
+    assert snapshot['plan'] == draft
     prepare.assert_not_called()
     submit.assert_not_called()
 

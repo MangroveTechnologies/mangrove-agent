@@ -49,7 +49,30 @@ def approvals(tmp_path, monkeypatch):
         return httpx.Response(200, json=body, request=httpx.Request('POST', url))
 
     monkeypatch.setattr(receipt_transport, 'post_json', post)
-    yield SimpleNamespace(store=store, policy=policy, wallet=account.address.lower(), posted=posted)
+    state = SimpleNamespace(store=store, policy=policy, wallet=account.address.lower(), posted=posted, accounting_key=key)
+
+    def refresh_accounting(policy, wallet, chain):
+        import time
+
+        from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
+
+        from src.custody.allocation import DOMAIN as ACCOUNTING_DOMAIN
+        from src.custody.allocation import Allocation
+        from src.services.x402_inspection import TOKENS
+        allocation = Allocation(policy)
+        now = int(time.time())
+        challenge = allocation.challenge(wallet, chain, 'https://service.example')
+        body = dict(version=1, service_origin='https://service.example', wallet_address=wallet.lower(),
+                    network=f'eip155:{chain}', receiver='0x'+'22'*20, asset=TOKENS[f'eip155:{chain}'],
+                    escrow=BATCH_SETTLEMENT_ADDRESS, challenge=challenge, issued_at=now, expires_at=now+60, channels=getattr(state, 'accounting_channels', []))
+        signed = {'body': body, 'signature': state.accounting_key.sign((ACCOUNTING_DOMAIN+canonical(body)).encode()).hex()}
+        with policy.db:
+            allocation.accept_accounting(signed, wallet, chain, 'https://service.example')
+        return 'refreshed'
+
+    state.refresh_accounting = refresh_accounting
+    monkeypatch.setattr('src.custody.accounting_refresh.refresh_accounting', refresh_accounting)
+    yield state
     policy.db.close()
 
 
@@ -302,6 +325,14 @@ def test_local_budget_sync_keeps_period_spend_and_ledger(tmp_path, monkeypatch):
         assert spend_service.list_payments() == ledger
         service._read_and_apply_policy()
         assert spend_service.get_status() == after
+        # A custody accounting upgrade must refresh the mirror even when the
+        # signed approval revision is unchanged. No ledger or period is reset.
+        response.update(accounting_version=2, remaining_micro_usd=20_000_000)
+        service._read_and_apply_policy()
+        assert spend_service.get_status()['remaining_usd'] == 20
+        assert spend_service.get_status()['spent_usd'] == 7
+        assert spend_service.get_status()['period_id'] == before['period_id']
+        assert spend_service.list_payments() == ledger
         response['policy_valid'] = False
         from src.shared.errors import ValidationError
         with pytest.raises(ValidationError, match='reconciliation'):
@@ -314,3 +345,30 @@ def test_local_budget_sync_keeps_period_spend_and_ledger(tmp_path, monkeypatch):
 def test_invalid_or_already_spent_allowance_rejected(approvals, cap):
     with pytest.raises(ValueError):
         propose(approvals, cap)
+
+
+def test_scoped_history_keeps_old_unresolved_requests_reachable(approvals):
+    store = approvals.store
+    import json
+    original = str(uuid.uuid4())
+    def insert(identifier, wallet, chain, state):
+        terms = {'wallet_address': wallet, 'chain_id': chain, 'expires_at': 4102444800}
+        store.db.execute('INSERT INTO spending_requests VALUES(?,?,?,?,?,NULL,NULL)',
+                         (identifier, json.dumps(terms), 'd'*64, 'b'*64, state))
+    insert(original, approvals.wallet, 84532, 'approved_pending_sync')
+    for i in range(130):
+        insert(str(uuid.uuid4()), approvals.wallet, 84532, 'rejected')
+        insert(str(uuid.uuid4()), '0x'+'ff'*20, 84532, 'pending')
+        insert(str(uuid.uuid4()), approvals.wallet, 8453, 'pending')
+    store.db.commit()
+    found, cursor = [], None
+    while True:
+        page = store.history_page(approvals.wallet, 84532, cursor)
+        found.extend(page['records'])
+        cursor = page['next']
+        if cursor is None: break
+    assert len(found) == 131
+    assert len({r['approval_id'] for r in found}) == 131
+    assert found[-1]['approval_id'] == original
+    assert found[-1]['state'] == 'approved_pending_sync'
+    assert all(r['request']['wallet_address'] == approvals.wallet and r['request']['chain_id'] == 84532 for r in found)

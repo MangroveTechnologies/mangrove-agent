@@ -160,6 +160,11 @@ def install(args):
     low_level = installer_module()
     for username in (args.agent_user, *([args.custody_user] if custody else [])):
         low_level.require_no_sudo_authority(username)
+    if getattr(args, 'human_user', None):
+        spec = importlib.util.spec_from_file_location('wallet_release', ROOT / 'scripts/wallet_release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        release.validate_source(ROOT)
     if protect:
         print('Protecting Python framework version:', runtime, flush=True)
         run('/usr/sbin/chown', '-hRP', 'root:wheel', runtime)

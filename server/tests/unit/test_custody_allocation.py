@@ -427,7 +427,7 @@ def test_external_escrow_hold_cannot_be_consumed_by_new_deposit(allocation):
         a.policy.sign(request['operation'], request['arguments'], lambda: pytest.fail('External allocation was reused'))
 
 
-def test_selected_wallet_snapshot_cannot_hide_other_wallet_history(allocation):
+def test_unenrolled_wallet_snapshot_has_no_permission_or_foreign_commitments(allocation):
     a, channel, key = allocation
     args, record = prepare(a, channel)
     sign(a, args)
@@ -435,7 +435,9 @@ def test_selected_wallet_snapshot_cannot_hide_other_wallet_history(allocation):
         a.confirmed(record['identifier'], 100)
     accept(a, channel, receipt(a, channel, key, 0))
     assert a.snapshot('0x'+'99'*20)['actual_spent_micro_usd'] is None
-    assert a.snapshot('0x'+'99'*20)['unallocated_micro_usd'] == 4_000_000
+    assert a.snapshot('0x'+'99'*20)['unallocated_micro_usd'] == 0
+    assert a.snapshot('0x'+'99'*20)['committed_micro_usd'] == 0
+    assert a.snapshot(channel[0].address)['committed_micro_usd'] == 6_000_000
 
 
 def test_renewal_cannot_shorten_signed_authorization_deadline(allocation):
@@ -547,3 +549,22 @@ def test_accounting_rejects_malformed_inclusion_metadata(allocation, fields):
     value['signature'] = key.sign((DOMAIN+canonical(value['body'])).encode('ascii')).hex()
     with pytest.raises(ValueError, match='funding evidence'):
         accept(a, channel, value)
+
+
+def test_second_channel_cannot_take_six_plus_five_above_eight(allocation):
+    a, original, _ = allocation
+    for scope in ('x402', 'x402_batch'):
+        a.policy._base_settings[scope]['lifetime_micro_usd'] = 8_000_000
+    args, record = prepare(a, original, 6_000_000)
+    sign(a, args)
+    with a.db:
+        a.confirmed(record['identifier'], 100)
+    second = (original[0], {**original[1], 'salt': '0x'+'77'*32})
+    before = a.components()
+    signatures = a.db.execute('SELECT * FROM signatures').fetchall()
+    with pytest.raises(ValueError, match='unallocated'):
+        prepare(a, second, 5_000_000)
+    assert a.components() == before
+    assert a.components()['committed'] == 6_000_000
+    assert a.db.execute('SELECT * FROM signatures').fetchall() == signatures
+    assert a.total() == 8_000_000

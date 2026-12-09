@@ -56,6 +56,9 @@ class Policy:
         initialize_allocation(self.db)
         from src.custody.allocation import Allocation
         Allocation(self).adopt_existing()
+        from src.custody.allocation_scope import initialize as initialize_scope
+        with self.db:
+            initialize_scope(self.db)
 
     @property
     def approval_base_settings(self):
@@ -79,6 +82,12 @@ class Policy:
         return total
 
     def _budget_usage(self, scope: str) -> int:
+        if scope in {'x402', 'x402_deposits'} and 'enrollment_revision' in self.approval_base_settings:
+            from src.custody.allocation_scope import budget_usage, selected
+            return budget_usage(self, scope, selected(self))
+        return self._global_budget_usage(scope)
+
+    def _global_budget_usage(self, scope: str) -> int:
         """Retain gross history; exclude only custody-proven unused expiries.
 
         Completed deposits and uncertain signatures still consume the ceiling.
@@ -246,6 +255,9 @@ class Policy:
 
     def authorize(self, operation, args):
         """Validate against policy; return the replay key and its budget claims."""
+        if operation == 'sign_accounting_identity':
+            from src.custody.accounting_identity import authorize
+            return authorize(self, args)
         if operation == "sign":
             return self._swap(args)
         if operation == "sign_x402_authorization":
@@ -377,7 +389,7 @@ class Policy:
                     self._x402(args)
                 elif operation == "sign_batch_payment":
                     self._batch(args, replay=True)
-                elif operation == "sign_siwx_message":
+                elif operation in {"sign_siwx_message", "sign_accounting_identity"}:
                     self.authorize(operation, args)
                 elif operation == "sign_marketplace_proof":
                     from src.services.wallet_manager import _validate_marketplace_proof
@@ -390,6 +402,11 @@ class Policy:
                 require_new_payment(self, args['wallet_address'],
                                     args.get('channel_config') if operation == 'sign_batch_payment' else None)
             replay_key, claims = self.authorize(operation, args)
+            if operation == 'sign_batch_payment':
+                from src.custody.allocation_scope import bind_channel
+                from src.custody.batch import validate
+                channel, config, _amount, chain = validate(**args)
+                bind_channel(self.db, channel, config, chain)
             self._release_unsigned(replay_key)
             other = self.db.execute("SELECT 1 FROM signatures WHERE replay_key=? AND digest<>? AND result IS NOT NULL",
                                     (replay_key, request_digest)).fetchone()

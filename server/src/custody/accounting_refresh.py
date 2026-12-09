@@ -4,9 +4,66 @@ Only a short-lived policy-checked SIWX identity leaves custody. The server recei
 must still pass the existing pinned-key, challenge, scope and watermark checks.
 No payment, deposit preparation, collection or hold release is requested here.
 """
+from contextlib import contextmanager
+
+import httpx
+
 from src.custody import receipt_transport, runtime
 from src.custody.allocation import Allocation
 from src.custody.spending_approvals import SpendingApprovals
+
+
+# Only fixed codes leave custody. Never publish exception text, URLs, proofs,
+# signatures, or response bodies, including those supplied by a remote service.
+_VALIDATION_CODES = {
+    'Accounting challenge expired or changed': 'ACCOUNTING_CHALLENGE_INVALID',
+    'Accounting receipt differs from protected wallet and service': 'ACCOUNTING_SCOPE_MISMATCH',
+    'Invalid or partial accounting channels': 'ACCOUNTING_CHANNELS_INCOMPLETE',
+    'Accounting charge category watermark moved backwards': 'ACCOUNTING_CHARGES_REGRESSED',
+    'Accounting charge watermark moved backwards': 'ACCOUNTING_CHARGES_REGRESSED',
+    'Accounting snapshot omitted recorded channels': 'ACCOUNTING_CHANNELS_OMITTED',
+}
+_CODES = frozenset(_VALIDATION_CODES.values()) | {
+    'ACCOUNTING_CONFIGURATION_UNAVAILABLE', 'ACCOUNTING_IDENTITY_UNAVAILABLE',
+    'ACCOUNTING_TIMEOUT', 'ACCOUNTING_TRANSPORT_UNAVAILABLE',
+    'ACCOUNTING_AUTHENTICATION_REFUSED', 'ACCOUNTING_SERVICE_UNAVAILABLE',
+    'ACCOUNTING_HTTP_REFUSED', 'ACCOUNTING_RESPONSE_INVALID',
+    'ACCOUNTING_RECEIPT_REJECTED', 'ACCOUNTING_SIGNATURE_INVALID',
+    'ACCOUNTING_REFRESH_UNAVAILABLE',
+}
+
+
+class AccountingRefreshFailed(ValueError):
+    def __init__(self, code):
+        self.code = code if code in _CODES else 'ACCOUNTING_REFRESH_UNAVAILABLE'
+        super().__init__(self.code)
+
+
+def failure_code(error):
+    return (error.code if isinstance(error, AccountingRefreshFailed) and error.code in _CODES
+            else 'ACCOUNTING_REFRESH_UNAVAILABLE')
+
+
+@contextmanager
+def _stage(default):
+    try:
+        yield
+    except Exception as error:
+        from cryptography.exceptions import InvalidSignature
+        code = default
+        if isinstance(error, httpx.TimeoutException):
+            code = 'ACCOUNTING_TIMEOUT'
+        elif isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            code = ('ACCOUNTING_AUTHENTICATION_REFUSED' if status in {401, 403}
+                    else 'ACCOUNTING_SERVICE_UNAVAILABLE' if status >= 500
+                    else 'ACCOUNTING_HTTP_REFUSED')
+        elif default == 'ACCOUNTING_RECEIPT_REJECTED':
+            if isinstance(error, InvalidSignature):
+                code = 'ACCOUNTING_SIGNATURE_INVALID'
+            elif type(error) is ValueError:
+                code = _VALIDATION_CODES.get(str(error), default)
+        raise AccountingRefreshFailed(code) from None
 
 
 def refresh_accounting(policy, wallet, chain):
@@ -14,26 +71,31 @@ def refresh_accounting(policy, wallet, chain):
     from src.services import wallet_manager
     from src.shared.x402.siwx import build_siwx_header_for_wallet
 
-    spending = SpendingApprovals(policy)
-    origin, _ = spending._destination()
-    spending._receipt_key()
-    allocation = Allocation(policy)
-    with policy.db:
-        challenge = allocation.challenge(wallet=wallet, chain=chain, origin=origin)
+    with _stage('ACCOUNTING_CONFIGURATION_UNAVAILABLE'):
+        spending = SpendingApprovals(policy)
+        origin, _ = spending._destination()
+        spending._receipt_key()
+        allocation = Allocation(policy)
+        with policy.db:
+            challenge = allocation.challenge(wallet=wallet, chain=chain, origin=origin)
     if challenge is None:
         return 'current'
     endpoint = origin + '/api/v1/x402/channel-status?challenge=' + challenge
 
     def sign_identity(**arguments):
-        return policy.sign('sign_siwx_message', arguments,
+        return policy.sign('sign_accounting_identity', arguments,
                            lambda: wallet_manager.sign_siwx_message(**arguments))
 
-    identity = build_siwx_header_for_wallet(endpoint, wallet, f'eip155:{chain}', sign_identity)
-    response = receipt_transport.get_accounting(endpoint, identity, timeout_seconds=4)
-    response.raise_for_status()
-    payload = response.json()
-    if not isinstance(payload, dict) or not isinstance(payload.get('accounting_receipt'), dict):
-        raise ValueError('Signed accounting receipt unavailable')
-    with policy.db:
-        allocation.accept_accounting(payload['accounting_receipt'], wallet, chain, origin)
+    with _stage('ACCOUNTING_IDENTITY_UNAVAILABLE'):
+        identity = build_siwx_header_for_wallet(endpoint, wallet, f'eip155:{chain}', sign_identity)
+    with _stage('ACCOUNTING_TRANSPORT_UNAVAILABLE'):
+        response = receipt_transport.get_accounting(endpoint, identity, timeout_seconds=4)
+        response.raise_for_status()
+    with _stage('ACCOUNTING_RESPONSE_INVALID'):
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get('accounting_receipt'), dict):
+            raise ValueError('Signed accounting receipt unavailable')
+    with _stage('ACCOUNTING_RECEIPT_REJECTED'):
+        with policy.db:
+            allocation.accept_accounting(payload['accounting_receipt'], wallet, chain, origin)
     return 'refreshed'

@@ -71,6 +71,15 @@ class ActionRequests:
         return [self.get_escrow(row[0]) for row in self.db.execute(
             'SELECT identifier FROM escrow_review_requests GROUP BY identifier ORDER BY max(rowid) DESC LIMIT 100').fetchall()]
 
+    def history_page(self, wallet_address, chain_id, before=None):
+        from src.custody.history import scope, page
+        rows = self.db.execute("SELECT identifier,rowid FROM escrow_review_requests e "
+            "WHERE lower(json_extract(request,'$.arguments.wallet_address'))=? "
+            "AND json_extract(request,'$.arguments.domain.chainId')=? AND rowid<? "
+            "AND rowid=(SELECT max(rowid) FROM escrow_review_requests WHERE identifier=e.identifier) "
+            "ORDER BY rowid DESC LIMIT 51", scope(wallet_address, chain_id, before)).fetchall()
+        return page(rows, self.get_escrow)
+
     def mark_escrow(self, identifier, expected_digest, state):
         from src.custody import runtime
         runtime.require()

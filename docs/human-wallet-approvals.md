@@ -321,25 +321,12 @@ seconds for spending delivery and three seconds per audit event, plus bounded
 termination cleanup. A timeout preserves the same pending receipt and never
 activates a larger allowance.
 
-## Updating the first installed approval window layout
+## Updating the desktop wallet
 
-The first installed UI could clip action buttons below its details panels. The
-layout fix reserves action rows and scrolls long details. Updating the checkout
-alone does not update the protected installed copy.
-
-For that specific installed version, run `./scripts/update-custody-layout.command`
-from the reviewed checkout in your own Terminal. Close private backup/import
-windows and let ongoing actions finish first. Review the disclosure, type UPDATE,
-and authorize the OS installation prompt. The helper verifies the committed new
-UI hash and the known installed old hash, stages and rechecks the copy under
-root ownership, atomically replaces only `approval_ui.py`, and restarts the
-human desktop job. Other installed versions are refused. This is a narrow UI
-patch, not a general custody updater; it does not change wallets, policy,
-configuration, database records or the custody service.
-
-Verify Spending permissions at the minimum window size: Refresh, Approve exact
-change, Reject and Retry original synchronization must all remain visible.
-Select the existing approved/pending request and retry that same request if
-needed. Do not create a replacement to recover an uncertain result. Escrow
-funding must show its action controls and an explanatory empty state when no
-request exists. Layout correction does not itself resolve receipt delivery.
+The old Python dashboard and its one-file layout updater are removed. Install
+an entire reviewed wallet release (or the reviewed local-candidate package for
+local testing), preserving custody state through the standard updater. Setup
+opens the Tauri wallet; private create/import/backup dialogs remain Python and
+retain independent human authorization. Updating source alone does not update
+the protected installed copy. Never use a replacement payment to recover an
+uncertain original request.

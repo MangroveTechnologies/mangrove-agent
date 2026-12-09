@@ -10,11 +10,11 @@ from eth_account.messages import encode_defunct
 from src.custody import receipt_transport, wallet_enrollment, wallet_selection
 from src.custody.policy import Policy, canonical, digest
 from src.custody.spending_approvals import DOMAIN
-from tests.unit.test_guided_custody import guide, approvals, start  # noqa: F401
+from tests.unit.test_guided_custody import approvals, guide, start  # noqa: F401
 
 
 @pytest.fixture
-def multi(guide, monkeypatch):
+def multi(guide, monkeypatch):  # noqa: F811
     from src.config import app_config
     from src.services import wallet_manager
     from src.shared.clients import mangrove
@@ -27,6 +27,7 @@ def multi(guide, monkeypatch):
     monkeypatch.setattr(wallet_manager, '_load_secret', lambda wallet: accounts[wallet.lower()].key.hex())
     monkeypatch.setattr(mangrove, '_payment_destination', lambda _: {'base_url': 'https://service.example/api/v1'})
     key = Ed25519PrivateKey.generate()
+    a.accounting_key = key
     metadata = dict(app_config.CUSTODY_SERVICE_METADATA)
     metadata.pop('signature')
     metadata['public_key'] = key.public_key().public_bytes_raw().hex()
@@ -188,18 +189,6 @@ def test_reactivation_requires_human_custody_runtime(multi, monkeypatch):
     assert a.policy.settings == before
 
 
-@pytest.mark.parametrize('reason,phrase', [
-    ('permission_required', 'Spending permission required'),
-    ('backup_required', 'Wallet backup required'),
-    ('limit_reached', 'Spending limit reached'),
-])
-def test_ui_explains_why_wallet_cannot_launch(reason, phrase):
-    from src.custody.approval_ui import wallet_setup_status, wallet_launch_status
-    snapshot = {'wallet_selection': {'state': 'setup_required', 'reason': reason}}
-    assert phrase in wallet_setup_status(snapshot)
-    enabled, text = wallet_launch_status(snapshot)
-    assert not enabled
-    assert phrase in text
 
 
 def test_switch_does_not_refill_exhausted_lifetime_allowance(multi):
@@ -213,3 +202,38 @@ def test_switch_does_not_refill_exhausted_lifetime_allowance(multi):
     assert state['wallet_selection']['reason'] == 'limit_reached'
     with pytest.raises(ValueError):
         wallet_selection.acknowledge(a.policy, token=state['wallet_selection']['token'], wallet_address=a.wallet)
+
+
+def test_wallet_history_isolated_through_enrollment_ack_switch_and_restart(multi, tmp_path):
+    from src.custody.guided_setup import GuidedSetup
+    from src.custody.spending_approvals import SpendingApprovals
+    g, a, second = multi
+    assert start(g, total=25_000_000)['state'] == 'ready'
+    first_slot = 'x402:' + a.wallet + ':84532:' + 'ab' * 32
+    with a.policy.db:
+        a.policy._reserve(first_slot, [('x402', 18_000_000, 25_000_000)])
+        a.policy._confirm_released(first_slot, [('x402', 18_000_000, 25_000_000)])
+    assert a.policy._global_budget_usage('x402') == 25_000_000
+    assert g.select(second)['limits']['used_micro_usd'] == 7_000_000  # Unattributed legacy hold stays reserved.
+    assert start(g, total=10_000_000)['state'] == 'ready'
+    state = g.status()
+    wallet_selection.acknowledge(a.policy, token=state['wallet_selection']['token'], wallet_address=second)
+    assert wallet_selection.require_ready(a.policy)['wallet'] == second
+    second_slot = 'x402:' + second + ':84532:' + 'cd' * 32
+    with a.policy.db:
+        a.policy._reserve(second_slot, [('x402', 1_000_000, 10_000_000)])
+        a.policy._confirm_released(second_slot, [('x402', 1_000_000, 10_000_000)])
+    assert g.status()['limits']['remaining_micro_usd'] == 2_000_000
+    assert g.status()['allocation']['committed_micro_usd'] == 8_000_000
+    before = ledger(a.policy)
+    restarted = Policy(dict(a.policy._base_settings), tmp_path)
+    try:
+        guide = GuidedSetup(restarted)
+        assert guide.select(a.wallet)['limits']['used_micro_usd'] == 25_000_000
+        other = guide.select(second)
+        assert other['limits']['used_micro_usd'] == 8_000_000
+        assert other['financial_summary']['unattributed_hold_micro_usd'] == 7_000_000
+        assert SpendingApprovals(restarted).status(second, 84532)['remaining_micro_usd'] == 2_000_000
+        assert ledger(restarted) == before
+    finally:
+        restarted.db.close()

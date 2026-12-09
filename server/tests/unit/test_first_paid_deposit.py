@@ -30,7 +30,7 @@ def test_first_tool_uses_original_approved_deposit_and_real_price(storage, terms
     monkeypatch.setattr(app_config, 'X402_NETWORK', network)
     monkeypatch.setattr(service, '_identity', lambda: (account.address, network))
     monkeypatch.setattr(service, '_endpoint', lambda _: 'https://mangrove.example/api/v1/x402/channel-status')
-    monkeypatch.setattr(service, 'status', lambda: {'channels': []})
+    monkeypatch.setattr(service, 'status', lambda *, accounting=False: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, config, key))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     prepared = service.prepare_deposit(amount_usdc='6', funding_mode=None if failure == 'legacy' else 'first_paid_tool')
@@ -181,7 +181,7 @@ def test_first_tool_uses_original_approved_deposit_and_real_price(storage, terms
 @pytest.mark.parametrize('signing_started', [False, True, None])
 def test_expired_unsigned_review_renewal_requires_custody_evidence(storage, terms, monkeypatch, signing_started):  # noqa: F811
     monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
-    monkeypatch.setattr(service, 'status', lambda: {'channels': []})
+    monkeypatch.setattr(service, 'status', lambda *, accounting=False: {'channels': []})
     monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
     monkeypatch.setattr(service, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     original = service.prepare_deposit(amount_usdc='6', funding_mode='first_paid_tool')

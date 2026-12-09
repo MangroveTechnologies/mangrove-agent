@@ -1,4 +1,4 @@
-"""Custody-owned shared allowance; signed evidence never becomes free capacity.
+"""Custody-owned wallet allowance; signed evidence never becomes free capacity.
 
 Deposits allocate the allowance. Vouchers consume that allocation rather than
 adding its value a second time. Existing gross signature counters remain intact.
@@ -41,6 +41,8 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS allowance_return_scan (
             scope TEXT PRIMARY KEY, channel_id TEXT NOT NULL);
     ''')
+    from src.custody.funding_provenance import initialize as initialize_provenance
+    initialize_provenance(db)
     db.commit()
 
 
@@ -95,21 +97,41 @@ class Allocation:
         row = self.db.execute('SELECT amount FROM usage WHERE scope=?', (scope,)).fetchone()
         return int(row[0]) if row else 0
 
-    def total(self):
+    def scope(self, wallet=None, chain=None):
+        from src.custody.allocation_scope import selected
+        return selected(self.policy, wallet, chain)
+
+    def usage(self, wallet=None, chain=None):
+        from src.custody.allocation_scope import budget_usage
+        return budget_usage(self.policy, 'x402', self.scope(wallet, chain))
+
+    def total(self, wallet=None, chain=None):
         settings = self.policy.settings
         limits = [integer(settings[key]['lifetime_micro_usd']) for key in ('x402', 'x402_batch')
-                  if settings.get(key) and 'lifetime_micro_usd' in settings[key]]
+                  if settings.get(key) and 'lifetime_micro_usd' in settings[key]
+                  and (settings[key].get('wallet_address', '').lower(), settings[key].get('chain_id')) == self.scope(wallet, chain)]
         return min(limits) if limits else 0
 
-    def components(self):
+    def components(self, wallet=None, chain=None):
+        from src.custody.allocation_scope import channel_owner, owner, usage
+        target = self.scope(wallet, chain)
         vouchers = {key.removeprefix('batch-voucher:').lower(): int(amount) for key, amount in self.db.execute(
-            "SELECT replay_key,reserved FROM slot_claims WHERE scope='x402' AND replay_key LIKE 'batch-voucher:%'")}
-        direct = max(0, self._usage('x402') - sum(vouchers.values()))
+            "SELECT replay_key,reserved FROM slot_claims WHERE scope='x402' AND replay_key LIKE 'batch-voucher:%'")
+                    if owner(self.db, key) == target and target is not None}
+        own_usage, unknown_usage = usage(self.policy, 'x402', target)
+        direct = max(0, own_usage - sum(vouchers.values()))
+        unattributed = unknown_usage
+        unknown_vouchers = {key.removeprefix('batch-voucher:').lower(): int(amount)
+                            for key, amount in self.db.execute(
+                                "SELECT replay_key,reserved FROM slot_claims WHERE scope='x402' AND replay_key LIKE 'batch-voucher:%'")
+                            if owner(self.db, key) is None}
         deposits = self.db.execute('SELECT replay_key,channel_id,amount,state FROM allowance_deposits').fetchall()
         known_signed, pending, confirmed = 0, 0, 0
         channels = {}
         known_funded = {}
         for key, channel, amount, state in deposits:
+            if owner(self.db, key) != target or target is None:
+                continue
             signed = self.policy._slot(key).get('x402_deposits', (0, 0))[1]
             known_signed += signed
             if state in {'cancelled', 'expired_unused'}:
@@ -125,6 +147,8 @@ class Allocation:
             else:
                 pending += value
         for channel, returned in self.db.execute('SELECT channel_id,returned FROM allowance_channel_returns'):
+            if channel_owner(self.db, channel) != target or target is None:
+                continue
             value = int(returned)
             if value > channels.get(channel, 0) or value > confirmed:
                 raise ValueError('Returned allocation exceeds recorded deposits')
@@ -132,21 +156,35 @@ class Allocation:
             confirmed -= value
         # Old installations may have signature evidence without exact proposals.
         # Preserve that amount as an explicit hold; never guess a channel match.
-        legacy = max(0, self._usage('x402_deposits') - known_signed)
-        observed = {channel: int(amount) for channel, amount in self.db.execute('SELECT channel_id,amount FROM allowance_observed_channels')}
+        own_deposits, unknown_deposits = usage(self.policy, 'x402_deposits', target)
+        legacy = max(0, own_deposits - known_signed)
+        unattributed += unknown_deposits
+        observed = {}
+        for channel, amount in self.db.execute('SELECT channel_id,amount FROM allowance_observed_channels'):
+            who = channel_owner(self.db, channel)
+            if who is None:
+                # The channel ID still proves that this external allocation
+                # covers the same voucher, even when its wallet is unknown.
+                unattributed += max(0, int(amount) - unknown_vouchers.get(channel, 0))
+            elif who == target:
+                observed[channel] = int(amount)
         external = sum(observed.values())
         uncovered = sum(max(0, value - channels.get(channel, 0) - observed.get(channel, 0)) for channel, value in vouchers.items())
-        return dict(direct=direct, pending=pending, confirmed=confirmed, legacy=legacy,
+        return dict(direct=direct, pending=pending, confirmed=confirmed, legacy=legacy, unattributed=unattributed,
                     uncovered=uncovered, external=external, known_funded=known_funded, channels=channels, vouchers=vouchers,
-                    committed=direct + pending + confirmed + legacy + uncovered + external)
+                    committed=direct + pending + confirmed + legacy + uncovered + external + unattributed)
 
-    def require_capacity(self):
+    def require_capacity(self, wallet=None, chain=None):
         # A human-approved decrease reserves its lower ceiling while the ACK is
         # in flight, so new signing cannot make an accepted receipt unactivatable.
-        pending = [json.loads(raw)['total_limit_micro_usd'] for raw, in self.db.execute(
-            "SELECT request FROM spending_requests WHERE state='approved_pending_sync'")]
-        ceiling = min([self.total(), *pending])
-        if self.components()['committed'] > ceiling:
+        pending = []
+        for raw, in self.db.execute("SELECT request FROM spending_requests WHERE state='approved_pending_sync'"):
+            request = json.loads(raw)
+            if ('wallet_address' not in request or 'chain_id' not in request
+                    or (request['wallet_address'].lower(), request['chain_id']) == self.scope(wallet, chain)):
+                pending.append(request['total_limit_micro_usd'])
+        ceiling = min([self.total(wallet, chain), *pending])
+        if self.components(wallet, chain)['committed'] > ceiling:
             from src.custody.refusal_errors import PolicyRefused
             raise PolicyRefused('CUSTODY_ALLOCATION_LIMIT', 'Deposit or payment exceeds the unallocated spending allowance')
 
@@ -160,6 +198,8 @@ class Allocation:
     def reserve_deposit(self, args, identifier=None):
         self.require_accounting_baseline(args['wallet_address'], args['domain']['chainId'], fresh=True)
         key, channel, amount = deposit_identity(args)
+        from src.custody.allocation_scope import bind_channel
+        bind_channel(self.db, channel, args['channel_config'], args['domain']['chainId'])
         existing = self.db.execute('SELECT channel_id,identifier,amount,request,state FROM allowance_deposits WHERE replay_key=?', (key,)).fetchone()
         if existing:
             if existing[4] in {'cancelled', 'expired_unused'}:
@@ -179,7 +219,7 @@ class Allocation:
         # A request queue without an enrolled policy has no signing authority.
         # Once policy exists even unsigned proposals must fit the shared total.
         if self.policy.settings.get('x402') or self.policy.settings.get('x402_batch'):
-            self.require_capacity()
+            self.require_capacity(args['wallet_address'], args['domain']['chainId'])
         return key
 
     def require_accounting_baseline(self, wallet, chain, *, fresh=False):
@@ -322,13 +362,16 @@ class Allocation:
                     if prior_body and prior_body['wallet_address'] == wallet.lower() and prior_body['network'] == f'eip155:{chain}' else set())
         if not old_keys <= seen:
             raise ValueError('Accounting snapshot omitted recorded channels')
+        known_funded = self.components(wallet, chain)['known_funded']
         for channel in body['channels']:
             identifier = channel['channelId'].lower()
+            from src.custody.allocation_scope import bind_channel
+            bind_channel(self.db, identifier, channel['channelConfig'], chain)
             old = self.db.execute('SELECT amount FROM allowance_observed_channels WHERE channel_id=?', (identifier,)).fetchone()
             # Freeze unexplained exposure against the funded journal *at this
             # observation*. A future new deposit cannot erase an old external
             # allocation merely by increasing known_funded.
-            known = self.components()['known_funded'].get(identifier, 0)
+            known = known_funded.get(identifier, 0)
             unexplained = max(0, max(int(channel['balance']), int(channel['chargedCumulativeAmount'])) - known)
             observed = max(unexplained, int(old[0]) if old else 0)
             self.db.execute('INSERT INTO allowance_observed_channels VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET amount=excluded.amount', (identifier, str(observed)))
@@ -434,13 +477,15 @@ class Allocation:
         self.db.execute("UPDATE allowance_deposits SET state='expired_unused' WHERE identifier=?", (identifier,))
         self.policy._record('expire_escrow', digest(args), 'finalized_unused')
 
-    def snapshot(self, wallet=None):
-        parts, total = self.components(), self.total()
+    def snapshot(self, wallet=None, chain=None):
+        from src.custody.allocation_scope import channel_owner
+        target = self.scope(wallet, chain)
+        parts, total = self.components(wallet, chain), self.total(wallet, chain)
         row = self.db.execute('SELECT body FROM allowance_accounting WHERE id=1').fetchone()
         body = json.loads(row[0]) if row and row[0] else None
-        fresh = body and body['expires_at'] > int(time.time()) and (wallet is None or body['wallet_address'] == wallet.lower())
+        fresh = body and body['expires_at'] > int(time.time()) and target == (body['wallet_address'], int(body['network'].split(':')[1]))
         accounting_state = ('not_checked' if not body else 'wallet_mismatch'
-                            if wallet is not None and body['wallet_address'] != wallet.lower()
+                            if target != (body['wallet_address'], int(body['network'].split(':')[1]))
                             else 'current' if fresh else 'stale')
         actual = sum(int(item['chargedCumulativeAmount']) for item in body['channels']) if fresh else None
         reserved = sum(int(item['reservedAmount']) for item in body['channels']) if fresh else None
@@ -448,13 +493,17 @@ class Allocation:
         # Keep their signing history, but require channel accounting only for
         # positive high-water exposure or a confirmed deposit.
         required_channels = {channel for channel, value in parts['vouchers'].items() if value > 0}
-        required_channels |= {channel for channel, in self.db.execute("SELECT DISTINCT channel_id FROM allowance_deposits WHERE state='confirmed'")}
+        required_channels |= {channel for channel, in self.db.execute("SELECT DISTINCT channel_id FROM allowance_deposits WHERE state='confirmed'") if target is not None and channel_owner(self.db, channel) == target}
         observed_channels = {item['channelId'].lower() for item in body['channels']} if fresh else set()
-        if parts['direct'] or parts['external'] or not required_channels <= observed_channels:
+        from src.custody.funding_provenance import verified
+        external_funding = verified(self, parts, body) if fresh else {}
+        verified_external = sum(external_funding.values())
+        if parts['direct'] or parts['external'] != verified_external or parts['unattributed'] or not required_channels <= observed_channels:
             actual = None  # Batch evidence does not account for direct payments.
         funding_charges = sum(charge_parts(item)[0] for item in body['channels']) if actual is not None else None
         tool_spent = actual - funding_charges if actual is not None else None
-        escrow = max(0, parts['confirmed'] - actual) if actual is not None and actual <= parts['confirmed'] else None
+        funded_total = parts['confirmed'] + verified_external
+        escrow = max(0, funded_total - actual) if actual is not None and actual <= funded_total else None
         state = 'verified' if escrow is not None else 'accounting_unavailable'
         if parts['committed'] > total:
             state = 'overallocated'
@@ -466,12 +515,12 @@ class Allocation:
             for item in body['channels']:
                 channel = item['channelId'].lower()
                 deposits = self.db.execute("SELECT amount FROM allowance_deposits WHERE channel_id=? AND state='confirmed'", (channel,)).fetchall()
-                funded = sum(int(value) for value, in deposits) - int(returns.get(channel, 0))
+                funded = sum(int(value) for value, in deposits) - int(returns.get(channel, 0)) + external_funding.get(channel, 0)
                 charged = int(item['chargedCumulativeAmount'])
                 # Admission state is not evidence that signed balances vanished.
                 # Reviewed/pending/withdrawing credit remains allocated, while
                 # its restriction is shown separately and never grants signing.
-                if not deposits or funded < charged or item.get('state') not in {'ready', 'review', 'pending', 'withdrawing'}:
+                if (not deposits and channel not in external_funding) or funded < charged or item.get('state') not in {'ready', 'review', 'pending', 'withdrawing'}:
                     continue
                 fee, tools = charge_parts(item)
                 verified_channels.append(dict(channel_id=channel, escrow_micro_usd=funded-charged,
@@ -488,7 +537,10 @@ class Allocation:
                     unallocated_micro_usd=max(0, total-parts['committed']),
                     pending_deposit_micro_usd=parts['pending'], escrow_allocation_micro_usd=escrow,
                     direct_exposure_micro_usd=parts['direct'], actual_spent_micro_usd=actual,
-                    exposure_hold_micro_usd=parts['legacy'] + parts['uncovered'] + parts['external'],
+                    exposure_hold_micro_usd=parts['legacy'] + parts['uncovered'] + parts['external'] - verified_external + parts['unattributed'],
+                    verified_external_funding_micro_usd=verified_external,
+                    unattributed_hold_micro_usd=parts['unattributed'],
+                    wallet_address=target[0] if target else None, chain_id=target[1] if target else None,
                     reserved_micro_usd=reserved, gross_charges_micro_usd=actual,
                     tool_spent_micro_usd=tool_spent, funding_charges_micro_usd=funding_charges, refunds_micro_usd=None,
                     accounting_checked_at=body['issued_at'] if body else None,

@@ -210,16 +210,34 @@ def _verify_deposit_transaction(transaction, args, channel_id, network, *, rpc, 
         rpc.close()
 
 
-def status():
+def status(*, accounting=False):
     if not enabled():
         return {'enabled': False, 'state': 'disabled', 'channels': []}
     wallet, network = _identity()
-    code, body = request('GET', 'channel-status')
+    from src.custody import client
+    challenge = None
+    if accounting and client.configured():
+        protected = client.call('guided_setup_status', {})
+        if (protected.get('selected_wallet', '').lower() != wallet.lower()
+                or f"eip155:{protected.get('chain_id')}" != network):
+            raise ChannelUnavailable('Wallet changed before payment accounting verification.')
+        challenge = protected.get('accounting_challenge')
+    if challenge:
+        code, body = request('GET', 'channel-status', params={'challenge': challenge})
+    else:
+        code, body = request('GET', 'channel-status')
     if code != 200 or body.get('network') != network or body.get('escrow', '').lower() != BATCH_SETTLEMENT_ADDRESS.lower():
         raise ChannelUnavailable('Cannot verify existing escrow funds. No new deposit should be requested.')
     channels = body.get('channels')
     if not isinstance(channels, list) or len(channels) > 100:
         raise ChannelUnavailable('Invalid channel inventory.')
+    if challenge:
+        receipt = body.get('accounting_receipt')
+        if not isinstance(receipt, dict):
+            raise ChannelUnavailable('Fresh signed payment accounting is unavailable.')
+        # Custody validates identity, challenge, expiry, signature and holds.
+        # No local balance or cached UI state can replace this verification.
+        client.call('guided_accounting_report', {'receipt': receipt})
     for item in channels:
         config = item['channelConfig']
         chain_id = int(network.split(':')[1])

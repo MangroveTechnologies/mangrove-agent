@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 from src.custody import guided_setup, receipt_transport, service_authority
 from src.custody.policy import canonical, digest
 from src.custody.wallet_enrollment import Enrollment
-
 from tests.unit.test_spending_approvals import approvals  # noqa: F401
 
 
@@ -27,6 +27,7 @@ def correction(approvals, monkeypatch):  # noqa: F811
     from src.services import wallet_manager
     a = approvals
     key = Ed25519PrivateKey.generate()
+    a.accounting_key = key
     a.policy._base_settings.pop('x402')
     a.policy._base_settings.pop('x402_batch')
     a.policy._base_settings['approval_receipt_public_key'] = key.public_key().public_bytes_raw().hex()

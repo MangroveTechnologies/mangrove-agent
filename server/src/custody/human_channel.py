@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from src.custody.approval_ui import HumanApprovals, ReviewedEscrow
+from src.custody.human_approvals import HumanApprovals, ReviewedEscrow
 from src.custody.policy import canonical, digest
 from src.custody.spending_approvals import SpendingApprovals
 from src.custody.transport import _unique_object
@@ -32,6 +32,9 @@ class HumanBroker:
             'backup_secret': self.controller.backup_secret,
             'confirm_backup': self.controller.confirm_backup,
             'list_requests': self.spending.list_requests,
+            'spending_history_page': self.spending.history_page,
+            'escrow_history_page': self.escrow_history_page,
+            'get_escrow_request': self.get_escrow_request,
             'review': self.spending.review,
             'approve': self.spending.approve,
             'reject': self.spending.reject,
@@ -59,10 +62,11 @@ class HumanBroker:
                            authority_approve=correction.approve)
         if isinstance(request['operation'], str) and request['operation'].startswith('guided_'):
             guide = self._guide()
-            methods.update(guided_status=guide.status, guided_select=guide.select,
+            methods.update(guided_status=guide.status, guided_select=guide.select, guided_select_checked=guide.select_checked,
+                           guided_reconcile_funding=guide.reconcile_funding,
                            guided_selection_retry=guide.retry_selection,
                            guided_new_channel=guide.new_channel, guided_select_channel=guide.select_channel,
-                           guided_balance=guide.balance, guided_plan=guide.plan,
+                           guided_balance=guide.balance, guided_plan=guide.plan, guided_budget_plan=guide.budget_plan,
                            guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
         if request['operation'] == 'wallet_launch_check':
             from src.custody.wallet_selection import require_ready
@@ -76,7 +80,7 @@ class HumanBroker:
         except PlanRefused:
             raise
         except Exception:
-            if request['operation'] == 'guided_plan':
+            if request['operation'] in {'guided_plan', 'guided_budget_plan'}:
                 raise PlanRefused('PLAN_VALIDATION_REFUSED') from None
             raise
         if request['operation'] in {'create_wallet', 'import_wallet', 'backup_secret', 'confirm_backup',
@@ -87,7 +91,7 @@ class HumanBroker:
                 # The committed local event is retained for the next poll.
                 # Never misreport a completed wallet action as failed or retry it.
                 pass
-        if request['operation'] in {'guided_balance', 'guided_select', 'guided_selection_retry', 'guided_new_channel', 'guided_select_channel', 'guided_approve', 'approve',
+        if request['operation'] in {'guided_balance', 'guided_select', 'guided_select_checked', 'guided_selection_retry', 'guided_new_channel', 'guided_select_channel', 'guided_approve', 'approve',
                                     'sync', 'enrollment_approve', 'confirm_backup', 'authority_approve'}:
             self.broker.notify_selection()
         return result
@@ -123,6 +127,12 @@ class HumanBroker:
     def _escrow(self):
         from src.custody.action_requests import ActionRequests
         return ActionRequests(self.broker.policy)
+
+    def escrow_history_page(self, wallet_address, chain_id, before=None):
+        return self._escrow().history_page(wallet_address, chain_id, before)
+
+    def get_escrow_request(self, identifier):
+        return self._escrow().get_escrow(identifier)
 
     def list_escrow_requests(self):
         return self._escrow().list_escrow()

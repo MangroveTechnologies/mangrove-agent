@@ -158,3 +158,27 @@ def test_already_funded_channel_does_not_queue_deposit(monkeypatch):
     monkeypatch.setattr(client, 'call', deliver)
     assert service.prepare_deposit() == {'state': 'ready'}
     deliver.assert_not_called()
+
+
+def test_scoped_escrow_pages_and_direct_lookup_preserve_old_request(review_queue):
+    import json
+    queue, original, request, _ = review_queue
+    record = queue.propose_escrow(original, request)
+    for i in range(130):
+        for wallet, chain in [(request['arguments']['wallet_address'], 84532), ('0x'+'ff'*20, 84532), (request['arguments']['wallet_address'], 8453)]:
+            terms = copy.deepcopy(request)
+            terms['arguments']['wallet_address'] = wallet
+            terms['arguments']['domain']['chainId'] = chain
+            queue.db.execute('INSERT INTO escrow_review_requests VALUES(?,?,?,?)',
+                             (str(uuid.uuid4()), 'd'*64, json.dumps(terms), 'rejected'))
+    queue.db.commit()
+    found, cursor = [], None
+    while True:
+        page = queue.history_page(request['arguments']['wallet_address'], 84532, cursor)
+        found.extend(page['records'])
+        cursor = page['next']
+        if cursor is None: break
+    assert len(found) == 131
+    assert len({r['identifier'] for r in found}) == 131
+    assert found[-1] == record
+    assert queue.get_escrow(original) == record

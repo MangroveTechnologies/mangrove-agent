@@ -195,6 +195,7 @@ def test_readiness_refuses_unrecognized_or_invalid_inputs(custody, args):
         "confirm_backup",
         "import_wallet",
         "reset_budget",
+        "guided_reconcile_funding",
     ],
 )
 def test_agent_rpc_never_exposes_administration(custody, operation):

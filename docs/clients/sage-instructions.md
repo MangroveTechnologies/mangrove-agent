@@ -245,7 +245,7 @@ a new paid launch; preserve its original operation identity for recovery.
 
 ## SOURCE: .claude/rules/wallet-presentation.md
 
-<!-- sha256: bd27713e4853b551f59a671aa19d5cc49976a8773e15cb298c52a90b340b7570 -->
+<!-- sha256: dba7401b1f7f938a8fdf29db295c720b43b1e1640e230c8001993d50a6600737 -->
 
 # Wallet custody and presentation
 
@@ -306,8 +306,8 @@ read a handoff secret file, or request a recovery secret in chat. No agent RPC
 creates/imports wallets or confirms backup. On supported installed native desktop
 sessions the installed desktop launcher opens the approval window automatically
 in the enrolled human session using its separate authenticated custody channel;
-missing Tk/display fails closed. The administrator `approval-screen` command
-remains a manual fallback. Native installation
+the Tauri wallet is the desktop entry point and Python supplies only private
+dialogs. Missing desktop/private-dialog support fails closed. Native installation
 acceptance is still required, and Windows custody remains unsupported; never
 weaken isolation to work around this. Human terminal administration remains a separate fallback.
 

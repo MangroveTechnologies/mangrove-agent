@@ -168,7 +168,12 @@ def _mirror(snapshot):
         return False
     updates = {'X402_PAYER_WALLET': wallet}
     plan = snapshot.get('plan') or {}
-    selected_ready = bool(snapshot.get('wallet_selection')) and not plan
+    # A draft does not revoke the wallet's already active permission. Keep
+    # mirroring/acknowledging that current policy after a restart or lease expiry;
+    # otherwise custody waits for acknowledgement before human approval while
+    # this bridge waits for human approval before acknowledging. Never mirror
+    # the draft's proposed cap or start its funding.
+    selected_ready = bool(snapshot.get('wallet_selection')) and (not plan or plan.get('state') == 'draft')
     active = (plan.get('state') in _ACTIVE or selected_ready) and readiness.get('payment_policy') in {'configured', 'limit_reached'}
     if active:
         if not selected_ready and not _plan_channel_matches(snapshot):
@@ -280,9 +285,11 @@ def _progress_locked():
     failure_code = 'SETUP_POLICY_UNAVAILABLE'
     try:
         mirrored = _mirror(snapshot)
-        # Billing observation is useful even with exhausted permission or no
-        # current setup plan. The existing SIWX signer still checks its scope.
-        if snapshot.get('selected_wallet') and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot['selected_wallet']:
+        # Idle acknowledgement must not renew accounting every minute. Observe
+        # billing only while progressing an approved funding operation; ordinary
+        # payments obtain their own signed receipt at admission.
+        if (plan.get('state') in _ACTIVE - {'ready'} and snapshot.get('selected_wallet')
+                and getattr(app_config, 'X402_PAYER_WALLET', None) == snapshot['selected_wallet']):
             _sync_accounting(snapshot, batch)
         if (plan.get('state') == 'needs_review'
                 and plan.get('error_code') == 'SUBMISSION_UNCERTAIN' and plan.get('deposit_id')):

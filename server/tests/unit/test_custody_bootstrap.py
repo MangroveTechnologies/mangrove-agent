@@ -175,7 +175,7 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
 
 
 
-def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path):
+def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(guide, 'ensure_agent_home', Mock())
     monkeypatch.setattr(guide.sys, 'platform', 'darwin')
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
@@ -186,6 +186,8 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
     monkeypatch.setattr(guide, 'account', lambda name: (agent if created else None) if name == guide.AGENT
                         else SimpleNamespace(pw_uid=501, pw_name='human'))
     def extract(snapshot, destination):
+        from tests.unit.test_wallet_release import complete_source
+        complete_source(destination)
         config = destination / 'server/src/config/local-example-config.json'
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({'AUTH_ENABLED': True}))
@@ -196,8 +198,14 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
         assert created == [guide.AGENT]
         guide.INSTALL.mkdir()
     installer = SimpleNamespace(runtime_plan=Mock(), install=Mock(side_effect=install))
-    monkeypatch.setattr(guide, 'module', lambda *a: installer)
+    from tests.unit.test_wallet_release import load_release
+    monkeypatch.setattr(guide, 'module', lambda name, path: load_release() if name == 'wallet_release' else installer)
     def run(*args, **kwargs):
+        prompts = capsys.readouterr().out
+        assert 'Choose a NEW password' in prompts
+        assert 'Account: mangrove-agent' in prompts
+        assert 'Typing stays hidden' in prompts
+        assert not kwargs  # Native password entry stays on the human TTY.
         assert args == ('/usr/sbin/sysadminctl', '-addUser', guide.AGENT, '-fullName', 'Mangrove Agent',
                         '-home', '/Users/' + guide.AGENT, '-shell', '/bin/zsh', '-password', '-')
         assert not guide.RECORD.exists()
@@ -225,12 +233,15 @@ def test_failed_install_never_writes_completion_record(guide, monkeypatch, tmp_p
     monkeypatch.setattr(guide, 'account', lambda name: agent if name == guide.AGENT
                         else SimpleNamespace(pw_uid=501, pw_name='human'))
     def extract(snapshot, destination):
+        from tests.unit.test_wallet_release import complete_source
+        complete_source(destination)
         config = destination / 'server/src/config/local-example-config.json'
         config.parent.mkdir(parents=True)
         config.write_text('{}')
     monkeypatch.setattr(guide, 'extract_source', extract)
     installer = SimpleNamespace(runtime_plan=Mock(), install=Mock(side_effect=ValueError('native install failed')))
-    monkeypatch.setattr(guide, 'module', lambda *a: installer)
+    from tests.unit.test_wallet_release import load_release
+    monkeypatch.setattr(guide, 'module', lambda name, path: load_release() if name == 'wallet_release' else installer)
     snapshot = tmp_path / 'snapshot'
     snapshot.write_bytes(b'approved')
     monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
@@ -352,10 +363,10 @@ def test_privileged_entry_is_literal_system_shell_not_checkout_code(guide, monke
     guide.run.side_effect = None
     guide.stage_and_provision(tmp_path / 'source.tar', 'a'*64, None, 'revision', {}, 'b'*64)
     arguments = guide.run.call_args.args
-    assert arguments[:3] == ('/usr/bin/sudo', '/usr/bin/env', '-i')
-    assert arguments[5:8] == ('/bin/sh', '-c', guide.ROOT_STAGE)
+    assert arguments[:5] == ('/usr/bin/sudo', '-p', 'Mac administrator password for %p: ', '/usr/bin/env', '-i')
+    assert arguments[7:10] == ('/bin/sh', '-c', guide.ROOT_STAGE)
     assert str(guide.ROOT / 'scripts') not in repr(arguments)
-    assert arguments[10] == 'a'*64
+    assert arguments[12] == 'a'*64
     assert guide.EXTRACT_APPROVED in arguments and guide.RUNTIME_VERIFY in arguments
     assert 'stage/source/scripts/custody_bootstrap.py' in guide.ROOT_STAGE
     assert 'chown' not in guide.ROOT_STAGE
@@ -793,8 +804,9 @@ def test_handoff_timeout_does_not_claim_success(guide, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['none', 'identity', 'socket', 'service', 'desktop'])
-def test_installation_check_requires_enrolled_roles_sockets_and_running_service(guide, monkeypatch, fault):
-    monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': os.getuid()})
+@pytest.mark.parametrize('revisions', [None, ('new-revision', 'installed-candidate')])
+def test_installation_check_requires_enrolled_roles_sockets_and_running_service(guide, monkeypatch, fault, revisions):
+    monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': os.getuid(), 'revision': 'installed-candidate'})
     guide.POLICY.parent.mkdir(parents=True)
     guide.POLICY.write_text(json.dumps({'human_uid': os.getuid(), 'agent_uid': 123456,
         'custody_uid': 123457 if fault != 'identity' else 9,
@@ -807,11 +819,11 @@ def test_installation_check_requires_enrolled_roles_sockets_and_running_service(
     if fault == 'desktop':
         guide.run.side_effect = [SimpleNamespace(stdout='state = running'), SimpleNamespace(stdout='state = waiting')]
     if fault == 'none':
-        guide.verify_installation()
+        guide.verify_installation(revisions)
         assert guide.run.call_args.kwargs['timeout'] == 5
     else:
         with pytest.raises(ValueError):
-            guide.verify_installation()
+            guide.verify_installation(revisions)
 
 
 @pytest.mark.parametrize('failure', ['keyboard', 'child_signal', 'child_status'])
@@ -858,6 +870,7 @@ def test_reviewed_update_requires_consent_and_stages_exact_digest(guide, monkeyp
         return SimpleNamespace(stdout='b'*40)
     guide.run.side_effect = run
     monkeypatch.setattr(guide, 'clean_revision', lambda: 'b'*40)
+    monkeypatch.setattr(guide, 'build_release_archive', lambda revision, output: output.write_bytes(b'approved archive'))
     monkeypatch.setattr('builtins.input', lambda _: 'UPDATE' if accept else '')
     staged = Mock()
     monkeypatch.setattr(guide, 'stage_and_provision', staged)
@@ -1032,7 +1045,7 @@ def test_custom_socket_skips_managed_record_even_for_enrolled_human(guide, manag
     guide.run.assert_not_called()
 
 
-def test_claude_handoff_uses_restricted_account(guide, monkeypatch):
+def test_claude_handoff_uses_restricted_account(guide, monkeypatch, capsys):
     guide.POLICY.parent.mkdir(parents=True)
     guide.POLICY.write_text(json.dumps({'human_uid': 501}))
     monkeypatch.setattr(guide, 'protected_record', lambda: {'human_uid': 501})
@@ -1045,6 +1058,11 @@ def test_claude_handoff_uses_restricted_account(guide, monkeypatch):
     args = guide.run.call_args.args
     assert args[:3] == ('/usr/bin/su', '-', 'mangrove-agent')
     assert 'claude-session' in args[-1]
+    prompts = capsys.readouterr().out
+    assert 'At "Password:", enter the mangrove-agent password you created during Mangrove setup.' in prompts
+    assert 'Typing stays hidden (no dots)' in prompts
+    assert 'sign in separately' in prompts
+    assert guide.run.call_args.kwargs == {}
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 502)
     guide.run.reset_mock()
     with pytest.raises(ValueError, match='enrolled human'):
@@ -1149,3 +1167,86 @@ def test_guided_install_failure_preserves_log_without_success_claim(guide, capfd
     assert 'synthetic socket check failed' in log
     print('terminal restored after failure')
     assert 'terminal restored after failure' in capfd.readouterr().out
+
+
+def test_dirty_checkout_reports_actionable_error_without_diff(guide, monkeypatch, tmp_path, capsys):
+    import subprocess
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.run(['/usr/bin/git', '-C', str(repo), *args], check=True, capture_output=True, text=True)
+    git('init')
+    (repo / 'tracked.txt').write_text('original')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture')
+    (repo / 'tracked.txt').write_text('PRIVATE_SENTINEL')
+    monkeypatch.setattr(guide, 'ROOT', repo)
+    monkeypatch.setattr(guide, 'run', lambda *a, **kw: subprocess.run([str(x) for x in a], check=True, **kw))
+    with pytest.raises(ValueError, match='uncommitted'):
+        guide.clean_revision()
+    assert 'PRIVATE_SENTINEL' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('answer', ['CONTINUE', 'CANCEL', ''])
+def test_dirty_update_can_keep_verified_installation_only(guide, monkeypatch, answer, capsys):
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='b'*40)
+    record = {'revision': 'a'*64}
+    def dirty():
+        raise guide.UncommittedSourceError('Source has uncommitted changes')
+    monkeypatch.setattr(guide, 'clean_revision', dirty)
+    monkeypatch.setattr('builtins.input', lambda _: answer)
+    staged = Mock()
+    monkeypatch.setattr(guide, 'stage_and_provision', staged)
+    if answer == 'CONTINUE':
+        assert guide.review_code_update(record) is record
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            guide.review_code_update(record)
+    staged.assert_not_called()
+    assert 'installed version' in capsys.readouterr().out
+
+
+def test_dirty_update_cannot_skip_pending_recovery(guide, monkeypatch):
+    guide.INSTALL.mkdir()
+    (guide.INSTALL / '.code-upgrade').write_text('pending')
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='b'*40)
+    def dirty():
+        raise guide.UncommittedSourceError('Source has uncommitted changes')
+    monkeypatch.setattr(guide, 'clean_revision', dirty)
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No bypass prompt')))
+    with pytest.raises(ValueError, match='interrupted update'):
+        guide.review_code_update({'revision': 'a'*64})
+
+
+def test_existing_candidate_wait_accepts_retained_installed_revision(guide, managed_offer, monkeypatch):
+    guide.protected_record.return_value = {'human_uid': 501, 'revision': 'a'*64}
+    monkeypatch.setattr('builtins.input', lambda _: 'y')
+    assert guide.offer() == 20
+    guide.wait_for_installation.assert_called_once_with(('reviewed-revision', 'a'*64))
+
+
+def test_retained_version_does_not_accept_unrelated_installation(guide, monkeypatch):
+    monkeypatch.setattr(guide, 'protected_record', lambda: {'revision': 'unrelated'})
+    with pytest.raises(ValueError, match='requested software revision'):
+        guide.verify_installation(('checkout', 'previously-verified-candidate'))
+    guide.run.assert_not_called()
+
+
+def test_incomplete_release_refused_before_creating_accounts(guide, monkeypatch, tmp_path):
+    from tests.unit.test_wallet_release import load_release
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setenv('SUDO_USER', 'human')
+    monkeypatch.setattr(guide, 'account', lambda name: SimpleNamespace(pw_uid=501, pw_name='human'))
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
+    monkeypatch.setattr(guide, 'extract_source', lambda *a: None)
+    monkeypatch.setattr(guide, 'module', lambda *a: load_release())
+    snapshot = tmp_path / 'approved-source'
+    snapshot.write_bytes(b'synthetic incomplete source')
+    with pytest.raises(ValueError, match='bundle'):
+        guide.provision(snapshot, 'a'*40, {}, hashlib.sha256(snapshot.read_bytes()).hexdigest())
+    guide.run.assert_not_called()
+    assert not guide.INSTALL.exists()

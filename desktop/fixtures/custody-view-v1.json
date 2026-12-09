@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "selectedWallet": "0x1111111111111111111111111111111111111111",
+  "chainId": 84532,
+  "selectionState": "ready",
+  "planState": null,
+  "wallets": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "backupConfirmed": true
+    }
+  ],
+  "balance": {
+    "state": "verified",
+    "wallet": "900719925474099312345",
+    "checkedAt": 123,
+    "lastKnown": null,
+    "lastCheckedAt": null
+  },
+  "accounting": {
+    "state": "current",
+    "checkedAt": null,
+    "expiresAt": 9999999999,
+    "available": "4500000",
+    "pending": null,
+    "restricted": null
+  },
+  "limits": {
+    "total": "10000000",
+    "perPayment": "100000",
+    "spent": null,
+    "fees": null,
+    "committed": null,
+    "unallocated": null,
+    "escrow": null,
+    "unknownHolds": null
+  },
+  "blockingReasons": [],
+  "channels": [],
+  "history": [],
+  "selectionToken": null
+}

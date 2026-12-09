@@ -187,3 +187,41 @@ def test_human_audit_poll_only_reads_status(audit, monkeypatch):
     monkeypatch.setattr(broker, '_audit', lambda: store)
     assert broker.audit_poll()['counts'] == {'pending': 1}
     assert captured == []
+
+
+def test_exhausted_delivery_recovers_exact_event_after_explicit_retry(audit, monkeypatch):
+    store, captured = audit
+    value = event()
+    store.enqueue(value)
+    original = store.db.execute('SELECT event_id,envelope FROM custody_audit_outbox').fetchone()
+    healthy = receipt_transport.post_json
+    def unavailable(*args, **kwargs):
+        raise httpx.ConnectError('synthetic outage')
+    monkeypatch.setattr(receipt_transport, 'post_json', unavailable)
+    for _ in range(5):
+        store.db.execute('UPDATE custody_audit_outbox SET retry_at=0')
+        store.db.commit()
+        store.sync_pending()
+    assert store.status()['retryable'] == 1
+    assert store.status()['counts'] == {'needs_review': 1}
+    monkeypatch.setattr(receipt_transport, 'post_json', healthy)
+    store.sync_pending()
+    assert not captured
+    store.retry()
+    store.sync_pending()
+    assert store.status()['counts'] == {'synced': 1}
+    assert store.db.execute('SELECT event_id,envelope FROM custody_audit_outbox').fetchone() == original
+    store.retry()
+    store.sync_pending()
+    assert len(captured) == 1
+
+
+@pytest.mark.parametrize('error', ['conflict', 'invalid_local_event', 'capture_failed', 'configuration_changed'])
+def test_retry_never_changes_invalid_or_conflicting_records(audit, error):
+    store, _ = audit
+    store.enqueue(event())
+    store.db.execute("UPDATE custody_audit_outbox SET state='needs_review',error_code=?", (error,))
+    store.db.commit()
+    before = store.db.execute('SELECT * FROM custody_audit_outbox').fetchall()
+    assert store.retry()['retryable'] == 0
+    assert store.db.execute('SELECT * FROM custody_audit_outbox').fetchall() == before

@@ -69,8 +69,7 @@ def inspect(policy, *, wallet_address=None, chain_id=None, origin=None, batch=Fa
     # Full recipients/transaction/time checks remain in Policy.sign.
     cap = integer(rule.get("lifetime_micro_usd", 0))
     per_payment = integer(rule.get("max_payment_micro_usd", 0))
-    row = policy.db.execute("SELECT amount FROM usage WHERE scope='x402'").fetchone()
-    used = int(row[0]) if row else 0
+    used = policy._budget_usage('x402')
     result["limits"] = {"max_payment_micro_usd": per_payment, "lifetime_micro_usd": cap,
                         "remaining_micro_usd": max(0, cap - used)}
     result["payment_policy"] = "configured" if cap > used and per_payment > 0 else "limit_reached"

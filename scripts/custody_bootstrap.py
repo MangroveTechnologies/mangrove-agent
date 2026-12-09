@@ -48,8 +48,20 @@ def module(name, path):
     return result
 
 
+def validate_release(source):
+    module('wallet_release', ROOT / 'scripts/wallet_release.py').validate_source(source)
+
+
+def build_release_archive(revision, output):
+    module('wallet_release', ROOT / 'scripts/wallet_release.py').build_archive(ROOT, revision, output)
+
+
 def run(*args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+class UncommittedSourceError(ValueError):
+    """A mutable checkout cannot be installed as its committed revision."""
 
 
 def account(name):
@@ -170,6 +182,7 @@ def offer():
         return 0
     if configured_socket and not POLICY.exists():
         raise ValueError('The configured managed custody installation is missing. Existing configuration was preserved; administrator inspection is required.')
+    installed_revision = None
     if POLICY.exists():
         owned(POLICY, 0)
         settings = json.loads(POLICY.read_text())
@@ -182,6 +195,7 @@ def offer():
             connector.connect(POLICY, ROOT / 'server/src/config/local-config.json')
             return 0
         record = protected_record(allow_pending=True)
+        installed_revision = record.get('revision')
         if (record.get('human_uid') != os.getuid()
                 or settings.get('human_uid') != os.getuid()):
             raise ValueError('Run setup from the enrolled human desktop account to update or open the managed wallet app.')
@@ -193,6 +207,10 @@ def offer():
     if input('Continue? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     expected = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
+    if installed_revision:
+        # The human may explicitly keep the installed version during review.
+        # Both outcomes still require all protected installation checks below.
+        expected = (expected, installed_revision)
     run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
     print('Continue installation in the separate Terminal window. Completion will be detected automatically.')
     wait_for_installation(expected)
@@ -202,7 +220,8 @@ def offer():
 def verify_installation(expected_revision=None):
     """Read-only installation check, never wallet readiness or human consent."""
     record = protected_record()
-    if expected_revision and record.get('revision') != expected_revision:
+    revisions = (expected_revision,) if isinstance(expected_revision, str) else expected_revision
+    if revisions and record.get('revision') not in revisions:
         raise ValueError('The requested software revision is not installed yet.')
     settings = json.loads(POLICY.read_text())
     agent, custody = account(AGENT), account('_mangrove_custody')
@@ -250,8 +269,20 @@ def wait_for_installation(expected_revision=None):
 
 
 def clean_revision():
-    revision = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
-    run('/usr/bin/git', '-C', ROOT, 'diff', '--exit-code', 'HEAD', '--', stdout=subprocess.DEVNULL)
+    try:
+        revision = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
+    except subprocess.CalledProcessError:
+        raise ValueError('Cannot read the setup source revision. Use a valid Mangrove Git checkout; no installation was started.') from None
+    try:
+        run('/usr/bin/git', '-C', ROOT, 'diff', '--quiet', '--no-ext-diff', 'HEAD', '--',
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise ValueError('Cannot verify the setup source. No installation was started.') from None
+        raise UncommittedSourceError(
+            'This checkout has uncommitted changes. Standard setup installs a committed source snapshot, '
+            'so these changes cannot be installed through setup.sh. Use a clean release checkout for installation '
+            'or the reviewed local-candidate update workflow for development. Your files and wallet state are unchanged.') from None
     # New implementation files must also belong to that reviewed snapshot.
     for path in ('scripts/custody_bootstrap.py', 'scripts/custody-setup.command'):
         run('/usr/bin/git', '-C', ROOT, 'cat-file', '-e', revision + ':' + path)
@@ -413,8 +444,11 @@ def prepare_runtime(temporary):
 def stage_and_provision(snapshot, expected, package, revision, public, receipt_key, *, operation='provision'):
     # Clean environment, literal programs, and separate positional data arguments.
     # No sudo command executes any checkout or user-temporary Python script.
-    print('\nAuthorize installation\nEnter your Mac administrator password if prompted. Typing stays hidden.', flush=True)
-    run('/usr/bin/sudo', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
+    print('\nAuthorize wallet software installation\n', flush=True)
+    print('Use the password for your Mac administrator account at the next prompt.', flush=True)
+    print('This allows macOS to install the protected wallet service. It does not approve spending.', flush=True)
+    print('Typing stays hidden (no dots). Press Return when finished, or Ctrl+C to cancel.', flush=True)
+    run('/usr/bin/sudo', '-p', 'Mac administrator password for %p: ', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
         'SUDO_USER=' + pwd.getpwuid(os.getuid()).pw_name, '/bin/sh', '-c', ROOT_STAGE,
         'mangrove-custody-stage', snapshot, expected, package or '-', PACKAGE_SHA256,
         revision, json.dumps(public), EXTRACT_APPROVED, RUNTIME_VERIFY, receipt_key, operation)
@@ -606,10 +640,26 @@ def review_code_update(record):
     current = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
     if current == record['revision'] and not (INSTALL / '.code-upgrade').exists():
         return record
-    source_revision = clean_revision()
+    try:
+        source_revision = clean_revision()
+    except UncommittedSourceError:
+        if (INSTALL / '.code-upgrade').exists() or (INSTALL / '.code-upgrade').is_symlink():
+            raise ValueError('An interrupted update needs recovery. This checkout has uncommitted changes; '
+                             'use the original reviewed update source to recover before continuing. Wallet state is preserved.') from None
+        print('\nThis checkout has uncommitted development changes; setup will not install them.')
+        print('You can continue with the verified installed version: ' + record['revision'])
+        print('No software update or spending approval will be performed by this choice.')
+        print('To install local changes, use the reviewed local-candidate update workflow separately.')
+        while True:
+            answer = input('[CONTINUE] with installed version / [CANCEL] (default: cancel): ').strip().upper()
+            if answer == 'CONTINUE':
+                return record
+            if answer in {'', 'CANCEL'}:
+                raise KeyboardInterrupt
+            print('Enter CONTINUE or CANCEL.')
     with tempfile.TemporaryDirectory(prefix='mangrove-custody-update-') as temporary:
         snapshot = Path(temporary) / 'source.tar'
-        run('/usr/bin/git', '-C', ROOT, 'archive', '--format=tar', '--output', snapshot, source_revision)
+        build_release_archive(source_revision, snapshot)
         with snapshot.open('rb') as stream:
             expected = hashlib.file_digest(stream, 'sha256').hexdigest()
         print('1/3 Update wallet software')
@@ -649,15 +699,19 @@ def human():
         with tempfile.TemporaryDirectory(prefix='mangrove-custody-') as temporary:
             temporary = Path(temporary)
             snapshot = temporary / 'source.tar'
-            run('/usr/bin/git', '-C', ROOT, 'archive', '--format=tar', '--output', snapshot, revision)
+            build_release_archive(revision, snapshot)
             with snapshot.open('rb') as stream:
                 expected = hashlib.file_digest(stream, 'sha256').hexdigest()
             package = prepare_runtime(temporary)
             print('\nInstall wallet protection\n')
             print('Network   Base Sepolia - test funds')
             print('Server    ' + public['X402_MANGROVE_BASE_URL'])
-            print('\nCreates two protected system accounts and a wallet service')
-            print('that starts at sign-in. Your Mac will ask for administrator approval.')
+            print('\nSetup will guide you through these steps:')
+            print('1. Authorize installation with your Mac administrator password.')
+            print('2. Create a separate password for the mangrove-agent account.')
+            print('3. Enter that new password again to start your restricted agent.')
+            print('4. Continue wallet setup in the protected wallet app.')
+            print('The _mangrove_custody service account has no interactive login; no password is requested for it.')
             print('\nNext: create a wallet, approve spending, then open Claude.')
             print('No wallet is created and no funds move during installation.\n')
             details = {
@@ -678,12 +732,7 @@ def human():
     # Never launch a coding client through sudo or leave a cached sudo ticket in
     # the terminal handed to the restricted login. su independently authenticates.
     run('/usr/bin/sudo', '-k')
-    print('\nNext · Start the restricted agent\n', flush=True)
-    print('Enter the mangrove-agent password you created, not your Mac password.', flush=True)
-    print('Typing stays hidden. Wallet setup will open after the agent is ready.', flush=True)
-    launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
-    run('/usr/bin/su', '-', record['agent_user'], '-c',
-        shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
+    resume_agent()
     print('Opening wallet setup')
     launch_human_approval(record)
     print('Done. Continue in the wallet app. This window will close.')
@@ -760,15 +809,21 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
     with tempfile.TemporaryDirectory(prefix='mangrove-reviewed-', dir=Path(snapshot).parent) as temporary:
         source = Path(temporary)
         extract_source(snapshot, source)
+        validate_release(source)
         installer = module('bootstrap_installer', source / 'scripts/setup-custody-macos.py')
         # Check runtime before account creation. Protection remains explicit.
         installer.runtime_plan(PYTHON)
         if account(AGENT) is None:
             print('\nCreate the restricted agent account\n', flush=True)
-            print('Choose a new password for mangrove-agent.', flush=True)
-            print('Use it when opening a restricted Claude session. Typing stays hidden.', flush=True)
+            print('Account: mangrove-agent', flush=True)
+            print('Choose a NEW password for this account and save it in your password manager.', flush=True)
+            print('You will use it to start Mangrove Agent and whenever you open Claude from the wallet app.', flush=True)
+            print('At the password prompt, type your new password and press Return; confirm it if macOS asks.', flush=True)
+            print('Typing stays hidden (no dots). This is an account password, not a wallet recovery phrase.', flush=True)
             run('/usr/sbin/sysadminctl', '-addUser', AGENT, '-fullName', 'Mangrove Agent',
                 '-home', '/Users/' + AGENT, '-shell', '/bin/zsh', '-password', '-')
+        else:
+            print('The mangrove-agent account already exists. Keep using its existing password; setup will not reset it.', flush=True)
         agent = account(AGENT)
         if agent is None or agent.pw_uid <= 0 or agent.pw_dir != '/Users/' + AGENT or agent.pw_shell != '/bin/zsh':
             raise ValueError('Restricted account does not match the expected login; no account was changed or reused silently.')
@@ -813,9 +868,27 @@ def upgrade(snapshot, source_revision, snapshot_sha256):
     settings = json.loads(POLICY.read_text())
     if agent is None or agent.pw_uid != settings.get('agent_uid'):
         raise ValueError('Restricted account identity differs from the installed custody policy')
+    validate_release(ROOT)
     ensure_agent_home(agent)
     helper = module('custody_code_upgrade', ROOT / 'scripts/custody_upgrade.py')
     helper.ProtectedUpgrade(INSTALL, ROOT, owned, run).apply(source_revision, snapshot_sha256)
+
+
+def agent_password_prompt(purpose):
+    """Explain the native su prompt without reading or capturing a password."""
+    print('\n' + purpose + '\n', flush=True)
+    print('Account: mangrove-agent', flush=True)
+    print('At "Password:", enter the mangrove-agent password you created during Mangrove setup.', flush=True)
+    print('Use that account password, not your Mac login password or Claude password.', flush=True)
+    print('Typing stays hidden (no dots). Press Return when finished, or Ctrl+C to cancel.', flush=True)
+
+
+def resume_agent():
+    agent_password_prompt('Start or update your restricted Mangrove Agent')
+    print('The agent will check its installed code and restart if needed. Wallet permissions stay unchanged.', flush=True)
+    launcher = TEMPLATE / 'scripts/custody_bootstrap.py'
+    run('/usr/bin/su', '-', AGENT, '-c',
+        shlex.join([str(PYTHON), '-I', str(launcher), 'resume']))
 
 
 def resume():
@@ -843,8 +916,8 @@ def claude_terminal():
     check = INSTALL / 'app/scripts/custody-claude-check.py'
     owned(check, 0)
     run(INSTALL / 'app/.venv/bin/python', '-I', check, '--config', POLICY)
-    print('Continue in Claude under the restricted mangrove-agent account.')
-    print('Enter that account’s password below. First use may require Claude sign-in.')
+    agent_password_prompt('Open Claude with your Mangrove wallet')
+    print('After this account login, Claude may ask you to sign in separately on first use.', flush=True)
     run('/usr/bin/su', '-', AGENT, '-c', shlex.join([str(PYTHON), '-I', str(launcher), 'claude-session']))
 
 

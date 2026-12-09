@@ -37,6 +37,8 @@ def installation(upgrade_module, tmp_path):
     write(old, 'server/src/version.py', 'old code')
     write(old, 'server/src/config/local-example-config.json', '{"public_default":true}')
     write(old, 'scripts/old.py', 'old script')
+    from tests.unit.test_wallet_release import complete_source
+    complete_source(old)
     root = tmp_path / 'installed'
     app = root / 'app'
     shutil.copytree(old, app)
@@ -322,3 +324,42 @@ def test_unreadable_source_preflight_leaves_running_services_untouched(installat
     assert i.operations == []
     assert (i.app / 'server/src/version.py').read_text() == 'old code'
     assert not (i.root / '.code-upgrade').exists()
+
+
+def test_local_candidate_app_and_backend_swap_and_roll_back_together(installation):
+    i = installation
+    relative = 'scripts/desktop/Mangrove Wallet.app/Contents/MacOS/mangrove-custody-desktop'
+    import hashlib
+    binary = i.source / relative
+    binary.write_bytes(binary.read_bytes() + b'new desktop')
+    receipt = i.source / 'scripts/desktop/mangrove-release.json'
+    receipt.write_text(json.dumps({'version': 1, 'mode': 'protected-release',
+                                   'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}))
+    old_binary = (i.app / relative).read_bytes()
+    original = private_snapshot(i)
+    updater = i.make()
+    def fail_new():
+        if (i.app / relative).read_bytes() != old_binary:
+            raise ValueError('synthetic candidate health failure')
+    updater.probe = fail_new
+    with pytest.raises(ValueError, match='candidate health failure'):
+        updater.apply('c'*64, DIGEST)
+    assert (i.app / relative).read_bytes() == old_binary
+    assert private_snapshot(i) == original
+    i.make().apply('c'*64, DIGEST)
+    assert (i.app / relative).read_bytes() == binary.read_bytes()
+    assert (i.app / relative).stat().st_mode & 0o111
+    assert private_snapshot(i) == original
+    assert json.loads(i.record.read_text())['revision'] == 'c'*64
+
+
+def test_missing_desktop_refused_before_stopping_or_replacing_services(installation):
+    i = installation
+    (i.source / 'scripts/desktop/Mangrove Wallet.app/Contents/MacOS/mangrove-custody-desktop').unlink()
+    before = private_snapshot(i)
+    with pytest.raises(ValueError, match='executable'):
+        i.make().apply(NEW, DIGEST)
+    assert not i.operations
+    assert not (i.root / '.code-upgrade').exists()
+    assert private_snapshot(i) == before
+    assert (i.app / 'server/src/version.py').read_text() == 'old code'

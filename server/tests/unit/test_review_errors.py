@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 from src.custody import client, daemon
-from src.custody.approval_ui import review_failure_text
 from src.custody.review_errors import REVIEW_FAILURES, ReviewRefused
 from src.custody.transport import receive, send
 from src.services import batch_payment_service as batch
@@ -87,12 +86,16 @@ def test_wire_only_exposes_allowlisted_codes_after_peer_admission(allowed, opera
     expected = {'ok': False, 'error': 'Custody operation refused'}
     if allowed and typed and operation == 'guided_setup_report':
         expected['code'] = 'DEPOSIT_REVIEW_AUTHORIZER_MISMATCH'
+    elif allowed and operation == 'sign_batch_payment':
+        from src.custody.policy import digest
+        expected['code'] = 'CUSTODY_REQUEST_REFUSED'
+        expected['diagnostic_id'] = digest({'operation': operation, 'arguments': {'private': sentinel}})
     assert result == expected
     assert sentinel not in str(result)
     assert bool(calls) is allowed
 
 
-def test_real_report_through_wire_client_bridge_and_display(guide, monkeypatch):
+def test_real_report_through_wire_client_bridge_preserves_error_and_hold(guide, monkeypatch):
     from src.config import app_config
     g, a = guide
     plan = start(g, 5_000_000)
@@ -143,7 +146,7 @@ def test_real_report_through_wire_client_bridge_and_display(guide, monkeypatch):
     assert saved['plan']['id'] == plan['id']
     assert saved['plan']['error_code'] == refusal.code
     assert saved['allocation']['pending_deposit_micro_usd'] == 5_000_000
-    assert 'escrow authorization wallet differs' in review_failure_text(saved['plan']['error_code'])
+    assert 'escrow authorization wallet differs' in REVIEW_FAILURES[saved['plan']['error_code']]
     assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
     assert g.retry(plan['id'])['plan']['state'] == 'funding_requested'
 
@@ -176,11 +179,3 @@ def test_preparation_retains_identity_and_reports_delivery_failure(monkeypatch, 
     assert result['approval_delivery'] == 'pending_delivery'
     assert result['approval_delivery_error'] == expected
     assert 'SYNTHETIC_PRIVATE' not in str(result)
-
-
-@pytest.mark.parametrize('code', REVIEW_FAILURES)
-def test_all_public_reasons_have_readable_display_and_identity_warning(code):
-    text = review_failure_text(code)
-    assert REVIEW_FAILURES[code] in text
-    assert 'Diagnostic: ' + code in text
-    assert 'No replacement or new approval' in text

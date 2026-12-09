@@ -9,7 +9,7 @@ import pytest
 from src.custody import runtime
 from src.custody.action_requests import ActionRequests
 from src.custody.allocation import DOMAIN, charge_parts
-from src.custody.approval_ui import HumanApprovals, ReviewedEscrow, escrow_summary
+from src.custody.human_approvals import HumanApprovals, ReviewedEscrow
 from src.custody.batch import validate_escrow_request, validate_funding_charge
 from src.custody.policy import canonical, digest
 from tests.unit.test_custody_allocation import allocation, channel, prepare, sign, receipt, accept
@@ -32,8 +32,6 @@ def test_exact_fee_is_visible_and_bound_to_human_review(allocation, monkeypatch)
     controller = HumanApprovals(a.policy, Mock())
     reviewed = ReviewedEscrow(canonical(request), queued['revision'])
     controller.approve_escrow(reviewed)
-    assert '0.000001 USDC' in escrow_summary(request)
-    assert '5.999999 USDC' in escrow_summary(request)
     assert a.db.execute('SELECT 1 FROM approvals WHERE digest=?',
         (digest({'operation':'sign_batch_payment','arguments':request['arguments']}),)).fetchone()
     changed = copy.deepcopy(request)

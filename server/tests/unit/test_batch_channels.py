@@ -40,6 +40,44 @@ def terms():
     return network, config, snapshot
 
 
+@pytest.mark.parametrize('outcome', ['verified', 'missing', 'refused', 'wrong_wallet'])
+def test_payment_status_verifies_signed_accounting_before_admission(storage, terms, monkeypatch, outcome):
+    from unittest.mock import Mock
+    from src.custody import client
+    from src.services import batch_payment_service as service
+    from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
+    network, config, _ = terms
+    monkeypatch.setattr(service, 'enabled', lambda: True)
+    monkeypatch.setattr(service, '_identity', lambda: (config['payer'], network))
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    receipt = {'body': {'synthetic': True}, 'signature': 'checked-only-by-custody'}
+    body = {'network': network, 'escrow': BATCH_SETTLEMENT_ADDRESS, 'channels': []}
+    if outcome != 'missing':
+        body['accounting_receipt'] = receipt
+    request = Mock(return_value=(200, body))
+    monkeypatch.setattr(service, 'request', request)
+    def custody(operation, arguments):
+        if operation == 'guided_setup_status':
+            return {'selected_wallet': '0x' + 'ee' * 20 if outcome == 'wrong_wallet' else config['payer'],
+                    'chain_id': 84532, 'accounting_challenge': 'aa' * 32}
+        assert operation == 'guided_accounting_report'
+        assert arguments == {'receipt': receipt}
+        if outcome == 'refused':
+            raise client.CustodyRefused('Invalid signed accounting')
+    call = Mock(side_effect=custody)
+    monkeypatch.setattr(client, 'call', call)
+    if outcome == 'verified':
+        assert service.status(accounting=True)['enabled']
+        call.assert_any_call('guided_accounting_report', {'receipt': receipt})
+    else:
+        with pytest.raises((ChannelUnavailable, client.CustodyRefused)):
+            service.status(accounting=True)
+    if outcome == 'wrong_wallet':
+        request.assert_not_called()
+    else:
+        request.assert_called_once_with('GET', 'channel-status', params={'challenge': 'aa' * 32})
+
+
 def test_existing_balance_survives_restart_and_is_reused(storage, terms):
     key = storage.reconcile(*terms)
     sqlite.reset_connection()
@@ -372,7 +410,10 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
                          "VALUES(?,?,?,'submitted',?,?)", (identifier, key, payment_operations.seal({}), spend_service._now(), spend_service._now()))
             conn.execute('INSERT INTO x402_batch_included_funding(deposit_id,transaction_hash,verified_at) VALUES(?,?,?)',
                          (identifier, tx, int(time.time())))
-    monkeypatch.setattr(batch_payment_service, 'status', lambda: {'channels': [entry]})
+    def admission_status(*, accounting=False):
+        assert accounting is True
+        return {'channels': [entry]}
+    monkeypatch.setattr(batch_payment_service, 'status', admission_status)
     monkeypatch.setattr(batch_payment_service, '_endpoint', lambda _: 'https://mangrove.example/api/v1/x402/channel-status')
     custody = Policy({'x402_batch': {'wallet_address': account.address, 'chain_id': 84532,
         'receiver': terms[1]['receiver'], 'receiver_authorizer': terms[1]['receiverAuthorizer'],

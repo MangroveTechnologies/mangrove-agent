@@ -41,29 +41,34 @@ def test_untrusted_diagnostics_cannot_disclose_text():
     assert error.amounts == {'requested': 8_000_000}
 
 
-def test_timeout_has_fixed_message():
+@pytest.mark.parametrize('operation', ['guided_plan', 'guided_budget_plan'])
+def test_timeout_has_fixed_message(operation):
     class Client:
         def call(self, *args):
             raise TimeoutError('SECRET')
     with pytest.raises(PlanRefused) as caught:
-        RemoteApprovals(Client()).guided_plan(10_000_000, 8_000_000)
+        getattr(RemoteApprovals(Client()), operation)(10_000_000, 8_000_000)
     assert caught.value.code == 'PLAN_CONNECTION_UNAVAILABLE'
     assert 'SECRET' not in display(caught.value)
 
 
+@pytest.mark.parametrize('operation', ['guided_plan', 'guided_budget_plan'])
+@pytest.mark.parametrize('known', [True, False])
 @pytest.mark.parametrize('human,authorized', [(True, True), (False, True), (True, False)])
-def test_diagnostic_wire_only_for_authenticated_human(monkeypatch, human, authorized):
+def test_diagnostic_wire_only_for_authenticated_human(monkeypatch, human, authorized, operation, known):
     import threading
     from types import SimpleNamespace
 
     from src.custody import daemon
     from src.custody.human_channel import HumanBroker
     def fail(request):
+        if not known:
+            raise RuntimeError('SECRET unrecognized exception')
         raise PlanRefused('PLAN_DEPOSIT_LIMIT', {'requested': 8_000_000, 'secret': 'SECRET'})
     broker = object.__new__(HumanBroker) if human else SimpleNamespace()
     broker.dispatch = fail
     monkeypatch.setattr(daemon, 'peer_uid', lambda _: 123 if authorized else 999)
-    monkeypatch.setattr(daemon, 'receive', lambda *a, **k: {'operation': 'guided_plan', 'arguments': {}})
+    monkeypatch.setattr(daemon, 'receive', lambda *a, **k: {'operation': operation, 'arguments': {}})
     sent = []
     monkeypatch.setattr(daemon, 'send', lambda connection, result: sent.append(result))
     class Connection:
@@ -76,13 +81,14 @@ def test_diagnostic_wire_only_for_authenticated_human(monkeypatch, human, author
     slots = threading.BoundedSemaphore(1)
     slots.acquire()
     daemon._handle(Connection(), broker, 123, threading.Lock(), slots)
-    assert ('plan_code' in sent[0]) == (human and authorized)
+    assert ('plan_code' in sent[0]) == (human and authorized and known)
     assert 'SECRET' not in str(sent)
-    if human and authorized:
+    if human and authorized and known:
         assert sent[0]['amounts'] == {'requested': 8_000_000}
 
 
-def test_human_client_to_display(monkeypatch):
+@pytest.mark.parametrize('operation', ['guided_plan', 'guided_budget_plan'])
+def test_human_client_to_display(monkeypatch, operation):
     import stat
     from types import SimpleNamespace
 
@@ -107,6 +113,6 @@ def test_human_client_to_display(monkeypatch):
             pass
     monkeypatch.setattr(human_client.socket, 'socket', lambda *a: Connection())
     with pytest.raises(PlanRefused) as caught:
-        c.call('guided_plan', {})
+        c.call(operation, {})
     assert 'Deposit-signing capacity in use: 10.000000 USDC' in display(caught.value)
     assert 'SECRET' not in display(caught.value)

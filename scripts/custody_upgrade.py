@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -214,8 +215,13 @@ class ProtectedUpgrade:
 
     def probe(self):
         agent = pwd.getpwuid(self.settings['agent_uid']).pw_name
-        program = '''import socket,sys,time
+        program = '''import importlib.util,socket,sys,time
 sys.path.insert(0,sys.argv[1])
+# Older rollback targets predate this check; their existing readiness contract
+# must remain usable when recovering a failed code update.
+if importlib.util.find_spec('src.custody.runtime_check') is not None:
+ from src.custody.runtime_check import check_identity_encoding
+ check_identity_encoding()
 from src.custody.transport import send,receive,peer_uid
 last=None
 for attempt in range(30):
@@ -266,6 +272,10 @@ print('Restricted workspace source access verified.')
             shutil.copy2(path, destination / path.name)
 
     def _prepare(self, new_revision, source_hash):
+        spec = importlib.util.spec_from_file_location('wallet_release', Path(__file__).parent / 'wallet_release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        release.validate_source(self.source)
         if self.work.exists() or self.work.is_symlink():
             raise ValueError('Interrupted code update must be recovered first')
         self._validate_tree(self.app / 'server')

@@ -182,7 +182,7 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                 from src.custody.human_channel import HumanBroker
                 from src.custody.plan_errors import PlanRefused, details
                 if (isinstance(broker, HumanBroker) and isinstance(error, PlanRefused)
-                        and isinstance(request, dict) and request.get('operation') == 'guided_plan'):
+                        and isinstance(request, dict) and request.get('operation') in {'guided_plan', 'guided_budget_plan'}):
                     response['plan_code'] = error.code
                     response['amounts'] = details(error.amounts)
                 from src.custody.verification import VerificationRefused

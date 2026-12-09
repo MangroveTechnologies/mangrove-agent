@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import importlib.util
 import json
 import os
 import pwd
@@ -118,6 +119,11 @@ def install(args):
             if parent.exists():
                 check_no_extended_acl(parent)
     source = Path(__file__).resolve().parent.parent
+    if sys.platform == 'darwin' and human:
+        spec = importlib.util.spec_from_file_location('wallet_release', source / 'scripts/wallet_release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        release.validate_source(source)
     destination.mkdir(mode=0o755, parents=True)
     for directory in ("server", "scripts"):
         shutil.copytree(source / directory, destination / directory,
@@ -131,6 +137,11 @@ def install(args):
     # no source build can fetch unhashed build dependencies.
     subprocess.run([str(python), "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:",
                     "-r", str(destination / "server/requirements-custody.lock")], check=True)
+    # Exercise the actual locked runtime, not the developer's broader venv.
+    subprocess.run([str(python), '-I', '-c',
+                    'import sys; sys.path.insert(0,sys.argv[1]); '
+                    'from src.custody.runtime_check import check_identity_encoding; check_identity_encoding()',
+                    str(destination / 'server')], check=True)
     for path in destination.rglob("*"):
         if not path.is_symlink():
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)

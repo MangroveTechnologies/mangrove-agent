@@ -78,12 +78,20 @@ def test_policy_limits_are_not_bypassed(diagnostic, field, value):
 
 def test_existing_hold_blocks_extra_deposit_without_changing_it(diagnostic):
     helper, p, calls = diagnostic
-    p.db.execute("INSERT INTO allowance_deposits VALUES('old','oldchannel','original','6000000','{}','signed')")
+    review = helper.prepare()
+    helper.sign(review['revision'])
+    before = p.db.execute('SELECT * FROM allowance_deposits').fetchall()
+    signatures = p.db.execute('SELECT * FROM signatures').fetchall()
+    original_calls = len(calls)
+    # A fresh diagnostic must not forget the original valid signed allocation.
+    p.db.execute('DELETE FROM funding_verification')
     p.db.commit()
     with pytest.raises(ValueError):
         helper.prepare()
-    assert p.db.execute('SELECT identifier,amount,state FROM allowance_deposits').fetchall() == [('original','6000000','signed')]
-    assert not calls
+    assert p.db.execute('SELECT * FROM allowance_deposits').fetchall() == before
+    assert p.db.execute('SELECT * FROM signatures').fetchall() == signatures
+    assert len(calls) == original_calls
+
 
 
 def test_digest_expiry_and_custody_role(diagnostic, monkeypatch):

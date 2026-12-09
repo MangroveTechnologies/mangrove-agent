@@ -381,3 +381,64 @@ def test_included_report_preserves_hold_until_independent_finality(guide, monkey
     monkeypatch.setattr(batch_payment_service, 'confirm_deposit_transaction', lambda *a, **k: None)
     assert g.report(plan['id'], 'confirmed', identifier, tx)['plan']['state'] == 'ready'
     assert len(finalized) == 1
+
+
+def test_failed_refresh_retains_last_read_but_funding_rechecks_chain(guide, monkeypatch):
+    from src.custody import accounting_refresh, channel_recovery
+    g, _ = guide
+    monkeypatch.setattr(accounting_refresh, 'refresh_accounting', lambda *args: 'unavailable')
+    monkeypatch.setattr(channel_recovery, 'recover_automatically', lambda *args: False)
+    first = g.balance()['balance']
+    assert first['state'] == 'verified'
+    monkeypatch.setattr(guided_setup, 'read_balances', lambda _: (_ for _ in ()).throw(ValueError('offline')))
+    failed = g.balance()
+    assert failed['balance']['last_verified'] == first
+    assert failed['balance']['wallet_micro_usd'] is None
+    assert failed['financial_summary']['wallet_balance_micro_usd'] is None
+    restarted = GuidedSetup(g.policy)
+    assert restarted.status()['balance']['last_verified'] == first
+    with pytest.raises(ValueError, match='could not refresh'):
+        restarted.plan(25_000_000, 5_000_000)
+
+
+def test_refresh_failure_persists_safe_code_without_changing_draft(guide, monkeypatch):
+    from src.custody import accounting_refresh, channel_recovery
+    g, _ = guide
+    before = g.status().get('plan')
+    def unavailable(*args):
+        raise accounting_refresh.AccountingRefreshFailed('ACCOUNTING_SIGNATURE_INVALID')
+    monkeypatch.setattr(accounting_refresh, 'refresh_accounting', unavailable)
+    monkeypatch.setattr(channel_recovery, 'recover_automatically', lambda *args: False)
+    failed = g.balance()
+    assert failed['accounting_refresh']['error_code'] == 'ACCOUNTING_SIGNATURE_INVALID'
+    assert failed.get('plan') == before
+    assert GuidedSetup(g.policy).status()['accounting_refresh'] == failed['accounting_refresh']
+
+
+@pytest.mark.parametrize('index,replacement', [(0, 'other-wallet'), (1, 8453), (2, 'https://other.example'), (3, 'other-channel')])
+def test_cached_balance_cannot_cross_wallet_network_service_or_channel(guide, monkeypatch, index, replacement):
+    from src.custody import accounting_refresh, channel_recovery
+    g, _ = guide
+    monkeypatch.setattr(accounting_refresh, 'refresh_accounting', lambda *args: 'unavailable')
+    monkeypatch.setattr(channel_recovery, 'recover_automatically', lambda *args: False)
+    g.balance()
+    value = g._load()
+    value['balance']['scope'][index] = replacement
+    g._save(value)
+    assert g.status()['balance']['state'] == 'not_checked'
+    monkeypatch.setattr(guided_setup, 'read_balances', lambda _: (_ for _ in ()).throw(ValueError('offline')))
+    failed = g.balance()['balance']
+    assert failed['state'] == 'unavailable'
+    assert 'last_verified' not in failed
+
+
+def test_desktop_wallet_selection_requires_current_context_token(guide):
+    g, a = guide
+    before = g.status()
+    with pytest.raises(ValueError, match='selection changed'):
+        g.select_checked(a.wallet, 'stale-context')
+    assert g.status()['selected_wallet'] == before['selected_wallet']
+    result = g.select_checked(a.wallet, before['wallet_selection']['token'])
+    assert result['selected_wallet'] == a.wallet.lower()
+    assert result['limits'] == before['limits']
+    assert a.posted == []

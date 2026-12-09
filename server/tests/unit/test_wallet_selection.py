@@ -128,7 +128,8 @@ def test_watch_releases_signing_lock_and_wakes_on_selection(selected, monkeypatc
     assert not worker.is_alive()
 
 
-def test_real_readiness_and_agent_mirror_acknowledge_only_approved_wallet(guide, monkeypatch, tmp_path):
+@pytest.mark.parametrize('keep_draft', [False, True])
+def test_real_readiness_and_agent_mirror_acknowledge_only_approved_wallet(guide, monkeypatch, tmp_path, keep_draft):
     import json
     from src.custody import readiness
     from src.services import guided_wallet_setup as bridge
@@ -139,7 +140,8 @@ def test_real_readiness_and_agent_mirror_acknowledge_only_approved_wallet(guide,
     a.policy._base_settings.update(siwx_origins=['https://service.example'],
                                    identity_chains=['eip155:84532'], identity_wallets=[a.wallet])
     plan = g.plan(25_000_000, 0)['plan']
-    g.approve(plan['id'], plan['review_digest'])
+    if not keep_draft:
+        g.approve(plan['id'], plan['review_digest'])
     snapshot = g.status(agent=True)
     assert snapshot['wallet_selection']['state'] == 'switching'
     config = tmp_path / 'agent-config.json'
@@ -149,6 +151,7 @@ def test_real_readiness_and_agent_mirror_acknowledge_only_approved_wallet(guide,
         return {**readiness.inspect(a.policy, wallet_address=wallet, chain_id=84532,
                                   origin='https://service.example', batch=True), 'network': 'eip155:84532'}
     monkeypatch.setattr(bridge.wallet_setup, 'status', inspect)
+    approved_total = inspect(a.wallet)['limits']['lifetime_micro_usd']
     def call(operation, args):
         assert operation == 'wallet_selection_ack'
         assert json.loads(config.read_text())['X402_PAYER_WALLET'] == a.wallet
@@ -158,6 +161,10 @@ def test_real_readiness_and_agent_mirror_acknowledge_only_approved_wallet(guide,
         monkeypatch.setattr(bridge.app_config, name, None)
     assert bridge._mirror(snapshot)
     assert selection.require_ready(a.policy)['wallet'] == a.wallet
+    assert json.loads(config.read_text())['X402_SPEND_CAP_USD'] == approved_total / 1_000_000
+    if keep_draft:
+        assert g.status()['plan']['state'] == 'draft'
+        assert inspect(a.wallet)['limits']['lifetime_micro_usd'] == approved_total
     with pytest.raises(ValueError):
         selection.require_new_payment(a.policy, '0x' + 'ab' * 20)
 

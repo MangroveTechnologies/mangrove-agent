@@ -57,8 +57,8 @@ read a handoff secret file, or request a recovery secret in chat. No agent RPC
 creates/imports wallets or confirms backup. On supported installed native desktop
 sessions the installed desktop launcher opens the approval window automatically
 in the enrolled human session using its separate authenticated custody channel;
-missing Tk/display fails closed. The administrator `approval-screen` command
-remains a manual fallback. Native installation
+the Tauri wallet is the desktop entry point and Python supplies only private
+dialogs. Missing desktop/private-dialog support fails closed. Native installation
 acceptance is still required, and Windows custody remains unsupported; never
 weaken isolation to work around this. Human terminal administration remains a separate fallback.
 

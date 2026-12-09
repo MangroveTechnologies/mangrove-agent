@@ -157,8 +157,9 @@ class Enrollment:
                 or metadata['pay_to'] != payee.lower() or metadata['receiver_authorizer'] != authorizer.lower()
                 or type(metadata['withdraw_delay_seconds']) is not int or metadata['withdraw_delay_seconds'] != delay):
             raise ValueError('Protected payment configuration does not match signed service metadata')
-        used = store._used()
-        if total < used:
+        used = store._used(wallet_address, chain)
+        from src.custody.allocation import Allocation
+        if total < max(used, Allocation(self.policy).components(wallet_address, chain)['committed']):
             raise ValueError('Allowance cannot erase previously authorized spending')
         # Existing administrator rules are not silently replaced by enrollment.
         if self.policy._base_settings.get('x402') or self.policy._base_settings.get('x402_batch'):
@@ -185,7 +186,7 @@ class Enrollment:
         db = self.policy.db
         db.execute('BEGIN IMMEDIATE')
         try:
-            if SpendingApprovals(self.policy)._used() != current['usage_micro_usd']:
+            if SpendingApprovals(self.policy)._used(wallet_address, current['chain_id']) != current['usage_micro_usd']:
                 raise ValueError('Spending changed; review again')
             waiting = db.execute("SELECT id FROM spending_requests WHERE state='approved_pending_sync'").fetchone()
             if waiting and waiting[0] != identifier:
@@ -207,6 +208,17 @@ class Enrollment:
         except Exception:
             db.rollback()
             raise
+        # Human enrollment first authorizes identity-only discovery. Payment
+        # limits remain zero until a separately acknowledged spending receipt.
+        # Imported escrow must be discovered before approving that receipt.
+        from src.custody.allocation import Allocation
+        allocation = Allocation(self.policy)
+        try:
+            allocation.require_accounting_baseline(wallet_address, current['chain_id'], fresh=True)
+        except ValueError:
+            from src.custody.accounting_refresh import refresh_accounting
+            refresh_accounting(self.policy, wallet_address, current['chain_id'])
+            allocation.require_accounting_baseline(wallet_address, current['chain_id'], fresh=True)
         store = SpendingApprovals(self.policy)
         record = store.propose(identifier, wallet_address, current['chain_id'], total_limit_micro_usd)
         if record['state'] == 'pending':

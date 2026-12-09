@@ -43,7 +43,7 @@ class HumanClient:
             send(connection, {'operation': operation, 'arguments': arguments})
             response = receive(connection, timeout_seconds=25)
         if response.get('ok') is not True:
-            if operation == 'guided_plan':
+            if operation in {'guided_plan', 'guided_budget_plan'}:
                 from src.custody.plan_errors import PlanRefused
                 raise PlanRefused(response.get('plan_code'), response.get('amounts'))
             if operation.startswith('verification_') and response.get('verification_code'):
@@ -76,6 +76,9 @@ def initialize(config_path):
 class RemoteSpending:
     def __init__(self, client):
         self.client = client
+
+    def history_page(self, wallet_address, chain_id, before=None):
+        return self.client.call('spending_history_page', dict(wallet_address=wallet_address, chain_id=chain_id, before=before))
 
     def list_requests(self):
         return self.client.call('list_requests', {})
@@ -120,6 +123,9 @@ class RemoteApprovals:
     def guided_select(self, wallet_address):
         return self.client.call('guided_select', {'wallet_address': wallet_address})
 
+    def guided_select_checked(self, wallet_address, expected_token):
+        return self.client.call('guided_select_checked', {'wallet_address': wallet_address, 'expected_token': expected_token})
+
     def guided_balance(self):
         return self.client.call('guided_balance', {})
 
@@ -139,6 +145,14 @@ class RemoteApprovals:
         from src.custody.plan_errors import PlanRefused
         try:
             return self.client.call('guided_plan', {'total_limit_micro_usd': total_limit_micro_usd, 'funding_micro_usd': funding_micro_usd})
+        except OSError:
+            raise PlanRefused('PLAN_CONNECTION_UNAVAILABLE') from None
+
+    def guided_budget_plan(self, remaining_budget_micro_usd, funding_micro_usd):
+        from src.custody.plan_errors import PlanRefused
+        try:
+            return self.client.call('guided_budget_plan', {'remaining_budget_micro_usd': remaining_budget_micro_usd,
+                                                          'funding_micro_usd': funding_micro_usd})
         except OSError:
             raise PlanRefused('PLAN_CONNECTION_UNAVAILABLE') from None
 
@@ -182,6 +196,12 @@ class RemoteApprovals:
     def audit_retry(self):
         return self.client.call('audit_retry', {})
 
+    def escrow_history_page(self, wallet_address, chain_id, before=None):
+        return self.client.call('escrow_history_page', dict(wallet_address=wallet_address, chain_id=chain_id, before=before))
+
+    def get_escrow_request(self, identifier):
+        return self.client.call('get_escrow_request', {'identifier': identifier})
+
     def list_escrow_requests(self):
         return self.client.call('list_escrow_requests', {})
 
@@ -192,7 +212,7 @@ class RemoteApprovals:
         return self.client.call('reject_escrow_request', {'identifier': identifier, 'expected_digest': expected_digest})
 
     def load_escrow(self, path):
-        from src.custody.approval_ui import ReviewedEscrow
+        from src.custody.human_approvals import ReviewedEscrow
         self.require_role()
         with path.open('rb') as stream:
             raw = stream.read(MAX_FRAME + 1)
