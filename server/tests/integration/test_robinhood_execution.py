@@ -314,6 +314,7 @@ def test_actual_loss_does_not_silently_preserve_modeled_win(ledger):
     closes, complete = broker_history("s1")
     assert complete
     assert closes[0]["realized_pnl"] == pytest.approx(-0.1)
+    assert closes[0]["entry_timestamp"] == row("positions")["entry_time"]
     assert not state.get("halt")  # engine alone derives risk from delivered actual losses
 
 

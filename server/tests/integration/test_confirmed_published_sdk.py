@@ -84,3 +84,39 @@ def test_published_sdk_preserves_book_ack_and_entry_only_hold(tmp_path, monkeypa
             assert conn.execute("SELECT count(*) FROM trades").fetchone()[0] == 1
     finally:
         db.reset_connection()
+
+
+def test_published_sdk_delivers_persisted_entry_time_with_late_confirmed_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_config, "DB_PATH", str(tmp_path / "entry-provenance.db"))
+    seed_database(tmp_path / "entry-provenance.db")
+    try:
+        reserve_fill()
+        reserve_fill("exit", "2", "180", key="exit")
+        db.reset_connection()
+        calls = []
+
+        def serve(request):
+            payload = json.loads(request.content)
+            strategy = payload["strategy"]
+            closes = strategy["closed_positions"]
+            calls.append(closes)
+            assert strategy["closed_positions_bootstrap_complete"] is True
+            assert len(closes) == 1
+            assert closes[0]["entry_timestamp"] == "2026-10-29T00:00:00+00:00"
+            assert closes[0]["realized_pnl"] == -20
+            return httpx.Response(200, json={
+                "success": True, "new_orders": [], "open_positions": [],
+                "execution_state": {"risk_state": {"close_history_bootstrapped": True,
+                                                    "recent_close_ids": ["p"]}},
+            })
+
+        with httpx.Client(transport=httpx.MockTransport(serve)) as transport:
+            client = MangroveAI(api_key="sk_contract_fixture", base_url="http://127.0.0.1:1/api/v1",
+                                load_dotenv=False, httpx_client=transport)
+            monkeypatch.setattr(strategy_service, "mangrove_ai_client", lambda: client)
+            monkeypatch.setattr(strategy_service.order_executor, "_fetch_mark_price", lambda _: 100)
+            monkeypatch.setattr(dex, "reconcile", lambda _: None)
+            strategy_service.tick("s")
+        assert len(calls) == 1
+    finally:
+        db.reset_connection()

@@ -92,6 +92,7 @@ def inputs(strategy_id, row, mark):
                 complete = False
                 continue
             closes.append(dict(position_id=position["id"], asset=row["asset"],
+                               entry_timestamp=position["entry_time"],
                                exit_timestamp=position["exit_time"], booked_at=exit_fill["executed_at"],
                                realized_pnl=float(exit_fill["p_and_l"]), exit_type="paper_fill"))
     state.update(cash_balance=float(cash), account_value=float(cash) + sum(p["position_size"] * mark for p in opened),
@@ -184,7 +185,7 @@ def tick(strategy_id):
     eid = uuid.uuid4().hex
     intents = service._extract_order_intents(response, strategy_id=strategy_id, tick_id=eid)
     accepted = confirmed.save_risk(strategy_id, state, data, delivered, revision, complete=complete,
-                                   state_field="paper_execution_state_json")
+                                   state_field="paper_execution_state_json", replayed=bootstrap)
     if not accepted or not state["allow_entries"]:
         intents = confirmed.entries_only_removed(intents)
     exits = [intent for intent in intents if intent.action == "exit"]

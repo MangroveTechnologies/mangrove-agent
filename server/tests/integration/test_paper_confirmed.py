@@ -57,6 +57,10 @@ def test_entry_activation_actual_cash_close_pnl_and_duplicate_fill(ledger, monke
     state, positions, closes, complete = paper.inputs("s", service._get_row("s"), 110)
     assert complete and positions == [] and state["cash_balance"] == 980
     assert len(closes) == 1 and closes[0]["realized_pnl"] == -20
+    db.reset_connection()
+    with store.connection() as conn:
+        entered = conn.execute("SELECT entry_time FROM positions WHERE id='p'").fetchone()[0]
+    assert paper.inputs("s", service._get_row("s"), 110)[2][0]["entry_timestamp"] == entered
     with store.connection() as conn:
         assert conn.execute("SELECT count(*) FROM trades WHERE mode='paper'").fetchone()[0] == 2
 

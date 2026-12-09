@@ -882,7 +882,9 @@ def _tick_live(strategy_id):
         raise SdkError("Mangrove evaluation did not succeed; no order submitted.")
     eid = str(uuid.uuid4())
     intents = _extract_order_intents(result, strategy_id=strategy_id, tick_id=eid)
-    accepted = confirmed.save_risk(strategy_id, state, dump, delivered, revision, complete=complete and not pending)
+    accepted = confirmed.save_risk(
+        strategy_id, state, dump, delivered, revision, complete=complete and not pending, replayed=bootstrap
+    )
     if not accepted or not state["allow_entries"]:
         intents = confirmed.entries_only_removed(intents)
     exits = [i for i in intents if i.action == "exit"]

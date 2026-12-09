@@ -360,7 +360,7 @@ from verified current results, never infer control from local row presence.
 
 ## SOURCE: .claude/rules/risk-management.md
 
-<!-- sha256: 39223bb1470c0650f394a7c7d929e2aae88bcd32c0d1fb3db30e4fd5fb6cddff -->
+<!-- sha256: f836c1ae60b0c1c9fb536c1029767a71a6dd4e9fbe1f94773bbe55fed01a9cdf -->
 
 # Risk Management -- What Happens Behind the Scenes
 
@@ -385,7 +385,7 @@ the strategy's `execution_config`):
 
 - **`max_open_positions`** -- caps concurrent open positions. Denial: `max_positions`.
 - **`max_trades_per_day`** -- daily entry cap. Denial: `daily_limit`.
-- **Loss pause** (`cooldown_model='trades'`, canonical) -- two consecutive net
+- **Loss pause** (`cooldown_model='trades'`, canonical) -- three consecutive net
   losing closes or cumulative net losses of 6% of the reset baseline start a
   nominal 36-primary-bar pause, with configured floor/cap (defaults 24h/14d).
   After all pauses end, new alpha entries use half size until three alpha
