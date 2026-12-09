@@ -197,7 +197,7 @@ class SpendingApprovals:
             'SELECT id FROM spending_requests ORDER BY rowid DESC LIMIT 100').fetchall()]
 
     def history_page(self, wallet_address, chain_id, before=None):
-        from src.custody.history import scope, page
+        from src.custody.history import page, scope
         rows = self.db.execute("SELECT id,rowid FROM spending_requests "
             "WHERE lower(json_extract(request,'$.wallet_address'))=? "
             "AND json_extract(request,'$.chain_id')=? AND rowid<? ORDER BY rowid DESC LIMIT 51",

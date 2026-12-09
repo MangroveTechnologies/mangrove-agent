@@ -6,8 +6,8 @@ import socket
 import stat
 from pathlib import Path
 
+from src.custody.refusal_errors import REASONS, diagnostic_id, public_code
 from src.custody.review_errors import public_review_code
-from src.custody.refusal_errors import public_code, diagnostic_id, REASONS
 from src.custody.transport import check_ancestors, peer_uid, receive, send
 from src.shared.errors import SigningError
 

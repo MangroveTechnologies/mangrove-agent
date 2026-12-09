@@ -82,7 +82,7 @@ jobs:
 
   custody-macos-install:
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
         with:
@@ -100,6 +100,24 @@ jobs:
           printf '%s  %s\n' 3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3 "$RUNNER_TEMP/custody-python.pkg" | shasum -a 256 -c -
           pkgutil --check-signature "$RUNNER_TEMP/custody-python.pkg"
           sudo installer -pkg "$RUNNER_TEMP/custody-python.pkg" -target /
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Build complete protected desktop release as unprivileged runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          /Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13 -I - <<'PYTHON'
+          import importlib.util, os, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          spec = importlib.util.spec_from_file_location('wallet_release', root / 'scripts/wallet_release.py')
+          release = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(release)
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          release.build_archive(root, revision, Path(os.environ['RUNNER_TEMP']) / 'custody-source.tar')
+          PYTHON
       - name: Create restricted client identity and run native installation acceptance
         shell: bash
         run: |
@@ -112,7 +130,6 @@ jobs:
           sudo install -d -o "$agent_uid" -m 0700 "$client_home"
           "$custody_python" -I scripts/setup-custody-macos.py check \
             --python "$custody_python" --agent-user mangrove-agent --protect-python-framework
-          git archive --format=tar --output="$RUNNER_TEMP/custody-source.tar" HEAD
           source_digest=$(shasum -a 256 "$RUNNER_TEMP/custody-source.tar" | cut -d ' ' -f1)
           # Stage only public reviewed source into a root-private directory.
           stage=$(sudo mktemp -d /private/tmp/mangrove-ci-source.XXXXXXXX)

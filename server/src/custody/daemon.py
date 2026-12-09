@@ -164,8 +164,8 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
             except Exception as error:
                 # Never reflect a request, signature, internal exception or secret.
                 response = {"ok": False, "error": "Custody operation refused"}
-                from src.custody.refusal_errors import PolicyRefused, public_code
                 from src.custody.policy import digest
+                from src.custody.refusal_errors import PolicyRefused, public_code
                 if isinstance(request, dict) and str(request.get('operation', '')).startswith('sign'):
                     response['code'] = (public_code(error.code) if isinstance(error, PolicyRefused)
                                         else None) or 'CUSTODY_REQUEST_REFUSED'

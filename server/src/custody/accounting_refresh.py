@@ -12,7 +12,6 @@ from src.custody import receipt_transport, runtime
 from src.custody.allocation import Allocation
 from src.custody.spending_approvals import SpendingApprovals
 
-
 # Only fixed codes leave custody. Never publish exception text, URLs, proofs,
 # signatures, or response bodies, including those supplied by a remote service.
 _VALIDATION_CODES = {

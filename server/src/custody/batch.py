@@ -147,6 +147,7 @@ def validate_funding_charge(policy, request):
     if 'funding_charge' not in request:
         return
     import json
+
     from src.custody.allocation import Allocation
     channel, config, _amount, chain = validate_escrow_request(request)
     Allocation(policy).require_accounting_baseline(config['payer'], chain, fresh=True)

@@ -400,8 +400,8 @@ def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_F
     if result.get('state') != 'approval_required':
         return result
     from src.custody import client, runtime
-    from src.shared.errors import SigningError
     from src.custody.review_errors import public_review_code
+    from src.shared.errors import SigningError
     if client.configured() and not runtime.active():
         try:
             queued = client.call('propose_escrow_review', {'identifier': result['depositId'],

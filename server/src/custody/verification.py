@@ -8,14 +8,18 @@ import secrets
 import time
 import uuid
 
-from src.custody.allocation import Allocation
-from src.custody.batch import address, bytes32
-from src.custody.policy import canonical, digest
-from x402.mechanisms.evm.batch_settlement.constants import ERC3009_DEPOSIT_COLLECTOR_ADDRESS, RECEIVE_AUTHORIZATION_TYPES, VOUCHER_TYPES
+from x402.mechanisms.evm.batch_settlement.constants import (
+    ERC3009_DEPOSIT_COLLECTOR_ADDRESS,
+    RECEIVE_AUTHORIZATION_TYPES,
+    VOUCHER_TYPES,
+)
 from x402.mechanisms.evm.batch_settlement.encoding import build_erc3009_deposit_nonce
 from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
 from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id, get_batch_settlement_eip712_domain
 
+from src.custody.allocation import Allocation
+from src.custody.batch import address, bytes32
+from src.custody.policy import canonical, digest
 
 ERRORS = {
     'NO_DIAGNOSTIC': 'No verification request has been prepared.',

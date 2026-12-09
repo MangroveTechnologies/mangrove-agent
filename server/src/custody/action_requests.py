@@ -72,7 +72,7 @@ class ActionRequests:
             'SELECT identifier FROM escrow_review_requests GROUP BY identifier ORDER BY max(rowid) DESC LIMIT 100').fetchall()]
 
     def history_page(self, wallet_address, chain_id, before=None):
-        from src.custody.history import scope, page
+        from src.custody.history import page, scope
         rows = self.db.execute("SELECT identifier,rowid FROM escrow_review_requests e "
             "WHERE lower(json_extract(request,'$.arguments.wallet_address'))=? "
             "AND json_extract(request,'$.arguments.domain.chainId')=? AND rowid<? "

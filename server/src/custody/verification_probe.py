@@ -115,7 +115,10 @@ def check(signed, credentials, client):
     from eth_abi import encode
     from web3 import Web3
     from x402.mechanisms.evm.batch_settlement.abi import BATCH_SETTLEMENT_ABI
-    from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS, ERC3009_DEPOSIT_COLLECTOR_ADDRESS
+    from x402.mechanisms.evm.batch_settlement.constants import (
+        BATCH_SETTLEMENT_ADDRESS,
+        ERC3009_DEPOSIT_COLLECTOR_ADDRESS,
+    )
     proof = envelope(signed)
     result = dict(cdp_http=0, cdp_valid=None, cdp_reason='not_checked', simulation='unavailable', block=0, chain=84532)
     def request(method, url, **kwargs):

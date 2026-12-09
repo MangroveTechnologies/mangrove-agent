@@ -18,6 +18,8 @@ from pydantic import BaseModel
 
 from src.custody import client as custody_client
 from src.custody import runtime as custody_runtime
+from src.custody.usdc import USDC_BY_CHAIN_ID as _X402_USDC_BY_CHAIN_ID
+from src.custody.usdc import canonical_usdc_addresses as canonical_usdc_addresses
 from src.services.secret_vault import vault
 from src.shared.crypto.fernet import decrypt, encrypt, get_master_key_source
 from src.shared.db.sqlite import get_connection
@@ -65,7 +67,6 @@ _X402_PRIMARY_TYPE = "TransferWithAuthorization"
 # in config and is deliberately NOT read here: a guard whose allowlist comes
 # from config can be widened by editing config, which defeats the point of
 # having a guard. Adding a chain is a reviewed source change.
-from src.custody.usdc import USDC_BY_CHAIN_ID as _X402_USDC_BY_CHAIN_ID, canonical_usdc_addresses
 
 
 # The canonical EIP-3009 struct, pinned field-for-field and in order.
