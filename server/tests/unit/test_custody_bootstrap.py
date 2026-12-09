@@ -175,7 +175,8 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
 
 
 
-def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize('protect_python_framework', [False, True])
+def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, monkeypatch, tmp_path, capsys, protect_python_framework):
     monkeypatch.setattr(guide, 'ensure_agent_home', Mock())
     monkeypatch.setattr(guide.sys, 'platform', 'darwin')
     monkeypatch.setattr(guide.os, 'geteuid', lambda: 0)
@@ -193,7 +194,8 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
         config.write_text(json.dumps({'AUTH_ENABLED': True}))
     monkeypatch.setattr(guide, 'extract_source', extract)
     def install(args):
-        assert args.agent_user == guide.AGENT and not args.protect_python_framework
+        assert args.agent_user == guide.AGENT
+        assert args.protect_python_framework is protect_python_framework
         assert args.human_user == 'human' and args.source_revision == 'revision'
         assert created == [guide.AGENT]
         guide.INSTALL.mkdir()
@@ -214,7 +216,9 @@ def test_fresh_provision_creates_account_and_reuses_existing_installer(guide, mo
     snapshot = tmp_path / 'snapshot'
     snapshot.write_bytes(b'approved')
     monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
-    guide.provision(snapshot, 'revision', {'X402_MANGROVE_ENVIRONMENT': 'local'}, hashlib.sha256(b'approved').hexdigest())
+    guide.provision(snapshot, 'revision', {'X402_MANGROVE_ENVIRONMENT': 'local'}, hashlib.sha256(b'approved').hexdigest(),
+                    **({'protect_python_framework': True} if protect_python_framework else {}))
+    installer.runtime_plan.assert_called_once_with(guide.PYTHON, protect=protect_python_framework)
     record = json.loads(guide.RECORD.read_text())
     assert record['revision'] == 'revision' and record['agent_user'] == guide.AGENT
     assert record['routing']['X402_BATCH_ENABLED'] is False
@@ -1250,3 +1254,24 @@ def test_incomplete_release_refused_before_creating_accounts(guide, monkeypatch,
         guide.provision(snapshot, 'a'*40, {}, hashlib.sha256(snapshot.read_bytes()).hexdigest())
     guide.run.assert_not_called()
     assert not guide.INSTALL.exists()
+
+
+@pytest.mark.parametrize('flags,expected', [([], False), (['--protect-python-framework'], True)])
+def test_provision_cli_requires_explicit_runtime_protection(guide, monkeypatch, flags, expected):
+    provision = Mock()
+    monkeypatch.setattr(guide, 'provision', provision)
+    monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'provision',
+        '--snapshot', '/synthetic/source.tar', '--revision', 'revision',
+        '--snapshot-sha256', 'a' * 64, '--routing', '{}', *flags])
+    guide.main()
+    assert provision.call_args.kwargs == {'protect_python_framework': expected}
+
+
+def test_runtime_protection_flag_is_not_accepted_for_other_actions(guide, monkeypatch):
+    offer = Mock()
+    monkeypatch.setattr(guide, 'offer', offer)
+    monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'offer', '--protect-python-framework'])
+    with pytest.raises(SystemExit) as error:
+        guide.main()
+    assert error.value.code == 2
+    offer.assert_not_called()

@@ -29,6 +29,7 @@ def test_native_install_uses_built_protected_archive_before_provisioning():
     assert "Path(os.environ['RUNNER_TEMP']) / 'custody-source.tar'" in build
     assert 'git archive' not in provision
     assert 'shasum -a 256 "$RUNNER_TEMP/custody-source.tar"' in provision
+    assert 'custody_bootstrap.py provision --protect-python-framework' in provision
     assert '--snapshot-sha256 "$source_digest"' in provision
 
 

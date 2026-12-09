@@ -136,7 +136,7 @@ jobs:
           sudo install -o root -g wheel -m 0600 "$RUNNER_TEMP/custody-source.tar" "$stage/source.tar"
           # A PTY is used only on the disposable runner; no wallet operation or
           # administrator credential is entered. The account already exists.
-          sudo script -q /dev/null "$custody_python" -I scripts/custody_bootstrap.py provision \
+          sudo script -q /dev/null "$custody_python" -I scripts/custody_bootstrap.py provision --protect-python-framework \
             --snapshot "$stage/source.tar" --snapshot-sha256 "$source_digest" --revision "$(git rev-parse HEAD)" \
             --approval-receipt-public-key 0000000000000000000000000000000000000000000000000000000000000000 \
             --routing '{"X402_MANGROVE_ENVIRONMENT":"local"}'

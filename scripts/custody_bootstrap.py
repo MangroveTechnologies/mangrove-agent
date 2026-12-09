@@ -790,7 +790,8 @@ def install_with_progress(installer, args):
     print('✓ Account isolation checks passed', flush=True)
 
 
-def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt_public_key=None):
+def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt_public_key=None,
+              *, protect_python_framework=False):
     if sys.platform != 'darwin' or os.geteuid() != 0 or not sys.stdin.isatty():
         raise ValueError('Provisioning requires the independent human administrator terminal.')
     operator = account(os.environ.get('SUDO_USER', ''))
@@ -812,7 +813,7 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         validate_release(source)
         installer = module('bootstrap_installer', source / 'scripts/setup-custody-macos.py')
         # Check runtime before account creation. Protection remains explicit.
-        installer.runtime_plan(PYTHON)
+        installer.runtime_plan(PYTHON, protect=protect_python_framework)
         if account(AGENT) is None:
             print('\nCreate the restricted agent account\n', flush=True)
             print('Account: mangrove-agent', flush=True)
@@ -829,7 +830,7 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
             raise ValueError('Restricted account does not match the expected login; no account was changed or reused silently.')
         ensure_agent_home(agent)
         args = argparse.Namespace(agent_user=AGENT, custody_user='_mangrove_custody',
-                                  python=str(PYTHON), protect_python_framework=False,
+                                  python=str(PYTHON), protect_python_framework=protect_python_framework,
                                   human_user=operator.pw_name, approval_receipt_public_key=approval_receipt_public_key,
                                   source_revision=revision)
         # Seed only the fresh protected application's public destination/network.
@@ -949,14 +950,19 @@ def main():
     parser.add_argument('--snapshot-sha256')
     parser.add_argument('--approval-receipt-public-key')
     parser.add_argument('--routing')
+    parser.add_argument('--protect-python-framework', action='store_true',
+                        help='Explicitly authorize protecting the Python.org runtime during provisioning')
     args = parser.parse_args()
+    if args.protect_python_framework and args.action != 'provision':
+        parser.error('--protect-python-framework is only valid with provision')
     try:
         if args.action == 'offer':
             return offer()
         if args.action == 'human':
             human()
         elif args.action == 'provision':
-            provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key)
+            provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key,
+                      protect_python_framework=args.protect_python_framework)
         elif args.action == 'upgrade':
             upgrade(args.snapshot, args.revision, args.snapshot_sha256)
         elif args.action == 'claude':
