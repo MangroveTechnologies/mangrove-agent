@@ -194,7 +194,29 @@ Normal guided fresh installation and code update build the protected Tauri app
 from the exact clean Git revision, before administrator authorization or service
 changes. This requires npm, Rust, and macOS build tools on the build host. npm
 uses the package lock and Cargo uses `--locked`; a failed build cannot replace the
-installed application. Both paths use `scripts/wallet_release.py` to validate the
+installed application. Setup checks these tools before packaging and reports the
+specific missing or broken prerequisite. It preserves working PATH and explicit
+Rust home settings, recognizes Homebrew Node locations and the user's Cargo bin,
+and can reuse the workspace `.mangrove-build-tools` toolchain used by the preview.
+Resolved settings apply only to unprivileged build subprocesses; login files and
+the administrator installation environment are not changed.
+
+When prerequisites are missing or broken, guided setup lists the exact official
+URLs, pinned versions and SHA-256 hashes and requires `INSTALL TOOLS` in the human
+macOS Terminal before downloading or installing anything. Node 22.24.0 and Rust
+1.100.1 are installed without sudo under `~/.mangrove-build-tools` in private,
+versioned directories. Downloads use HTTPS and must match the hashes in source
+before extraction or execution. Rust uses its standalone installer, with no
+additional installer downloads or shell profile changes. Completed managed tools
+take precedence for this build only; existing installations are not overwritten.
+An exclusive installation lock prevents concurrent installs. Failed attempts
+remove temporary files and leave existing completed tools available for rerun.
+
+Missing Apple Command Line Tools opens Apple's installer after that same approval
+and stops setup. Complete the system dialog, then rerun `scripts/setup.sh`; setup
+checks completion before continuing. No prerequisite failure reaches custody
+installation or service updates. CI and other direct archive builders do not
+install tools automatically. Both guided paths use `scripts/wallet_release.py` to validate the
 bundle identity, executable, protected release configuration, executable digest,
 and private-dialog resources. Root staging revalidates the approved artifact
 before creating accounts or stopping services. Verification metadata stays beside
@@ -205,6 +227,9 @@ protected app before packaging. Its release probe exits without opening a window
 or contacting custody. Source archives alone and preview/debug builds cannot
 satisfy release validation. Developer ID signing, notarization, native fresh
 installation, and installed upgrade/rollback acceptance remain release gates.
+The current release workflow does not distribute a signed, notarized prebuilt
+wallet. This source-build setup still requires developer tools; automatic tool
+discovery does not replace that production distribution work.
 
 History pages are scoped to the selected wallet and network before the storage
 limit, and use stable row cursors to reach older original requests. Reviewing a

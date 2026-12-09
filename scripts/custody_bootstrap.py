@@ -53,7 +53,8 @@ def validate_release(source):
 
 
 def build_release_archive(revision, output):
-    module('wallet_release', ROOT / 'scripts/wallet_release.py').build_archive(ROOT, revision, output)
+    module('wallet_release', ROOT / 'scripts/wallet_release.py').build_archive(
+        ROOT, revision, output, install_tools=True)
 
 
 def run(*args, **kwargs):
