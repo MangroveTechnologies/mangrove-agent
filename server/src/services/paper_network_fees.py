@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.services import broker_store as store
-from src.services import dex_service
+from src.services import dex_service, onchain_assets
 from src.shared.clients.mangrove import mangrove_markets_client
 from src.shared.errors import SdkError
 
@@ -93,8 +93,12 @@ def estimate(strategy_id, intent, mark) -> dict:
     started = datetime.now(timezone.utc)
     for address, symbol in ((route.base_token_address, intent.symbol), (route.quote_token_address, "USDC")):
         token = client.dex.token_info(chain_id=route.chain_id, address=address)
-        if (token.address.lower() != address.lower() or token.symbol.upper() != symbol.upper()
-                or getattr(token, "chain_id", route.chain_id) not in (None, route.chain_id)):
+        # The SDK exposes chain_id but retains 1inch's chainId as extra data.
+        # Validate every supplied identity; a missing snake-case field must not
+        # hide a conflicting provider value. Some responses omit both fields.
+        chains = (getattr(token, "chain_id", None), getattr(token, "chainId", None))
+        if (token.address.lower() != address.lower() or not onchain_assets.represents(symbol, token.symbol)
+                or any(value is not None and (type(value) is not int or value != route.chain_id) for value in chains)):
             raise SdkError("Paper execution token metadata does not match its configured chain and symbol.")
     fx = client.call_tool_result("oneinch_spot_price", {
         "chain_id": route.chain_id, "tokens": route.quote_token_address, "currency": "USD",

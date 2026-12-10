@@ -141,7 +141,8 @@ Paper gas stays off unless the saved execution config explicitly sets
 `PATCH /strategies/{id}/paper-execution-context` accepts `chain_id`,
 `base_token_address`, and `quote_token_address` while the strategy is inactive
 and has no execution history. The quote address must resolve to USDC on that
-chain; the base address must match the strategy asset. Only the stateless lane
+chain; the base address's metadata must match the strategy asset or an explicit
+token form in `server/src/services/onchain_assets.py` (see below). Only the stateless lane
 with an explicitly recorded USD evaluation market is supported; another tape
 quote currency is refused. This configures simulation and grants no live or
 wallet authority. New explicit contexts set
@@ -176,3 +177,52 @@ The timestamp is rechecked after acquiring the booking lock. TP, SIGNAL and
 TIME_WIN closes require current known costs and nonnegative proceeds after all
 entry/exit fees and gas. A held profit-taking order leaves its position open;
 protective and manual exits remain available.
+
+### Paper route token forms
+
+The strategy's asset name can differ from its explicitly configured on-chain
+token symbol. Paper gas estimation accepts exact names (case-insensitive,
+surrounding whitespace ignored), plus these unit-preserving forms:
+
+| Strategy asset | Additional token symbols |
+| --- | --- |
+| BTC | WBTC, WBTC.e, cbBTC, BTC.b, BTCB, tBTC |
+| ETH | WETH, WETH.e |
+| BNB | WBNB |
+| AVAX | WAVAX |
+| POL | WPOL |
+| MATIC | WMATIC |
+| XDAI | WXDAI |
+| DOGE, XRP, ADA, LTC | cbDOGE, cbXRP, cbADA, cbLTC, respectively |
+| MEGA, HYPE, ZEC | cbMEGA, cbHYPE, cbZEC, respectively |
+| 1INCH, AAVE, BAT, BUSD, BWARE, COMP, CRV, DAI, GRT, INFRA, LINK, MKR, SHIB, SNX, SUSHI, SWAP, UMA, UNI, USDT, WBTC, WETH, YFI, ZRX, ALPHA, WOO | Their explicitly listed Avalanche `.e` forms |
+
+Sources for reviewing additions: [WBTC](https://docs.wbtc.network/overview/faq),
+[Coinbase wrapped assets](https://help.coinbase.com/en/coinbase/trading-and-funding/sending-or-receiving-cryptocurrency/coinbase-wrapped-btc),
+[tBTC](https://tbtc.network/),
+[BTCB](https://www.bnbchain.org/en/blog/what-is-bitcoin-defi),
+[Avalanche bridged assets](https://support.avax.network/en/articles/6087446-what-are-some-of-the-bridged-tokens-on-the-avalanche-network),
+[BTC.b](https://support.avax.network/en/articles/6651550-how-do-i-fund-my-wallet-with-bitcoin-assets),
+[WAVAX](https://support.avax.network/en/articles/5071617-what-is-wavax-or-wrapped-avax),
+[WBNB](https://www.bnbchain.org/en/blog/what-is-wbnb),
+[native ETH/xDAI wrappers](https://docs.cow.fi/cow-protocol/tutorials/cow-swap/native),
+and [Polygon's symbol migration](https://polygon.technology/blog/polygon-pos-the-ahmedabad-upgrade-is-live-on-mainnet).
+
+This is a metadata compatibility table, not an address registry or an assertion
+that every form exists on every chain. The provider must still return the
+configured address and a compatible chain, and a route quote must succeed.
+Both `chain_id` and the provider's `chainId` are checked when present; conflicting
+or malformed chain identities are refused for both base and settlement tokens.
+Symbols alone cannot establish contract authenticity or backing. Explicit route
+selection remains the user's responsibility; this does not select tokens, grant
+wallet authority, change live token resolution or model wrapper depegs.
+
+Matching is directional: a BTC strategy may use WBTC, but a WBTC strategy does
+not automatically use cbBTC. Unlisted assets require their own exact symbol.
+There is no generic prefix/suffix removal or automatic ticker migration:
+MATIC/WMATIC and POL/WPOL stay separate to avoid silently changing the strategy's
+market-data asset. Staking/yield tokens (stETH, wstETH, cbETH, rETH), leveraged
+tokens and arbitrary lookalikes are not aliases of their underlying asset.
+USDC settlement stays exact: USDC.e, USDbC and other stablecoins are not added
+as USDC aliases. New forms require an explicit table entry, source and positive
+and negative route tests; unknown forms refuse entries with a labelled reason.
