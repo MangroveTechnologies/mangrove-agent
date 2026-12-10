@@ -1022,8 +1022,8 @@ jeepney==0.9.0 ; sys_platform == 'linux' \
     --hash=sha256:97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683
 keyring==25.7.0 \
     --hash=sha256:be4a0b195f149690c166e850609a477c532ddbfbaed96a404d4e43f8d5e2689f
-mangroveai==2.8.1 \
-    --hash=sha256:b9463d906d18ec5d85024e6553cd10a021e8d5d488eaa946b843f99e1d029b29
+mangroveai==2.9.0 \
+    --hash=sha256:dc7b7290de4b26e6c41cf8795447e56fd78ea9133efc93ca82c5c9636ae6d5a6
 mangrovemarkets==1.1.1 \
     --hash=sha256:e88767193d7b6ea4a8282152bcb5eaebf8bec8c79d98d3540b631c36a6c9c39f
 more-itertools==11.1.0 \

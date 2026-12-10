@@ -12,8 +12,8 @@ from unittest.mock import MagicMock
 os.environ.setdefault("ENVIRONMENT", "test")
 
 import pytest  # noqa: E402
-
 from src.models.domain import OrderIntent  # noqa: E402
+
 from tests.dex_fixtures import USDC, WALLET, WETH, approval_payload, generic_swap_payload  # noqa: E402
 
 
@@ -57,6 +57,7 @@ def mock_mangroveai(monkeypatch):
     market_resp = MagicMock()
     market_resp.data = {"current_price": 2500.0}
     client.crypto_assets.get_market_data.return_value = market_resp
+    client.execution.paper_cost_quote.return_value = {"quoted_at": "2026-12-05T20:00:00+00:00", "execution_cost_quote": {"fee_bps": 0.0, "slippage_bps": 5.0, "floor_topup_bps": 5.0, "fee_model": "fixture", "slippage_model": "fixture", "basis": "reference_notional"}}
     monkeypatch.setattr("src.services.order_executor.mangrove_ai_client", lambda: client)
     return client
 
@@ -154,7 +155,7 @@ def stub_sign(monkeypatch):
 # -- Paper -----------------------------------------------------------------
 
 
-def test_paper_simulates_at_mark_price(temp_db, mock_mangroveai, mock_markets):
+def test_unquoted_paper_simulates_with_minimum_adverse_cost(temp_db, mock_mangroveai, mock_markets):
     from src.services.order_executor import execute_one
     from src.services.trade_log import list_trades
 
@@ -162,7 +163,7 @@ def test_paper_simulates_at_mark_price(temp_db, mock_mangroveai, mock_markets):
     assert trade.mode == "paper"
     assert trade.status == "simulated"
     assert trade.tx_hash is None
-    assert trade.fill_price == 2500.0
+    assert trade.fill_price == 2501.25
     # No DEX calls whatsoever.
     assert not mock_markets.dex.get_quote.called
     assert not mock_markets.dex.prepare_swap.called
@@ -189,7 +190,7 @@ def test_position_lifecycle_paper_enter_exit(temp_db, mock_mangroveai, mock_mark
     assert pos is not None and pos.status == "open"
     assert pos.asset == "ETH"
     assert pos.entry_amount == pytest.approx(0.1)
-    assert pos.entry_price == pytest.approx(2500.0)
+    assert pos.entry_price == pytest.approx(2501.25)
     assert pos.stop_loss == pytest.approx(2400.0)
 
     # Exit at a higher mark: 0.1 ETH sold at 3000 vs entered at 2500 -> +50.
@@ -201,9 +202,9 @@ def test_position_lifecycle_paper_enter_exit(temp_db, mock_mangroveai, mock_mark
     pos = get_position("engine-pos-1")
     assert pos.status == "closed"
     assert pos.exit_trade_id == exit_trade.id
-    assert pos.exit_price == pytest.approx(3000.0)
+    assert pos.exit_price == pytest.approx(2998.5)
     stored = [t for t in list_trades("s1") if t.id == exit_trade.id][0]
-    assert stored.p_and_l == pytest.approx(50.0)
+    assert stored.p_and_l == pytest.approx(0.1 * (2998.5 - 2501.25))
 
 
 def test_position_exit_fifo_fallback_without_engine_id(temp_db, mock_mangroveai, mock_markets):
@@ -320,10 +321,10 @@ def test_prepared_swap_cannot_redefine_original_order(
     from types import SimpleNamespace
 
     from eth_abi import encode
-
     from src.services import order_executor
     from src.services.transaction_intent import _SWAP_SELECTORS, _SWAP_TYPES
     from src.shared.errors import SigningError
+
     from tests.dex_fixtures import EXECUTOR, ROUTER
 
     original = mock_markets.dex.prepare_swap.side_effect
@@ -735,3 +736,189 @@ def test_failure_after_a_confirmed_approval_is_reported_and_recorded(
     assert mock_markets.dex.prepare_swap.call_count == 0
     (trade,) = list_trades("s1")
     assert trade.status == "failed" and trade.fees["swap_broadcast"] is False
+
+
+# -- Paper execution costs from the engine's per-order quote ----------------
+
+_QUOTE = {"fee_bps": 10.0, "slippage_bps": 3.0, "floor_topup_bps": 2.0,
+          "fee_model": "venue_schedule", "slippage_model": "volume", "basis": "reference_notional"}
+
+
+def _set_quote(client, quote, reason=None):
+    client.execution.paper_cost_quote.return_value = {"quoted_at": "2026-12-05T20:00:00+00:00", "execution_cost_quote": quote, "execution_cost_quote_reason": reason}
+
+
+def _quoted(side: str = "buy", quote: dict | None = _QUOTE, reason: str | None = None, **kw) -> OrderIntent:
+    return OrderIntent(action="enter" if side == "buy" else "exit", side=side, symbol="ETH", amount=0.1,
+                       reason="unit-test", execution_cost_quote=quote, execution_cost_quote_reason=reason, **kw)
+
+
+def test_paper_buy_with_quote_fills_adversely_and_books_fee(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+    from src.services.trade_log import list_trades
+
+    _set_quote(mock_mangroveai, _QUOTE)
+    trade = execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+    fill = 2500.0 * (1 + 3 / 10_000)  # slippage_bps against the buyer; it already holds the floor top-up
+    fee = 0.1 * fill * 10 / 10_000
+    assert trade.fill_price == pytest.approx(fill)
+    assert trade.input_amount == pytest.approx(0.1 * fill + fee)
+    assert trade.output_amount == pytest.approx(0.1)
+    costs = trade.fees["paper_costs"]
+    assert costs["source"] == "execution_cost_quote" and costs["fee_amount"] == pytest.approx(fee)
+    assert costs["reference_price"] == 2500.0 and costs["fee_model"] == "venue_schedule"
+    assert list_trades("s1")[0].fees == trade.fees
+
+
+def test_paper_sell_with_quote_fills_below_mark_and_nets_fee_from_proceeds(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+
+    _set_quote(mock_mangroveai, _QUOTE)
+    trade = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
+    fill = 2500.0 * (1 - 3 / 10_000)
+    assert trade.fill_price == pytest.approx(fill)
+    assert trade.input_amount == pytest.approx(0.1)
+    assert trade.output_amount == pytest.approx(0.1 * fill - 0.1 * fill * 10 / 10_000)
+
+
+def test_paper_without_fresh_quote_refuses_entry_before_booking(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+    from src.services.trade_log import list_trades
+    from src.shared.errors import SdkError
+    _set_quote(mock_mangroveai, None, "volume_unavailable")
+    # Even a valid evaluation-time quote cannot replace fill-time pricing.
+    with pytest.raises(SdkError, match="Paper entry refused"):
+        execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+    assert list_trades("s1") == []
+
+
+@pytest.mark.parametrize("quote", [
+    {**_QUOTE, "basis": "fill_notional"},
+    {k: v for k, v in _QUOTE.items() if k != "fee_bps"},
+    {**_QUOTE, "slippage_bps": -1.0},
+    {**_QUOTE, "slippage_bps": float("nan")},
+    {**_QUOTE, "fee_bps": "10"},
+    {**_QUOTE, "fee_bps": 10000},
+    {**_QUOTE, "floor_topup_bps": float("nan")},
+])
+def test_paper_unusable_fresh_quote_refuses_entry(temp_db, mock_mangroveai, mock_markets, quote):
+    from src.services.order_executor import execute_one
+    from src.shared.errors import SdkError
+    _set_quote(mock_mangroveai, quote)
+    with pytest.raises(SdkError, match="Paper entry refused"):
+        execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+
+
+def test_paper_position_pnl_is_net_of_both_quoted_fees(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+    from src.services.trade_log import list_trades
+
+    _set_quote(mock_mangroveai, _QUOTE)
+    execute_one(_quoted("buy", engine_position_id="pos-q"), mode="paper", strategy_id="s1")
+    mock_mangroveai.crypto_assets.get_market_data.return_value.data = {"current_price": 3000.0}
+    exit_trade = execute_one(_quoted("sell", engine_position_id="pos-q"), mode="paper", strategy_id="s1")
+    entry_fill, exit_fill = 2500.0 * 1.0003, 3000.0 * 0.9997
+    expected = 0.1 * (exit_fill - entry_fill) - 0.1 * entry_fill * 0.001 - 0.1 * exit_fill * 0.001
+    stored = [t for t in list_trades("s1") if t.id == exit_trade.id][0]
+    assert stored.p_and_l == pytest.approx(expected)
+
+
+def test_live_swap_ignores_the_paper_cost_quote(temp_db, mock_mangroveai, mock_markets, stub_sign):
+    from src.services.order_executor import execute_one
+
+    mock_markets.dex.approve_token.return_value = None
+    runs = []
+    for quote in (None, _QUOTE):
+        trade = execute_one(_quoted("buy", quote), mode="live", strategy_id="s1",
+                            wallet_address=WALLET, chain_id=8453, slippage_pct=0.002)
+        runs.append((trade.fill_price, trade.input_amount, trade.output_amount,
+                     {k: v for k, v in trade.fees.items() if k != "approval_tx_hash"},
+                     mock_markets.dex.prepare_swap.call_args.kwargs))
+    assert runs[0] == runs[1]
+    assert "paper_costs" not in runs[1][3]
+
+
+def test_paper_floor_topup_is_informational_and_never_added_to_slippage(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+
+    _set_quote(mock_mangroveai, {**_QUOTE, "floor_topup_bps": 0.0})
+    small = execute_one(_quoted("buy", {**_QUOTE, "floor_topup_bps": 0.0}), mode="paper", strategy_id="s1")
+    _set_quote(mock_mangroveai, {**_QUOTE, "floor_topup_bps": 40.0})
+    large = execute_one(_quoted("buy", {**_QUOTE, "floor_topup_bps": 40.0}), mode="paper", strategy_id="s1")
+    assert small.fill_price == large.fill_price == pytest.approx(2500.0 * 1.0003)
+    assert large.fees["paper_costs"]["floor_topup_bps"] == 40.0
+
+
+def test_onchain_quote_with_zero_fee_books_slippage_only(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+
+    onchain = {**_QUOTE, "fee_bps": 0.0, "fee_model": "onchain_swap_in_price"}
+    _set_quote(mock_mangroveai, onchain)
+    trade = execute_one(_quoted("buy", onchain), mode="paper", strategy_id="s1")
+    assert trade.fill_price == pytest.approx(2500.0 * 1.0005)
+    assert trade.input_amount == pytest.approx(0.1 * 2500.0 * 1.0005)
+    assert trade.fees["paper_costs"]["source"] == "execution_cost_quote"
+    assert trade.fees["paper_costs"]["fee_amount"] == 0.0
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_combined_floor_is_realized_cash_cost_with_fee_on_adjusted_notional(temp_db, mock_mangroveai, mock_markets, side):
+    from src.services.order_executor import execute_one
+
+    quote = {**_QUOTE, "fee_bps": 2.0, "slippage_bps": 3.0, "floor_topup_bps": 0.0}
+    _set_quote(mock_mangroveai, quote)
+    trade = execute_one(_quoted(side, quote), mode="paper", strategy_id="s1")
+    reference = 2500 * 0.1
+    cash_cost = trade.input_amount - reference if side == "buy" else reference - trade.output_amount
+    assert cash_cost >= reference * 0.0005 - 1e-12
+    if side == "sell":
+        assert cash_cost == pytest.approx(reference * 0.0005, abs=1e-12)
+    assert trade.fees["paper_costs"]["fee_bps"] == 2.0
+
+
+def test_protective_sell_without_quote_falls_back_to_25bps_and_unknown_fee(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+    _set_quote(mock_mangroveai, None, "pricing unavailable")
+    trade = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
+    assert trade.status == "simulated" and trade.output_amount == pytest.approx(249.375)
+    costs = trade.fees["paper_costs"]
+    assert costs["source"] == "fallback_exit_no_fresh_quote"
+    assert costs["slippage_bps"] == 25
+    assert costs["fee_known"] is False and costs["fee_source"] == "unknown"
+    assert costs["reason"] == "pricing unavailable"
+
+
+def test_exit_failure_uses_last_quoted_fee_with_age_but_never_old_slippage(temp_db, mock_mangroveai, mock_markets):
+    from src.services.order_executor import execute_one
+    _set_quote(mock_mangroveai, {**_QUOTE, "slippage_bps": 40})
+    execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+    mock_mangroveai.execution.paper_cost_quote.side_effect = RuntimeError("temporary outage")
+    trade = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
+    costs = trade.fees["paper_costs"]
+    assert costs["slippage_bps"] == 25 and costs["fee_bps"] == 10
+    assert costs["fee_source"] == "last_engine_quote" and costs["fee_known"] is True
+    assert costs["fee_source_age_seconds"] >= 0 and costs["fee_source_quoted_at"]
+    assert "temporary outage" in costs["reason"]
+    assert mock_mangroveai.execution.paper_cost_quote.call_count == 2
+
+
+def test_corrupt_and_future_fee_history_cannot_block_protective_exit(temp_db, mock_mangroveai, mock_markets):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from src.services import broker_store
+    from src.services.order_executor import execute_one
+    _set_quote(mock_mangroveai, _QUOTE)
+    execute_one(_quoted("buy"), mode="paper", strategy_id="s1")
+    future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    with broker_store.connection() as conn:
+        for index, fees in enumerate(['broken JSON', '[]', '{"paper_costs": []}',
+            json.dumps({'paper_costs': {'source': 'execution_cost_quote', 'fee_bps': 0, 'quoted_at': future}})]):
+            conn.execute("INSERT INTO trades(id,strategy_id,order_intent_json,mode,input_token,input_amount,output_token,output_amount,fill_price,fees_json,status,executed_at) "
+                         "VALUES (?,'s1','{}','paper','USDC',1,'BTC',1,1,?,'simulated',?)", (f'bad-{index}',fees,datetime.now(timezone.utc).isoformat()))
+    mock_mangroveai.execution.paper_cost_quote.side_effect = RuntimeError('outage')
+    exit = execute_one(_quoted("sell"), mode="paper", strategy_id="s1")
+    costs = exit.fees['paper_costs']
+    assert costs['fee_known'] is True and costs['fee_bps'] == 10
+    assert costs['slippage_bps'] == 25 and costs['fee_source_age_seconds'] >= 0
+    assert exit.output_amount == pytest.approx(2500 * .1 * .9975 * .999)
