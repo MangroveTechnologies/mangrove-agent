@@ -1,4 +1,5 @@
 """Offline invalid/shape-only fixtures exercise the native hook adapters over secret_guard."""
+import base64
 import importlib.util
 import io
 import json
@@ -688,3 +689,149 @@ def test_rpc_batch_of_transaction_reads_passes():
     result = invoke('codex', 'PreToolUse', tool_input={'url': 'https://mainnet.base.org',
                                                        'json': [ENVELOPE, dict(ENVELOPE, id=2)]})
     assert result.returncode == 0 and result.stdout == ''
+
+
+# --- Image content blocks ---------------------------------------------------------
+
+IMAGE_SIGNATURES = {
+    'image/png': b'\x89PNG\r\n\x1a\n',
+    'image/jpeg': b'\xff\xd8\xff\xe0',
+    'image/gif': b'GIF89a',
+    'image/webp': b'RIFF\0\0\0\0WEBP',
+}
+
+
+def _image_base64(media='image/png', filler=0):
+    """Valid base64 of image bytes holding an XRPL-seed-shaped run, as random image base64 often does."""
+    head = base64.b64encode(IMAGE_SIGNATURES[media].ljust(12, b'\0')).decode()
+    data = head + '/' + XRPL + '/AAA' + 'A' * filler
+    assert detector._XRPL_SEED_RE.search(data)
+    assert base64.b64decode(data, validate=True).startswith(IMAGE_SIGNATURES[media])
+    return data
+
+
+def _read_image(data, media='image/png'):
+    """Claude Code's Read result for an image file."""
+    return {'type': 'image', 'file': {'base64': data, 'type': media, 'originalSize': 1234, 'dimensions': {
+        'originalWidth': 800, 'originalHeight': 450, 'displayWidth': 800, 'displayHeight': 450}}}
+
+
+def _source_image(data, media='image/png'):
+    """A Messages API image block, as MCP screenshot tools return in Claude Code."""
+    return {'type': 'image', 'source': {'type': 'base64', 'media_type': media, 'data': data}}
+
+
+def _mcp_image(data, media='image/png'):
+    """An MCP protocol image content block."""
+    return {'type': 'image', 'data': data, 'mimeType': media}
+
+
+IMAGE_RESULTS = {
+    'read': ('Read', lambda data, media: _read_image(data, media)),
+    'screenshot': ('mcp__Claude_Browser__computer', lambda data, media: [
+        _source_image(data, media), {'type': 'text', 'text': 'Screenshot size: 800x600'}]),
+    'mcp': ('mcp__mangrove-agent__chart', lambda data, media: {'content': [_mcp_image(data, media)],
+                                                               'isError': False}),
+}
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('shape', sorted(IMAGE_RESULTS))
+@pytest.mark.parametrize('fmt', sorted(IMAGE_SIGNATURES))
+def test_image_bytes_are_not_scanned_as_text(client, shape, fmt):
+    tool, build = IMAGE_RESULTS[shape]
+    payload = build(_image_base64(fmt), fmt)
+    result = invoke(client, 'PostToolUse', tool_name=tool, tool_response=payload)
+    assert result.returncode == 0
+    assert result.stdout == result.stderr == ''
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('shape', sorted(IMAGE_RESULTS))
+def test_image_above_the_structured_limit_is_not_scanned_as_text(client, shape):
+    tool, build = IMAGE_RESULTS[shape]
+    payload = build(_image_base64(filler=guard.STRUCTURED_BYTES), 'image/png')
+    result = invoke(client, 'PostToolUse', tool_name=tool, tool_response=payload)
+    assert result.returncode == 0
+    assert result.stdout == result.stderr == ''
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('tool, wrap', [
+    ('Read', lambda data: dict(_read_image(data), note='seed ' + XRPL)),
+    ('Read', lambda data: {'type': 'image', 'file': dict(_read_image(data)['file'], name=XRPL)}),
+    ('mcp__Claude_Browser__computer', lambda data: [_source_image(data), {'type': 'text', 'text': 'seed ' + XRPL}]),
+    ('mcp__Claude_Browser__computer', lambda data: [_source_image(data), {'type': 'text', 'text': HEX}]),
+    ('mcp__mangrove-agent__chart', lambda data: {'content': [_mcp_image(data)],
+                                                 'structuredContent': {'note': PHRASE}}),
+    ('mcp__mangrove-agent__chart', lambda data: {'content': [_mcp_image(data)],
+                                                 'structuredContent': {'wallet': {'private_key': ZERO}}}),
+])
+def test_text_beside_an_image_is_still_scanned(client, tool, wrap):
+    result = invoke(client, 'PostToolUse', tool_name=tool, tool_response=wrap(_image_base64()))
+    assert json.loads(result.stdout)['decision'] == 'block'
+    assert XRPL not in result.stdout + result.stderr
+    assert HEX not in result.stdout + result.stderr
+
+
+def _text_bytes_base64():
+    head = base64.b64encode(b'plain text..').decode()
+    return head + '/' + XRPL + '/AAA'
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('tool, wrap', [
+    # The same base64 as text, not as an image block.
+    ('Bash', lambda data: {'stdout': data, 'stderr': '', 'interrupted': False, 'isImage': False}),
+    ('Read', lambda data: {'type': 'text', 'file': {'content': data, 'numLines': 1}}),
+    ('mcp__Claude_Browser__computer', lambda data: [{'type': 'text', 'text': json.dumps(_source_image(data))}]),
+    ('Read', lambda data: {'type': 'text', 'file': {'base64': data, 'type': 'image/png'}}),
+    # Image blocks whose data is not strict base64 of image bytes.
+    ('Read', lambda data: _read_image(XRPL)),
+    ('Read', lambda data: _read_image('seed ' + data)),
+    ('Read', lambda data: _read_image(data[:16] + ' ' + data[16:])),
+    ('Read', lambda data: _read_image('data:image/png;base64,' + data)),
+    ('Read', lambda data: _read_image(_text_bytes_base64())),
+    ('mcp__Claude_Browser__computer', lambda data: [_source_image(_text_bytes_base64())]),
+    ('mcp__mangrove-agent__chart', lambda data: {'content': [_mcp_image(_text_bytes_base64())]}),
+    # Image blocks with an unknown media type or encoding.
+    ('Read', lambda data: _read_image(data, 'text/plain')),
+    ('Read', lambda data: {'type': 'image', 'file': {'base64': data}}),
+    ('mcp__Claude_Browser__computer', lambda data: [{'type': 'image', 'source': {
+        'type': 'url', 'media_type': 'image/png', 'data': data}}]),
+    ('mcp__mangrove-agent__chart', lambda data: {'content': [_mcp_image(data, 'application/octet-stream')]}),
+    # A key-named ancestor removes the exemption.
+    ('mcp__mangrove-agent__chart', lambda data: {'private_key': _mcp_image(data)}),
+    ('mcp__mangrove-agent__chart', lambda data: {'seed': [_source_image(data)]}),
+])
+def test_only_image_bytes_in_an_image_block_are_skipped(client, tool, wrap):
+    result = invoke(client, 'PostToolUse', tool_name=tool, tool_response=wrap(_image_base64()))
+    assert result.returncode == 0
+    assert json.loads(result.stdout)['decision'] == 'block'
+    assert XRPL not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+def test_image_blocks_in_prompts_and_tool_input_are_still_scanned(client):
+    data = _image_base64()
+    pre = invoke(client, 'PreToolUse', tool_name='mcp__mangrove-agent__upload',
+                 tool_input={'content': [_source_image(data)]})
+    assert json.loads(pre.stdout)['hookSpecificOutput']['permissionDecision'] == 'deny'
+    prompt = invoke(client, 'UserPromptSubmit', prompt=json.dumps(_read_image(data)))
+    assert prompt.returncode == 2
+    assert XRPL not in pre.stdout + pre.stderr + prompt.stdout + prompt.stderr
+
+
+def test_without_image_data_replaces_only_image_bytes():
+    data = _image_base64()
+    caption = {'type': 'text', 'text': 'Screenshot size: 800x600'}
+    value = [_source_image(data), caption, {'content': [_mcp_image(data)]}, _read_image(data)]
+    original = json.loads(json.dumps(value))
+    scanned = detector.without_image_data(value)
+    assert value == original  # the input is not modified
+    assert scanned[0]['source'] == {'type': 'base64', 'media_type': 'image/png', 'data': detector.HOOK_REDACTED}
+    assert scanned[1] is caption
+    assert scanned[2]['content'][0] == dict(_mcp_image(data), data=detector.HOOK_REDACTED)
+    assert scanned[3]['file'] == dict(_read_image(data)['file'], base64=detector.HOOK_REDACTED)
+    plain = {'stdout': data, 'nested': [caption]}
+    assert detector.without_image_data(plain) is plain
