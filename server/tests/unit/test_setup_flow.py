@@ -29,6 +29,16 @@ PLUGIN_PROBE_SPEC = importlib.util.spec_from_file_location(
 plugin_probe = importlib.util.module_from_spec(PLUGIN_PROBE_SPEC)
 PLUGIN_PROBE_SPEC.loader.exec_module(plugin_probe)
 ADDR = '0x' + '1' * 40
+REAL_SETUP_STATUS = setup.setup_status
+
+
+@pytest.fixture(autouse=True)
+def ready_custody_preflight(monkeypatch):
+    """Workflow cases assume ready custody; refusal paths have dedicated HTTP tests."""
+    monkeypatch.setattr(setup, 'setup_status', lambda *a, **k: {
+        'service': 'ready', 'wallet': 'backed_up', 'identity': 'approved',
+        'payment_policy': 'configured', 'limits': {'lifetime_micro_usd': 25_000_000},
+        'signed': False, 'funds_checked': False})
 
 
 def arguments(**kwargs):
@@ -162,8 +172,6 @@ def test_guide_only_prints_instructions(choice, command, monkeypatch, capsys):
 @pytest.fixture
 def interactive(monkeypatch):
     monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
-    # Custody preflight has real HTTP coverage in test_setup_custody.py.
-    monkeypatch.setattr(setup, 'require_custody', lambda cfg: None)
 
 
 def wallet_config():
@@ -277,6 +285,7 @@ def test_redirect_not_followed_or_remote_error_printed(wire_server):
 
 
 def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
+    monkeypatch.setattr(setup, 'setup_status', REAL_SETUP_STATUS)
     events = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -286,8 +295,8 @@ def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
         def do_GET(self):
             events.append(self.path)
             authenticated = self.headers.get('X-API-Key') == 'synthetic-local-key'
-            if self.path == '/api/v1/agent/wallet/list':
-                code, body = (200, []) if authenticated else (401, {})
+            if self.path == '/api/v1/agent/wallet/setup-status':
+                code, body = (200, {'service': 'unconfigured', 'signed': False, 'funds_checked': False}) if authenticated else (401, {})
             elif self.path == '/health':
                 code, body = 200, {'scheduler_running': True}
             else:
@@ -313,7 +322,7 @@ def test_verify_waits_for_a_cold_catalog_without_retrying(monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
-    assert events == ['/api/v1/agent/wallet/list', '/api/v1/agent/wallet/list',
+    assert events == ['/api/v1/agent/wallet/setup-status', '/api/v1/agent/wallet/setup-status',
                       '/health', '/api/v1/agent/tools']
 
 
@@ -377,7 +386,8 @@ class Handler(BaseHTTPRequestHandler):
             if Path('catalog.json').exists(): body = json.loads(Path('catalog.json').read_text())
             code = 200
         elif self.path == '/health': body, code = {'status': 'healthy', 'scheduler_running': True}, 200
-        elif self.path == '/api/v1/agent/status': body, code = {'custody': {'configured': True}}, 200
+        elif self.path.endswith('/wallet/setup-status'):
+            body, code = {'service': 'unconfigured', 'signed': False, 'funds_checked': False}, 200 if valid else 401
         elif self.path.endswith('/marketplace/readiness'):
             body, code = {'ownership_discovery': 'ready'}, 200 if valid else 401
         else: body, code = [], 200 if valid else 401
@@ -535,7 +545,7 @@ def test_shell_fresh_no_key_rerun_and_mode_switch(checkout):
     requests = [json.loads(line)['path'] for line in (repo / 'requests.jsonl').read_text().splitlines()]
     # The authenticated metrics read is separate from local API-key checks and
     # anonymous MCP catalog discovery.
-    assert set(requests) == {'/api/v1/agent/wallet/list', '/api/v1/agent/tools', '/health',
+    assert set(requests) == {'/api/v1/agent/wallet/setup-status', '/api/v1/agent/tools', '/health',
                              '/api/v1/agent/marketplace/readiness',
                              '/api/v1/users/me/metrics'}
 
@@ -1991,6 +2001,13 @@ class Handler''')
         elif self.path.endswith('/x402/spend'):
             body, code = {'cap_usd': 25, 'cap_source': 'config', 'exhausted': False}, 200
         else: body, code = [], 200 if valid else 401''')
+    # This shell scenario provisions a ready synthetic service. Reflect the
+    # wallet's actual backup state instead of bypassing the readiness endpoint.
+    source = source.replace("        elif self.path.endswith('/wallet/setup-status'):\n            body, code = {'service': 'unconfigured', 'signed': False, 'funds_checked': False}, 200 if valid else 401", """        elif self.path.split('?', 1)[0].endswith('/wallet/setup-status'):
+            wallets = json.loads(Path('wallets.json').read_text()) if Path('wallets.json').exists() else []
+            wallet_state = ('backed_up' if wallets[0].get('backup_confirmed_at') else 'backup_required') if wallets else 'not_found'
+            body, code = {'service': 'ready', 'wallet': wallet_state, 'identity': 'approved', 'payment_policy': 'configured',
+                          'signed': False, 'funds_checked': False}, 200 if valid else 401""")
     server.write_text(source)
     (repo / 'scripts/robinhood_connect.py').write_text(
         "from pathlib import Path\nPath('robinhood-connected').touch()\n")
@@ -2130,7 +2147,9 @@ def test_docker_wizard_recreates_after_selection_without_recursive_setup(checkou
     env['PATH'] = str(docker.parent) + os.pathsep + env['PATH']
     helper = repo / 'scripts/setup_support.py'
     hook = '''
-def require_custody(cfg):
+def require_custody(cfg, addr=None):
+    return dict(service='ready', wallet='backed_up', identity='approved', payment_policy='configured')
+def check_local_auth(cfg):
     pass
 def check(cfg):
     return [dict(address='0x' + '1'*40, chain='evm', custody_status='isolated', backup_confirmed_at='confirmed')]
@@ -2490,7 +2509,7 @@ def test_oauth_setup_rejects_unavailable_catalog(monkeypatch, capsys, connected)
 def test_final_verification_cannot_skip_failed_oauth_catalog(monkeypatch, capsys):
     monkeypatch.setattr(sys, 'argv', ['setup_support.py', 'verify'])
     monkeypatch.setattr(setup, 'read_config', lambda: {'MANGROVE_ACCESS_MODE': 'oauth'})
-    monkeypatch.setattr(setup, 'check', lambda cfg: None)
+    monkeypatch.setattr(setup, 'check_local_auth', lambda cfg: None)
     monkeypatch.setattr(setup, 'check_upstream', lambda cfg: True)
     def request(cfg, path, **kwargs):
         if path == '/health':

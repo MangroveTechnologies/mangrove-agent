@@ -122,6 +122,7 @@ runs directly under the separate custody UID, outside HTTP/MCP and agent RPC.
 | GET | `/wallet/{address}/reveal` | Auth | Retired; no address export (410) |
 | POST | `/wallet/{address}/confirm-backup` | Auth | Retired; human custody confirmation (410) |
 | GET | `/wallet/list` | Auth | Public addresses and metadata only |
+| GET | `/wallet/setup-status` | Auth | Unsigned custody readiness; optional public `address` query; no funding or remote lookup |
 | GET | `/wallet/{address}/balances?chain_id=<int>` | Auth | Public token balances |
 | GET | `/wallet/{address}/portfolio?chain_id=<int>` | Auth | Public portfolio reads |
 | GET | `/wallet/{address}/history?limit=<int>` | Auth | Public transaction history |
