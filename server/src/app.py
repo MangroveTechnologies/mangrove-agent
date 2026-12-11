@@ -113,6 +113,11 @@ def create_app() -> FastAPI:
         from src.shared.db.sqlite import init_db
 
         init_db()  # emits db.migrated log event; idempotent
+        from src.custody import client as custody_client
+        from src.custody import runtime as custody_runtime
+        if custody_client.configured() and not custody_runtime.active():
+            from src.shared.crypto.recovery_store import initialize
+            initialize()
         scheduler_start()  # emits scheduler.started; non-blocking BackgroundScheduler
         # FastMCP's session manager must be running for the /mcp endpoint to
         # handle requests. Without this, calls into /mcp raise

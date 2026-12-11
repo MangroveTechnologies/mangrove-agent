@@ -442,3 +442,23 @@ client has loaded and trusted the hooks, then test with invalid all-zero key-sha
 sentinels. Inspect the client output and retained telemetry without supplying a real
 wallet secret. A blocked prompt or post-tool decision cannot erase content a host
 already recorded. See [client hook support](clients.md#wallet-boundary-and-hook-support).
+
+## Remote client recovery journal initialization
+
+The remote custody client needs its own local encryption key for durable payment
+journals. This is separate from custody's wallet signing keys. After database
+migrations and before workers start, the agent initializes this key only for a
+new store with no existing encrypted or unknown adjacent state. Concurrent
+startups serialize through SQLite and publish the key without overwriting one.
+
+Migration 026 retains initialization history even when the journals are empty.
+A missing key after initialization, existing ciphertext without its key,
+unknown state, or symlinked storage stops startup; it never authorizes a
+replacement key. Restore the original recovery material. Existing keys and
+ciphertext are preserved. Payment preflight and decryption remain read-only.
+
+Known setup logs, PID/fingerprint files, the PID-only setup lock, and persisted
+APScheduler job definitions do not prevent first initialization. They do not
+exempt other encrypted data or unknown files. Unconfigured clients and the
+custody process itself do not run this initialization path. It creates no wallet,
+signature, spending approval, deposit, or payment.
