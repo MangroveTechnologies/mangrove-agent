@@ -253,12 +253,13 @@ fi
 # Decorative only: printed for terminals, and never allowed to fail setup.
 if [ -t 1 ]; then "$PY" "$SUPPORT" banner || true; fi
 
-# Serialize all setup/configuration actions. Never steal a potentially live lock.
+# Serialize setup; recover dead owners or a verified orphaned desktop waiter.
 mkdir -p agent-data
 chmod 700 agent-data
 LOCK_DIR="agent-data/.setup.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  fail "Another setup is active, or a previous run was interrupted. Check agent-data/.setup.lock/pid; remove the lock directory only after confirming no setup is running."
+  "$PY" "$SCRIPT_DIR/setup_lock.py" || fail "Setup could not safely resume."
+  mkdir "$LOCK_DIR" 2>/dev/null || fail "Another setup started first; use that session."
 fi
 printf '%s\n' "$$" > "$LOCK_DIR/pid"
 LOCK_OWNED=yes
