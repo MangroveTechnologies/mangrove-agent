@@ -216,7 +216,7 @@ jobs:
       - name: Check setup flow
         run: |
           bash -n scripts/reveal-secret.sh scripts/confirm-backup.sh scripts/install-mac.sh scripts/setup.sh scripts/setup-mcp.sh scripts/verify_quickstart.sh
-          ruff check --config server/pyproject.toml scripts/setup_support.py scripts/wallet_backup.py server/tests/unit/test_setup_flow.py
+          ruff check --config server/pyproject.toml scripts/setup_support.py scripts/setup_lock.py scripts/wallet_backup.py server/tests/unit/test_setup_flow.py server/tests/unit/test_setup_lock.py server/tests/unit/test_identity_runtime.py server/tests/unit/test_recovery_store.py
 
       - name: Run tests
         env:

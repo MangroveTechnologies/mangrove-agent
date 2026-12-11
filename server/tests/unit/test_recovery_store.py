@@ -256,3 +256,56 @@ def test_remote_startup_with_lost_key_stops_before_workers(store, monkeypatch):
         with TestClient(app.create_app()):
             pytest.fail('Remote startup must refuse a lost recovery key')
     assert not (store / 'master.key').exists()
+
+
+def test_recovered_setup_guard_allows_first_key_without_replacing_inode(store):
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[3] / 'scripts/setup_lock.py'
+    spec = importlib.util.spec_from_file_location('recovery_guard_integration', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.recover(store.parent)
+    guard = store / '.setup-recovery.guard'
+    before = guard.stat()
+    recovery_store.initialize()
+    module.recover(store.parent)
+    assert (store / 'master.key').is_file()
+    assert (guard.stat().st_dev, guard.stat().st_ino) == (before.st_dev, before.st_ino)
+    assert guard.read_bytes() == b''
+
+
+@pytest.mark.parametrize('variant', ['contents', 'permissions', 'directory', 'symlink', 'hardlink', 'owner'])
+def test_unsafe_setup_recovery_guard_blocks_key_creation(store, tmp_path, monkeypatch, variant):
+    import os
+    guard = store / '.setup-recovery.guard'
+    if variant == 'directory':
+        guard.mkdir()
+    elif variant == 'symlink':
+        target = tmp_path / 'guard-target'
+        target.touch(mode=0o600)
+        guard.symlink_to(target)
+    else:
+        guard.touch(mode=0o600)
+        if variant == 'contents':
+            guard.write_bytes(b'preserve-existing-state')
+        elif variant == 'permissions':
+            guard.chmod(0o644)
+        elif variant == 'hardlink':
+            os.link(guard, tmp_path / 'guard-link')
+        elif variant == 'owner':
+            uid = os.geteuid()
+            monkeypatch.setattr(os, 'geteuid', lambda: uid + 1)
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert not (store / 'master.key').exists()
+    assert guard.exists()
+
+
+def test_valid_setup_guard_does_not_bypass_lost_key_marker(store):
+    (store / '.setup-recovery.guard').touch(mode=0o600)
+    recovery_store.initialize()
+    (store / 'master.key').unlink()
+    with pytest.raises(SigningError, match='Restore the original'):
+        recovery_store.initialize()
+    assert not (store / 'master.key').exists()

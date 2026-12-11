@@ -333,7 +333,7 @@ def checkout(tmp_path):
     (repo / 'scripts').mkdir(parents=True)
     (repo / 'server/src/config').mkdir(parents=True)
     (repo / '.claude').mkdir()
-    for name in ['setup.sh', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
+    for name in ['setup.sh', 'setup_lock.py', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
                  'agent_context.py', 'local_mcp_bridge.py']:
         shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
     for name in ['SAGE.md', '.claude/rules/trading-bot-workflow.md',
@@ -2719,3 +2719,30 @@ def test_setup_escrow_can_finish_funding_later(monkeypatch):
     monkeypatch.setattr(setup, 'escrow_command', lambda *a, **k: pytest.fail('Deferred funding must not prepare'))
     setup.setup_escrow({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True,
                        'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
+
+
+def test_shell_reclaims_dead_setup_owner_and_preserves_guard(checkout):
+    repo, _ = checkout
+    lock = repo / 'agent-data/.setup.lock'
+    lock.mkdir(parents=True)
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    child.wait(timeout=5)
+    (lock / 'pid').write_text(str(child.pid))
+    result = run_setup(checkout, '--yes', '--no-mcp')
+    assert result.returncode == 0, result.stderr
+    assert 'Recovered an interrupted setup' in result.stdout
+    assert not lock.exists()
+    guard = repo / 'agent-data/.setup-recovery.guard'
+    assert guard.read_bytes() == b''
+    assert guard.stat().st_mode & 0o777 == 0o600
+
+
+def test_shell_preserves_live_setup_owner_without_writing_config(checkout):
+    repo, _ = checkout
+    lock = repo / 'agent-data/.setup.lock'
+    lock.mkdir(parents=True)
+    (lock / 'pid').write_text(str(os.getpid()))
+    result = run_setup(checkout, '--yes', '--no-mcp')
+    assert result.returncode != 0
+    assert (lock / 'pid').read_text() == str(os.getpid())
+    assert not (repo / 'server/src/config/local-config.json').exists()

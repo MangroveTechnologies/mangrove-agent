@@ -457,7 +457,8 @@ unknown state, or symlinked storage stops startup; it never authorizes a
 replacement key. Restore the original recovery material. Existing keys and
 ciphertext are preserved. Payment preflight and decryption remain read-only.
 
-Known setup logs, PID/fingerprint files, the PID-only setup lock, and persisted
+Known setup logs, PID/fingerprint files, the PID-only setup lock, the empty private
+user-owned recovery guard (regular file with a single hard link), and persisted
 APScheduler job definitions do not prevent first initialization. They do not
 exempt other encrypted data or unknown files. Unconfigured clients and the
 custody process itself do not run this initialization path. It creates no wallet,

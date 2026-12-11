@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -47,7 +48,14 @@ def _empty_store(conn, database, keyfile):
     for item in database.parent.iterdir():
         if item.is_symlink():
             raise SigningError(ERROR)
-        if item.name == '.setup.lock' and item.is_dir():
+        if item.name == '.setup-recovery.guard':
+            # Recovery keeps this inode to serialize concurrent setup attempts.
+            # Only its exact empty, private, singly linked owned file is safe.
+            info = item.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size != 0 or info.st_nlink != 1):
+                raise SigningError(ERROR)
+        elif item.name == '.setup.lock' and item.is_dir():
             for child in item.iterdir():
                 if child.name != 'pid' or child.is_symlink() or not child.is_file():
                     raise SigningError(ERROR)

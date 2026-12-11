@@ -157,7 +157,7 @@ Once configured, paid tools can pay automatically within the signing and spend c
 - **Wallet instructions and funding** are separate from installation success. `--yes` defers the instructions; rerun interactively to see them again.
 - **Reruns** preserve wallet state, credentials and the spending ledger. A managed bare-metal agent restarts when the configuration, source or dependency fingerprint changes. An agent whose process ownership setup cannot establish must be stopped manually first.
 - **Errors:** an occupied port, malformed config, failed verification or a conflicting setup process is an error, not a successful installation. Setup does not kill unknown processes.
-- **Locking and writes:** config writes are atomic with mode 0600. Setup serializes runs with `agent-data/.setup.lock`. After a hard interruption, check its recorded PID and remove that directory only after confirming no setup is running.
+- **Locking and writes:** config writes are atomic with mode 0600. Setup serializes runs with `agent-data/.setup.lock`. After a hard interruption, rerun setup: it reclaims a verified dead owner automatically. It preserves live or unverifiable owners and unexpected lock contents. A persistent private `.setup-recovery.guard` serializes recovery; do not delete it. Only an exactly identified orphaned desktop handoff waiter can be stopped, never an active administrator session or installer.
 - **Foreground mode:** `--foreground` completes registration and checks before it waits in the terminal, and Ctrl+C stops that agent. Background mode is not a reboot or crash supervisor.
 
 ## Automatic payment recovery
