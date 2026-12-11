@@ -8,10 +8,13 @@ import os
 import signal
 import socket
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
-from src.custody.bootstrap import initialize
-from src.custody.policy import Policy, digest
+from src.custody.bootstrap import initialize, validate_human_channel
+from src.custody.policy import Policy
+from src.custody.reconciliation import Reconciliation
+from src.custody.review_errors import ReviewRefused, public_review_code
 from src.custody.transport import peer_uid, receive, send
 
 
@@ -19,6 +22,13 @@ class Broker:
     def __init__(self, settings):
         self.settings = settings
         self.policy = Policy(settings.get("policy", {}), Path(settings["state_dir"]))
+        self.selection_changed = threading.Condition()
+        self.selection_generation = 0
+
+    def notify_selection(self):
+        with self.selection_changed:
+            self.selection_generation += 1
+            self.selection_changed.notify_all()
 
     def dispatch(self, request):
         from src.services import wallet_manager
@@ -26,19 +36,45 @@ class Broker:
         if set(request) != {"operation", "arguments"} or not isinstance(request["arguments"], dict):
             raise ValueError("Invalid custody request")
         operation, arguments = request["operation"], request["arguments"]
+        if operation == 'wallet_selection_ack':
+            from src.custody.wallet_selection import acknowledge
+            return acknowledge(self.policy, **arguments)
+        if operation == 'wallet_selection_check':
+            from src.custody.wallet_selection import require_ready
+            return require_ready(self.policy, **arguments)
+        if operation == 'propose_escrow_review':
+            from src.custody.action_requests import ActionRequests
+            return ActionRequests(self.policy).propose_escrow(**arguments)
+        if operation == 'escrow_review_status':
+            from src.custody.action_requests import ActionRequests
+            return ActionRequests(self.policy).get_escrow(**arguments)
+        if operation in {'guided_setup_status', 'guided_setup_report', 'guided_accounting_report'}:
+            from src.custody.guided_setup import GuidedSetup
+            guide = GuidedSetup(self.policy)
+            if operation == 'guided_setup_status' and not arguments:
+                return guide.status(agent=True)
+            if operation == 'guided_setup_report':
+                return guide.report(**arguments)
+            if operation == 'guided_accounting_report':
+                result = guide.report_accounting(**arguments)
+                self.notify_selection()
+                return result
+            raise ValueError('Invalid guided setup inspection')
+        if operation in {"propose_spending_limit", "spending_limit_status", "spending_request_status"}:
+            from src.custody.spending_approvals import SpendingApprovals
+            approvals = SpendingApprovals(self.policy)
+            method = {"propose_spending_limit": approvals.propose,
+                      "spending_limit_status": approvals.status,
+                      "spending_request_status": approvals.review}[operation]
+            return method(**arguments)
+        if operation == "readiness":
+            from src.custody.readiness import inspect as inspect_readiness
+
+            return inspect_readiness(self.policy, **arguments)
         if operation == "list_wallets" and not arguments:
             return [item.model_dump(mode="json") for item in wallet_manager.list_wallets()]
         if operation == "create_wallet":
-            if set(arguments) - {"chain", "network", "chain_id", "label"}:
-                raise ValueError("Unexpected wallet creation arguments")
-            if arguments.get("chain") not in {"evm", "xrpl"}:
-                raise ValueError("Unsupported wallet chain")
-            if len(wallet_manager.list_wallets()) >= self.settings.get("max_wallets", 16):
-                raise ValueError("Custody wallet creation limit reached")
-            item = wallet_manager.create_wallet(**arguments).model_dump(mode="json")
-            self.policy._record(operation, digest(request), "created")
-            self.policy.db.commit()
-            return item
+            raise ValueError("Wallet creation requires independent human approval")
         allowed = {"sign", "sign_x402_authorization", "sign_siwx_message", "sign_marketplace_proof", "sign_batch_payment"}
         if operation not in allowed:
             raise ValueError("Operation is not available to the agent")
@@ -96,21 +132,119 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
     try:
         with connection:
             connection.settimeout(READ_DEADLINE_SECONDS)
+            request = None
             try:
                 if peer_uid(connection) != agent_uid:
                     raise ValueError("Unauthorized custody peer")
                 request = receive(connection, timeout_seconds=READ_DEADLINE_SECONDS)
+                if request.get('operation') == 'wallet_selection_wait' and isinstance(broker, Broker):
+                    args = request.get('arguments')
+                    if (set(request) != {'operation', 'arguments'} or not isinstance(args, dict)
+                            or set(args) != {'token', 'timeout'} or not isinstance(args['token'], str)
+                            or len(args['token']) != 64 or type(args['timeout']) is not int
+                            or not 1 <= args['timeout'] <= 30):
+                        raise ValueError('Invalid selection watch')
+                    from src.custody.wallet_selection import current
+                    with broker.selection_changed:
+                        generation = broker.selection_generation
+                    with dispatch_lock:
+                        selected = current(broker.policy)
+                    if selected is None or selected['token'] == args['token']:
+                        # Never hold the signing/approval lock while waiting.
+                        with broker.selection_changed:
+                            broker.selection_changed.wait_for(lambda: broker.selection_generation != generation,
+                                                              timeout=args['timeout'])
+                    with dispatch_lock:
+                        result = current(broker.policy)
+                    send(connection, {'ok': True, 'result': result})
+                    return
                 with dispatch_lock:
                     result = broker.dispatch(request)
                 send(connection, {"ok": True, "result": result})
-            except Exception:
+            except Exception as error:
                 # Never reflect a request, signature, internal exception or secret.
+                response = {"ok": False, "error": "Custody operation refused"}
+                from src.custody.policy import digest
+                from src.custody.refusal_errors import PolicyRefused, public_code
+                if isinstance(request, dict) and str(request.get('operation', '')).startswith('sign'):
+                    response['code'] = (public_code(error.code) if isinstance(error, PolicyRefused)
+                                        else None) or 'CUSTODY_REQUEST_REFUSED'
+                    # Same digest as the signing audit; no arguments or secrets are exposed.
+                    try:
+                        response['diagnostic_id'] = digest(request)
+                    except (ValueError, TypeError):
+                        pass
+
+                if (isinstance(error, ReviewRefused) and isinstance(request, dict)
+                        and request.get('operation') in {'guided_setup_report', 'propose_escrow_review', 'escrow_review_status'}
+                        and public_review_code(error.code)):
+                    response['code'] = error.code
+                from src.custody.human_channel import HumanBroker
+                from src.custody.plan_errors import PlanRefused, details
+                if (isinstance(broker, HumanBroker) and isinstance(error, PlanRefused)
+                        and isinstance(request, dict) and request.get('operation') in {'guided_plan', 'guided_budget_plan'}):
+                    response['plan_code'] = error.code
+                    response['amounts'] = details(error.amounts)
+                from src.custody.verification import VerificationRefused
+                if (isinstance(broker, HumanBroker) and isinstance(error, VerificationRefused)
+                        and isinstance(request, dict) and str(request.get('operation', '')).startswith('verification_')):
+                    response['verification_code'] = error.code
                 try:
-                    send(connection, {"ok": False, "error": "Custody operation refused"})
+                    send(connection, response)
                 except (OSError, ValueError):
                     pass  # The client disconnected or stalled; it gets no response.
     finally:
         slots.release()
+
+
+class HumanListener:
+    """Separate human admission; same serialized custody policy and wallet state."""
+    def __init__(self, settings, broker, dispatch_lock):
+        from src.custody.human_channel import HumanBroker
+        self.path = validate_human_channel(settings)
+        if self.path is None or self.path.exists() or self.path.is_symlink():
+            raise ValueError('Human endpoint is missing or already exists')
+        self.uid = settings['human_uid']
+        self.broker = HumanBroker(broker)
+        self.dispatch_lock = dispatch_lock
+        self.slots = threading.BoundedSemaphore(4)
+        self.stopping = threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def __enter__(self):
+        try:
+            self.listener.bind(str(self.path))
+            self.path.chmod(0o666)
+            self.listener.settimeout(0.5)
+            self.listener.listen(8)
+            self.thread = threading.Thread(target=self._accept, daemon=True)
+            self.thread.start()
+            return self
+        except BaseException:
+            self.listener.close()
+            self.path.unlink(missing_ok=True)
+            raise
+
+    def _accept(self):
+        while not self.stopping.is_set():
+            try:
+                connection, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            if not self.slots.acquire(blocking=False):
+                connection.close()
+                continue
+            threading.Thread(target=_handle,
+                             args=(connection, self.broker, self.uid, self.dispatch_lock, self.slots),
+                             daemon=True).start()
+
+    def __exit__(self, *_error):
+        self.stopping.set()
+        self.listener.close()
+        self.thread.join(timeout=1)
+        self.path.unlink(missing_ok=True)
 
 
 def serve(settings):
@@ -132,7 +266,8 @@ def serve(settings):
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGINT, terminate)
         slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        human = HumanListener(settings, broker, dispatch_lock) if validate_human_channel(settings) else nullcontext()
+        with Reconciliation(settings, broker.policy, dispatch_lock), human, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(path))
             # Traversal is read-only to the agent; peer UID authenticates every call.
             path.chmod(0o666)

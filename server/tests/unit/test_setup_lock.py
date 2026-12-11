@@ -1,0 +1,162 @@
+"""Synthetic lock recovery checks; no host process is signaled."""
+import importlib.util
+import os
+from pathlib import Path
+import signal
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture
+def lock_case(tmp_path, monkeypatch):
+    path = Path(__file__).resolve().parents[3] / 'scripts/setup_lock.py'
+    spec = importlib.util.spec_from_file_location('setup_lock', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    lock = tmp_path / 'agent-data/.setup.lock'
+    lock.mkdir(parents=True)
+    (lock / 'pid').write_text('12345')
+    monkeypatch.setattr(module.os, 'kill', Mock(side_effect=AssertionError('No host signals')))
+    monkeypatch.setattr(module, 'alive', lambda _: False)
+    return module, tmp_path, lock
+
+
+def test_dead_owner_recovered_without_signals(lock_case):
+    m, root, lock = lock_case
+    m.recover(root)
+    assert not lock.exists()
+    m.os.kill.assert_not_called()
+
+
+@pytest.mark.parametrize('value', ['', 'bad', '0', '1', '-12'])
+def test_invalid_lock_preserved(lock_case, value):
+    m, root, lock = lock_case
+    (lock / 'pid').write_text(value)
+    with pytest.raises(m.LockBusy):
+        m.recover(root)
+    assert lock.exists()
+    m.os.kill.assert_not_called()
+
+
+def test_unexpected_files_preserved(lock_case):
+    m, root, lock = lock_case
+    (lock / 'other').write_text('preserve')
+    with pytest.raises(m.LockBusy):
+        m.recover(root)
+    assert (lock / 'other').read_text() == 'preserve'
+
+
+def test_symlink_lock_preserved(lock_case):
+    m, root, lock = lock_case
+    target = root / 'original'
+    lock.rename(target)
+    lock.symlink_to(target, target_is_directory=True)
+    with pytest.raises(m.LockBusy):
+        m.recover(root)
+    assert (target / 'pid').exists()
+
+
+def active(m, root, monkeypatch, *, action='offer', human=False):
+    uid = os.getuid()
+    parent = (1, uid, 'start', ('/bin/bash', str(root / 'scripts/setup.sh'), '--local-backend'))
+    child = (12345, uid, 'start', ('/usr/bin/python3', '-I', str(root / 'scripts/custody_bootstrap.py'), action))
+    records = {12345: parent, 23456: child,
+               34567: (1, uid, 'start', ('/usr/bin/python3', '-I', str(root / 'scripts/custody_bootstrap.py'), 'human'))}
+    monkeypatch.setattr(m, 'alive', lambda _: True)
+    monkeypatch.setattr(m, 'process', lambda pid: records.get(pid))
+    monkeypatch.setattr(m, 'find_pids', lambda flag, _: [23456] if flag == '-P' else ([23456, 34567] if human else [23456]))
+    return records
+
+
+def test_only_verified_orphaned_waiter_signaled(lock_case, monkeypatch):
+    m, root, lock = lock_case
+    active(m, root, monkeypatch)
+    def terminate(pid, sig):
+        assert (pid, sig) == (23456, signal.SIGTERM)
+        (lock / 'pid').unlink()
+        lock.rmdir()
+    m.os.kill.side_effect = terminate
+    m.recover(root)
+    m.os.kill.assert_called_once_with(23456, signal.SIGTERM)
+
+
+@pytest.mark.parametrize('action', ['human', 'provision', 'resume', 'upgrade', 'claude-session'])
+def test_active_operations_never_signaled(lock_case, monkeypatch, action):
+    m, root, lock = lock_case
+    active(m, root, monkeypatch, action=action)
+    with pytest.raises(m.LockBusy):
+        m.recover(root)
+    m.os.kill.assert_not_called()
+    assert lock.exists()
+
+
+def test_live_administrator_window_preserved(lock_case, monkeypatch):
+    m, root, lock = lock_case
+    active(m, root, monkeypatch, human=True)
+    with pytest.raises(m.LockBusy, match='administrator Terminal'):
+        m.recover(root)
+    m.os.kill.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['different_checkout', 'different_uid', 'different_program', 'reused_pid'])
+def test_unrelated_or_reused_process_never_signaled(lock_case, monkeypatch, change):
+    m, root, lock = lock_case
+    records = active(m, root, monkeypatch)
+    parent = records[12345]
+    if change == 'different_checkout':
+        records[12345] = (*parent[:3], ('/bin/bash', '/other/scripts/setup.sh'))
+    elif change == 'different_uid':
+        records[12345] = (parent[0], parent[1]+1, parent[2], parent[3])
+    elif change == 'different_program':
+        records[12345] = (*parent[:3], ('/bin/bash', '/unrelated.sh'))
+    else:
+        reads = []
+        def process(pid):
+            reads.append(pid)
+            result = records.get(pid)
+            return (result[0], result[1], 'new start', result[3]) if pid == 12345 and reads.count(pid) > 1 else result
+        monkeypatch.setattr(m, 'process', process)
+    with pytest.raises(m.LockBusy):
+        m.recover(root)
+    m.os.kill.assert_not_called()
+
+
+def test_real_synthetic_waiter_exits_and_unrelated_process_survives(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+    import time
+    root = tmp_path / 'synthetic'
+    scripts = root / 'scripts'
+    scripts.mkdir(parents=True)
+    lock = root / 'agent-data/.setup.lock'
+    lock.mkdir(parents=True)
+    (scripts / 'custody_bootstrap.py').write_text('import time\ntime.sleep(60)\n')
+    shell = scripts / 'setup.sh'
+    shell.write_text('set -e\nprintf "%s" "$$" > ' + shlex.quote(str(lock / 'pid'))
+                     + '\ntrap ' + shlex.quote('rm -f ' + shlex.quote(str(lock / 'pid')) + '; rmdir ' + shlex.quote(str(lock)))
+                     + ' EXIT\n' + shlex.join([sys.executable, '-I', str(scripts / 'custody_bootstrap.py'), 'offer']) + '\nexit 0\n')
+    unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    previous = subprocess.Popen(['/bin/bash', str(shell)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            found = subprocess.run(['/usr/bin/pgrep', '-P', str(previous.pid)], capture_output=True, text=True)
+            if found.stdout.strip() and (lock / 'pid').exists():
+                break
+            time.sleep(0.05)
+        path = Path(__file__).resolve().parents[3] / 'scripts/setup_lock.py'
+        code = ('import importlib.util,sys; from pathlib import Path; '
+                's=importlib.util.spec_from_file_location("test_recovery",sys.argv[1]); '
+                'm=importlib.util.module_from_spec(s);s.loader.exec_module(m);m.recover(Path(sys.argv[2]))')
+        result = subprocess.run([sys.executable, '-c', code, str(path), str(root)], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        previous.wait(timeout=3)
+        assert not lock.exists()
+        assert unrelated.poll() is None
+    finally:
+        for child in (previous, unrelated):
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=3)

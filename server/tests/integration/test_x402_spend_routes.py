@@ -72,21 +72,13 @@ def test_ledger_lists_payments_newest_first(client):
     assert [p["amount_usd"] for p in body["payments"]] == [0.02, 0.01]
 
 
-def test_breach_is_visible_then_cleared_by_the_reset_endpoint(client):
-    """The full human loop: it trips, they see why, they clear it."""
+def test_reset_cannot_clear_exhaustion_or_erase_period(client):
     _reserve(5_000_000)
-
-    tripped = client.get("/api/v1/agent/x402/spend", headers=_AUTH).json()
-    assert tripped["exhausted"] is True
-    assert tripped["remaining_usd"] == 0.0
-    assert "5.0" in tripped["exhausted_reason"]
-
-    after = client.post("/api/v1/agent/x402/spend/reset", headers=_AUTH).json()
-    assert after["exhausted"] is False
-    assert after["spent_usd"] == 0.0
-    assert after["period_id"] == 2
-
-    # History is kept, stamped with the period it belonged to.
+    before = client.get("/api/v1/agent/x402/spend", headers=_AUTH).json()
+    assert before["exhausted"] is True
+    response = client.post("/api/v1/agent/x402/spend/reset", headers=_AUTH)
+    assert response.status_code == 410
+    assert client.get("/api/v1/agent/x402/spend", headers=_AUTH).json() == before
     ledger = client.get("/api/v1/agent/x402/spend/payments", headers=_AUTH).json()
     assert ledger["count"] == 1 and ledger["payments"][0]["period_id"] == 1
 
@@ -104,13 +96,11 @@ def test_status_surfaces_the_budget_beside_portfolio_risk(client):
     assert "portfolio_risk" in body
 
 
-def test_reset_accepts_an_authorized_budget(client):
+def test_reset_with_larger_cap_still_requires_independent_approval(client):
     _reserve(5_000_000)
-    after = client.post("/api/v1/agent/x402/spend/reset", headers=_AUTH,
-                        json={"cap_usd": 40}).json()
-    assert after["cap_usd"] == 40.0
-    assert after["cap_source"] == "authorized"
-    assert after["exhausted"] is False
+    response = client.post("/api/v1/agent/x402/spend/reset", headers=_AUTH, json={"cap_usd": 40})
+    assert response.status_code == 410
+    assert client.get("/api/v1/agent/x402/spend", headers=_AUTH).json()["cap_usd"] == 5.0
 
 
 def test_reset_rejects_a_negative_budget_at_the_boundary(client):

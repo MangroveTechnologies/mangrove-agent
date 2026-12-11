@@ -37,6 +37,42 @@ from src.shared.x402.config import get_network, get_payer_wallet
 from src.shared.x402.siwx import SIWX_HEADER, build_siwx_header
 
 MINIMUM_DEPOSIT = 5_000_000
+FUNDING_CHARGE = 1
+STANDALONE_FUNDING = 'standalone_funding'
+LEGACY_CHANNEL_SALT = '0x' + '00' * 32
+
+
+def selected_channel_salt(wallet, network, *, expected=None):
+    """Read human-selected channel identity, never generate it from a tool call.
+
+    This selection is public metadata owned by custody. All old deposit and
+    voucher recovery paths continue using their saved exact channel config.
+    """
+    from src.custody import client
+    salt = LEGACY_CHANNEL_SALT
+    verified_selection = False
+    if client.configured():
+        snapshot = client.call('guided_setup_status', {})
+        endpoint = httpx.URL(_endpoint('channel-status'))
+        if not isinstance(snapshot, dict):
+            raise ChannelUnavailable('Protected channel selection is unavailable.')
+        try:
+            origin = httpx.URL(snapshot.get('service_origin') or '')
+        except (httpx.InvalidURL, TypeError):
+            raise ChannelUnavailable('Protected channel selection has an invalid service identity.') from None
+        if (str(snapshot.get('selected_wallet', '')).lower() != wallet.lower()
+                or f"eip155:{snapshot.get('chain_id')}" != network
+                or (origin.scheme, origin.host, origin.port) != (endpoint.scheme, endpoint.host, endpoint.port)):
+            raise ChannelUnavailable('Protected channel selection does not match this wallet and service.')
+        salt = snapshot.get('channel_salt', LEGACY_CHANNEL_SALT)
+        verified_selection = snapshot.get('channel_selection_source') == 'verified_accounting'
+    if not isinstance(salt, str) or not re.fullmatch(r'0x[0-9a-f]{64}', salt):
+        raise ChannelUnavailable('Protected channel selection is invalid.')
+    if salt != LEGACY_CHANNEL_SALT and network != 'eip155:84532' and not verified_selection:
+        raise ChannelUnavailable('Separate test channels are restricted to Base Sepolia.')
+    if expected is not None and expected != salt:
+        raise ChannelUnavailable('Channel selection changed; recover the saved setup without replacing it.')
+    return salt
 
 
 def deposit_amount(value):
@@ -123,21 +159,32 @@ def channel_chain_state(channel_id, network):
         rpc.close()
 
 
-def confirm_deposit_transaction(transaction, args, channel_id, network):
+def confirm_deposit_transaction(transaction, args, channel_id, network, *, rpc=None):
     """Require this nonce and channel deposit in one finalized canonical receipt."""
+    return _verify_deposit_transaction(transaction, args, channel_id, network, rpc=rpc, finalized=True)
+
+
+def verify_included_deposit_transaction(transaction, args, channel_id, network, *, rpc=None):
+    """Verify exact successful canonical inclusion without claiming finality."""
+    return _verify_deposit_transaction(transaction, args, channel_id, network, rpc=rpc, finalized=False)
+
+
+def _verify_deposit_transaction(transaction, args, channel_id, network, *, rpc, finalized):
     transaction = bytes32(transaction)
-    urls = configured_urls()
-    if network not in urls:
-        raise ChannelUnavailable('Configure the network reconciliation RPC before using escrow.')
-    rpc = ReadOnlyRPC(urls[network])
+    if rpc is None:
+        urls = configured_urls()
+        if network not in urls:
+            raise ChannelUnavailable('Configure the network reconciliation RPC before using escrow.')
+        rpc = ReadOnlyRPC(urls[network])
     try:
         if int(rpc('eth_chainId', []), 16) != args['domain']['chainId']:
             raise ChannelUnavailable('Escrow RPC returned the wrong chain.')
         receipt = rpc('eth_getTransactionReceipt', [transaction])
-        final = rpc('eth_getBlockByNumber', ['finalized', False])
+        final = rpc('eth_getBlockByNumber', ['finalized', False]) if finalized else None
         if (not receipt or receipt.get('transactionHash', '').lower() != transaction or receipt.get('status') != '0x1'
-                or not final or int(receipt['blockNumber'], 16) > int(final['number'], 16)):
-            raise ChannelUnavailable('Deposit is awaiting successful finalized chain confirmation.')
+                or finalized and (not final or int(receipt['blockNumber'], 16) > int(final['number'], 16))):
+            raise ChannelUnavailable('Deposit is awaiting successful finalized chain confirmation.' if finalized
+                                     else 'Exact successful deposit inclusion is unavailable.')
         canonical = rpc('eth_getBlockByNumber', [receipt['blockNumber'], False])
         if not canonical or canonical['hash'].lower() != receipt['blockHash'].lower():
             raise ChannelUnavailable('Deposit receipt is not on the canonical chain.')
@@ -163,16 +210,34 @@ def confirm_deposit_transaction(transaction, args, channel_id, network):
         rpc.close()
 
 
-def status():
+def status(*, accounting=False):
     if not enabled():
         return {'enabled': False, 'state': 'disabled', 'channels': []}
     wallet, network = _identity()
-    code, body = request('GET', 'channel-status')
+    from src.custody import client
+    challenge = None
+    if accounting and client.configured():
+        protected = client.call('guided_setup_status', {})
+        if (protected.get('selected_wallet', '').lower() != wallet.lower()
+                or f"eip155:{protected.get('chain_id')}" != network):
+            raise ChannelUnavailable('Wallet changed before payment accounting verification.')
+        challenge = protected.get('accounting_challenge')
+    if challenge:
+        code, body = request('GET', 'channel-status', params={'challenge': challenge})
+    else:
+        code, body = request('GET', 'channel-status')
     if code != 200 or body.get('network') != network or body.get('escrow', '').lower() != BATCH_SETTLEMENT_ADDRESS.lower():
         raise ChannelUnavailable('Cannot verify existing escrow funds. No new deposit should be requested.')
     channels = body.get('channels')
     if not isinstance(channels, list) or len(channels) > 100:
         raise ChannelUnavailable('Invalid channel inventory.')
+    if challenge:
+        receipt = body.get('accounting_receipt')
+        if not isinstance(receipt, dict):
+            raise ChannelUnavailable('Fresh signed payment accounting is unavailable.')
+        # Custody validates identity, challenge, expiry, signature and holds.
+        # No local balance or cached UI state can replace this verification.
+        client.call('guided_accounting_report', {'receipt': receipt})
     for item in channels:
         config = item['channelConfig']
         chain_id = int(network.split(':')[1])
@@ -187,27 +252,100 @@ def status():
             ClientChannelStorage().reconcile(network, config, {**item, 'network': network})
     with spend_service._budget_transaction() as conn:
         pending = conn.execute("SELECT d.id,d.state,d.channel_id,c.config_json,c.network FROM x402_batch_deposits d "
-                               "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired')").fetchall()
+                               "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired','cancelled')").fetchall()
     pending = [{'depositId': row['id'], 'state': row['state'], 'channelId': row['channel_id']} for row in pending
                if row['network'] == network and json.loads(row['config_json'])['payer'].lower() == wallet.lower()]
     return {'enabled': True, **body, 'pendingDeposits': pending}
 
 
-def _deposit_terms(wallet, network, endpoint="channel-deposit"):
+def included_funding_ready(channel_id, snapshot):
+    """Admission needs fresh server evidence AND an independently verified deposit.
+
+    Neither a posted signature nor an arbitrary ready channel can unlock a saved
+    deposit. No funds are added here: the verified channel balance already includes
+    the deposit. Expiry, replacement and signing remain separate guarded paths.
+    """
+    if not snapshot or snapshot.get('state') != 'ready' or snapshot.get('canAuthorize') is not True:
+        return False
+    phase = snapshot.get('fundingState')
+    observed = snapshot.get('fundingObservedAt')
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute("SELECT d.id,d.state,e.transaction_hash,e.verified_at,e.quarantined "
+            "FROM x402_batch_deposits d LEFT JOIN x402_batch_included_funding e ON e.deposit_id=d.id "
+            "WHERE d.channel_id=? AND d.state NOT IN ('confirmed','expired','cancelled')", (channel_id,)).fetchone()
+    if row is None or row['state'] not in {'signed', 'submitted'} or row['quarantined']:
+        return False
+    if phase is None:
+        # The backend omits provisional metadata after finality. Reconcile the
+        # original receipt before treating that omission as an ordinary channel.
+        return observe_deposit(row['id']).get('state') == 'confirmed'
+    if (phase not in {'included', 'confirmed'} or type(observed) not in {int, float}
+            or not 0 <= time.time() - observed <= 60):
+        return False
+    tx = snapshot.get('fundingTransaction')
+    if row['transaction_hash'] and row['transaction_hash'] != tx:
+        return False
+    if not row['verified_at'] or not 0 <= time.time() - row['verified_at'] <= 60:
+        result = observe_deposit(row['id'])  # GET and chain reads only; never submit.
+        if result.get('state') not in {'included', 'confirmed'} or result.get('transaction') != tx:
+            return False
+        if result.get('state') == 'confirmed':
+            return True
+    with spend_service._budget_transaction() as conn:
+        return included_funding_evidence(conn, row['id'], tx)
+
+
+def included_funding_evidence(conn, deposit_id, transaction=None):
+    row = conn.execute('SELECT * FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+    return bool(row and not row['quarantined'] and 0 <= time.time() - row['verified_at'] <= 60
+                and (transaction is None or row['transaction_hash'] == transaction))
+
+
+def _record_included(deposit_id, row, record, network, transaction):
+    # Invalidate prior evidence before checking. RPC failure must not refresh TTL.
+    with spend_service._budget_transaction() as conn:
+        old = conn.execute('SELECT * FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+        if old and (old['quarantined'] or old['transaction_hash'] != transaction):
+            raise ChannelUnavailable('Original deposit evidence changed; reconciliation is required.')
+        conn.execute('UPDATE x402_batch_included_funding SET verified_at=0 WHERE deposit_id=?', (deposit_id,))
+    verified = verify_included_deposit_transaction(transaction, record['approval']['arguments'], row['channel_id'], network)
+    with spend_service._budget_transaction() as conn:
+        current = conn.execute('SELECT request,state FROM x402_batch_deposits WHERE id=?', (deposit_id,)).fetchone()
+        if (not current or payment_operations.unseal(current['request']) != record
+                or current['state'] not in {'signed', 'submitted'}):
+            raise ChannelUnavailable('Original funding identity changed during inclusion verification.')
+        conn.execute("UPDATE x402_batch_deposits SET state='submitted' WHERE id=? AND state='signed'", (deposit_id,))
+        conn.execute('INSERT INTO x402_batch_included_funding(deposit_id,transaction_hash,verified_at) VALUES(?,?,?) '
+                     'ON CONFLICT(deposit_id) DO UPDATE SET verified_at=excluded.verified_at',
+                     (deposit_id, verified, int(time.time())))
+    return verified
+
+
+def _deposit_terms(wallet, network, endpoint="channel-deposit", *, channel_salt=None):
+    # Refunds target the explicit existing channel, even after human selection
+    # moves to another channel. The caller checks the complete computed ID.
+    salt = (bytes32(channel_salt or LEGACY_CHANNEL_SALT) if endpoint == 'channel-refund' else
+            selected_channel_salt(wallet, network, expected=channel_salt))
     code, body = request('GET', endpoint)
     accepts = body.get('accepts')
     if code != 402 or body.get('x402Version') != 2 or not isinstance(accepts, list):
         raise ChannelUnavailable('MangroveAI did not provide official escrow deposit terms.')
     terms = [r for r in accepts if r.get('scheme') == 'batch-settlement' and r.get('network') == network]
-    if len(terms) != 1 or terms[0].get('amount') != '0':
-        raise ChannelUnavailable('Deposit onboarding must not charge for a tool.')
+    if len(terms) != 1:
+        raise ChannelUnavailable('Expected exactly one official channel operation price.')
     terms = terms[0]
     extra = terms.get('extra') or {}
+    if endpoint == 'channel-deposit':
+        if (terms.get('amount') != str(FUNDING_CHARGE) or extra.get('fundingCharge') != str(FUNDING_CHARGE)
+                or extra.get('fundingMode') != STANDALONE_FUNDING):
+            raise ChannelUnavailable('Escrow funding requires an explicitly disclosed 0.000001-USDC funding charge.')
+    elif terms.get('amount') != '0':
+        raise ChannelUnavailable('Refund onboarding must not charge for a tool.')
     if extra.get('voucherManager', 'server') != 'server' or extra.get('assetTransferMethod', 'eip3009') != 'eip3009':
         raise ChannelUnavailable('Unsupported escrow authorization method.')
     config = dict(payer=wallet, payerAuthorizer=wallet, receiver=to_checksum_address(terms['payTo']),
                   receiverAuthorizer=to_checksum_address(extra['receiverAuthorizer']), token=to_checksum_address(terms['asset']),
-                  withdrawDelay=extra['withdrawDelay'], salt='0x' + '00' * 32)
+                  withdrawDelay=extra['withdrawDelay'], salt=salt)
     key = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     validate(domain=get_batch_settlement_eip712_domain(int(network.split(':')[1])), types=VOUCHER_TYPES,
              primary_type='Voucher', message={'channelId': key, 'maxClaimableAmount': 0},
@@ -215,11 +353,80 @@ def _deposit_terms(wallet, network, endpoint="channel-deposit"):
     return terms, config, key
 
 
-def prepare_deposit(*, top_up=False, amount_usdc=None):
+def deposit_approval_status(identifier):
+    from src.custody import client
+    from src.custody.policy import digest
+    from src.shared.db.sqlite import get_connection
+    row = get_connection().execute('SELECT request FROM x402_batch_deposits WHERE id=?', (identifier,)).fetchone()
+    if row is None:
+        raise ChannelUnavailable('Prepared deposit not found; do not create a replacement after an uncertain result.')
+    local = payment_operations.unseal(row['request'])['approval']
+    reviewed = client.call('escrow_review_status', {'identifier': identifier})
+    if reviewed.get('revision') != digest(local):
+        raise ChannelUnavailable('Deposit review does not match the exact prepared request.')
+    return {'depositId': identifier, 'state': reviewed['state'], 'signing_started': reviewed.get('signing_started')}
+
+
+def reconcile_cancelled_deposits():
+    """Retire only exact unsigned requests tombstoned by authenticated custody.
+
+    Custody rejects cancellation after approval/signing and blocks the old terms
+    permanently. Missing local payload alone is never proof of non-signing.
+    """
+    from src.custody import client, runtime
+    from src.custody.policy import digest
+    if not client.configured() or runtime.active():
+        return
+    with spend_service._budget_transaction() as conn:
+        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' AND payload IS NULL LIMIT 100").fetchall()
+    for row in rows:
+        try:
+            reviewed = client.call('escrow_review_status', {'identifier': row['id']})
+        except client.CustodyRefused:
+            continue  # Older service or undelivered proposal; keep original hold.
+        expected = payment_operations.unseal(row['request'])['approval']
+        if (reviewed.get('state') != 'cancelled' and reviewed.get('cancellation_proven') is not True
+                or reviewed.get('revision') != digest(expected)):
+            continue
+        with spend_service._budget_transaction() as conn:
+            conn.execute("UPDATE x402_batch_deposits SET state='cancelled',updated_at=? "
+                         "WHERE id=? AND request=? AND state='approval_required' AND payload IS NULL",
+                         (spend_service._now(), row['id'], row['request']))
+
+
+def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):
+    result = _prepare_deposit(top_up=top_up, amount_usdc=amount_usdc, funding_mode=funding_mode,
+                              channel_salt=channel_salt)
+    if result.get('state') != 'approval_required':
+        return result
+    from src.custody import client, runtime
+    from src.custody.review_errors import public_review_code
+    from src.shared.errors import SigningError
+    if client.configured() and not runtime.active():
+        try:
+            queued = client.call('propose_escrow_review', {'identifier': result['depositId'],
+                                                         'request': result['approvalRequest']})
+            result['approval_delivery'] = queued['state']
+        except SigningError as error:
+            # The prepared deposit already exists. Retain its identity and
+            # distinguish delivery failure from a failed/new deposit.
+            result['approval_delivery'] = 'pending_delivery'
+            result['approval_delivery_error'] = (public_review_code(error.code) or 'DEPOSIT_REVIEW_DELIVERY_REFUSED'
+                if isinstance(error, client.CustodyRefused) else 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE')
+        result['next_step'] = ('Review the exact deposit independently; funding accompanies the first paid tool call.'
+            if funding_mode == 'first_paid_tool' else
+            'Review the exact deposit in the independent wallet approval window, then submit this same deposit ID.')
+    return result
+
+
+def _prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):
+    if funding_mode not in {None, 'first_paid_tool', STANDALONE_FUNDING}:
+        raise ChannelUnavailable('Unsupported funding mode.')
     requested = deposit_amount(amount_usdc)
     wallet, network = _identity()
+    reconcile_cancelled_deposits()
     inventory = status()  # Never convert failure or missing server state into zero funds.
-    terms, config, key = _deposit_terms(wallet, network)
+    terms, config, key = _deposit_terms(wallet, network, channel_salt=channel_salt)
     matching = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
     chain = channel_chain_state(key, network)
     if chain['withdrawRequestedAt']:
@@ -244,13 +451,23 @@ def prepare_deposit(*, top_up=False, amount_usdc=None):
             raise ChannelUnavailable('Recover the outstanding tool operation before preparing a deposit.')
         if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending refund before depositing.')
-        existing = conn.execute("SELECT id,state,request FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired')", (key,)).fetchone()
+        existing = conn.execute("SELECT id,state,request,payload FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
         if existing:
             saved = payment_operations.unseal(existing['request'])
             approval = saved['approval']
+            if saved.get('fundingMode') != funding_mode:
+                raise ChannelUnavailable('Recover the original deposit in its original funding mode before preparing another.')
             if amount_usdc is not None and approval['arguments']['message']['value'] != requested:
                 raise ChannelUnavailable('Recover the pending deposit with its original amount before preparing another.')
-            if existing['state'] == 'approval_required' and approval['arguments']['message']['validBefore'] <= int(time.time()):
+            if (existing['state'] == 'approval_required'
+                    and approval['arguments']['message']['validBefore'] <= int(time.time())):
+                if funding_mode == STANDALONE_FUNDING:
+                    raise ChannelUnavailable('The original funding approval expired; reconcile it before preparing another request.')
+                if funding_mode == 'first_paid_tool':
+                    if (existing['payload'] is not None or saved.get('toolOperationId') is not None
+                            or deposit_approval_status(existing['id']).get('signing_started') is not False):
+                        raise ChannelUnavailable('The original deposit may have been signed; recover it before renewing approval.')
+
                 # Same nonce and amount, renewed exact human approval. Even if
                 # custody signed before a local crash, this cannot fund twice.
                 approval['arguments']['message']['validBefore'] = int(time.time()) + 600
@@ -258,6 +475,8 @@ def prepare_deposit(*, top_up=False, amount_usdc=None):
                              (payment_operations.seal(saved), spend_service._now(), existing['id']))
             return {'depositId': existing['id'], 'state': existing['state'],
                     'approvalRequest': approval}
+        if funding_mode != STANDALONE_FUNDING and terms.get('amount') not in {None, '0'}:
+            raise ChannelUnavailable('New funding terms require a separately reviewed funding charge; original approval was not upgraded.')
         minimum = max(MINIMUM_DEPOSIT, amount((terms.get('extra') or {}).get('minDeposit', str(MINIMUM_DEPOSIT))))
         if requested < minimum:
             raise ChannelUnavailable('Chosen deposit is below the server minimum; no deposit was prepared.')
@@ -271,12 +490,278 @@ def prepare_deposit(*, top_up=False, amount_usdc=None):
                      'nonce': build_erc3009_deposit_nonce(key, salt)})
         validate(**args)
         approval = {'operation': 'sign_batch_payment', 'arguments': args}
+        if funding_mode == STANDALONE_FUNDING:
+            if (terms.get('amount') != str(FUNDING_CHARGE)
+                    or (terms.get('extra') or {}).get('fundingCharge') != str(FUNDING_CHARGE)
+                    or (terms.get('extra') or {}).get('fundingMode') != STANDALONE_FUNDING):
+                raise ChannelUnavailable('Funding charge terms do not match the explicit standalone funding operation.')
+            cumulative += FUNDING_CHARGE
+            approval['funding_charge'] = {'kind': 'escrow_funding', 'amount_micro_usdc': FUNDING_CHARGE,
+                                          'cumulative_micro_usdc': cumulative}
         record = {'approval': approval, 'terms': terms, 'cumulative': cumulative,
                   'recoveryToken': secrets.token_urlsafe(32)}
+        if funding_mode is not None:
+            record['fundingMode'] = funding_mode
         identifier = str(uuid.uuid4())
         conn.execute('INSERT INTO x402_batch_deposits(id,channel_id,request,state,created_at,updated_at) VALUES(?,?,?,?,?,?)',
                      (identifier, key, payment_operations.seal(record), 'approval_required', spend_service._now(), spend_service._now()))
     return {'depositId': identifier, 'state': 'approval_required', 'approvalRequest': approval}
+
+
+def funding_for_tool(channel_id, config, requirements, operation_id, current):
+    """Select an independently approved, unsigned deposit; never prepare one here."""
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute("SELECT * FROM x402_batch_deposits WHERE channel_id=? "
+                           "AND state NOT IN ('confirmed','expired','cancelled')", (channel_id,)).fetchone()
+    if row is None:
+        raise ChannelUnavailable('This tool needs escrow funding. Prepare and separately approve an exact deposit first.')
+    record = payment_operations.unseal(row['request'])
+    if (record.get('fundingMode') != 'first_paid_tool' or row['state'] != 'approval_required'
+            or row['payload'] is not None or record.get('toolOperationId') not in (None, operation_id)):
+        raise ChannelUnavailable('Recover the original deposit and tool operation before authorizing another.')
+    args = record['approval']['arguments']
+    if (args['channel_config'] != config or str(requirements.network) != f"eip155:{args['domain']['chainId']}"
+            or requirements.asset.lower() != config['token'].lower()
+            or requirements.pay_to.lower() != config['receiver'].lower()
+            or amount(requirements.amount) <= 0):
+        raise ChannelUnavailable('Funding must accompany a real positive-priced tool on the approved channel.')
+    if args['message']['validBefore'] <= int(time.time()):
+        raise ChannelUnavailable('The original deposit approval expired. Resolve it before requesting another approval.')
+    from src.custody import client
+    custody = client.call('guided_setup_status', {})
+    ceiling = (custody.get('limits') or {}).get('max_payment_micro_usd')
+    configured = httpx.URL(_endpoint('channel-status'))
+    origin = httpx.URL(custody.get('service_origin') or '')
+    if (custody.get('selected_wallet', '').lower() != args['wallet_address'].lower()
+            or custody.get('chain_id') != args['domain']['chainId']
+            or (origin.scheme, origin.host, origin.port) != (configured.scheme, configured.host, configured.port)
+            or type(ceiling) is not int or amount(requirements.amount) > ceiling):
+        raise ChannelUnavailable('Tool quote exceeds or does not match the current protected payment policy.')
+    if deposit_approval_status(row['id'])['state'] != 'approved':
+        raise ChannelUnavailable('The exact escrow deposit still needs independent human approval.')
+    chain = channel_chain_state(channel_id, str(requirements.network))
+    if chain['withdrawRequestedAt']:
+        raise ChannelUnavailable('A withdrawal is pending; no funded tool was authorized.')
+    if current is None:
+        if amount(chain['balance']) or amount(chain['totalClaimed']):
+            raise ChannelUnavailable('Existing on-chain escrow needs server recovery; do not deposit again.')
+        ClientChannelStorage().reconcile(str(requirements.network), config,
+            {'channelId': channel_id, 'network': str(requirements.network), 'state': 'ready',
+             'balance': '0', 'totalClaimed': '0', 'chargedCumulativeAmount': '0', 'reservedAmount': '0'})
+    elif (current['state'] != 'ready' or amount(current.get('reservedAmount', '0'))
+          or current['balance'] != chain['balance'] or current['totalClaimed'] != chain['totalClaimed']):
+        raise ChannelUnavailable('Channel funding or tool accounting needs reconciliation before another deposit.')
+    return {'id': row['id'], 'arguments': args, 'saved_request': row['request']}
+
+
+def funded_payload(config, channel_id, ceiling, voucher_signature, funding, deposit_signature):
+    """Use exactly the reviewed authorization, coupled to the real tool voucher."""
+    args = funding['arguments']
+    return {'type': 'deposit', 'channelConfig': config,
+        'voucher': {'channelId': channel_id, 'maxClaimableAmount': str(ceiling),
+                    'signature': '0x' + voucher_signature.hex()},
+        'deposit': {'amount': str(args['message']['value']), 'authorization': {'erc3009Authorization': {
+            'validAfter': str(args['message']['validAfter']), 'validBefore': str(args['message']['validBefore']),
+            'salt': args['deposit_salt'], 'signature': '0x' + deposit_signature.hex()}}}}
+
+
+def save_funded_payload(funding, payload, operation_id):
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT request,payload FROM x402_batch_deposits WHERE id=?', (funding['id'],)).fetchone()
+        record = payment_operations.unseal(row['request']) if row else {}
+        if record.get('toolOperationId') != operation_id:
+            raise ChannelUnavailable('Deposit is not bound to this original tool operation.')
+        if row['payload'] is not None and payment_operations.unseal(row['payload']) != payload:
+            raise ChannelUnavailable('The original signed funding payload cannot be replaced.')
+        conn.execute("UPDATE x402_batch_deposits SET payload=?,state='signed',updated_at=? WHERE id=? "
+                     "AND state IN ('approval_required','signed')",
+                     (payment_operations.seal(payload), spend_service._now(), funding['id']))
+
+
+def observe_deposit(deposit_id):
+    """Observe the original combined operation; never sign, post, or create a nonce."""
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT * FROM x402_batch_deposits WHERE id=?', (deposit_id,)).fetchone()
+    if row is None:
+        raise ChannelUnavailable('Original escrow deposit is unavailable.')
+    record = payment_operations.unseal(row['request'])
+    if record.get('fundingMode') == STANDALONE_FUNDING:
+        wallet, network = _identity()
+        return _submit_standalone_deposit(deposit_id, dict(row), record, wallet, network, observe_only=True)
+    if record.get('fundingMode') != 'first_paid_tool':
+        raise ChannelUnavailable('Use original standalone deposit recovery for this historical request.')
+    if row['state'] in {'expired', 'cancelled'}:
+        return {'depositId': deposit_id, 'state': row['state']}
+    wallet, network = _identity()
+    args = record['approval']['arguments']
+    if wallet.lower() != args['wallet_address'].lower() or network != f"eip155:{args['domain']['chainId']}":
+        raise ChannelUnavailable('Select the original deposit wallet and network.')
+    operation_id = record.get('toolOperationId')
+    if not operation_id:
+        return {'depositId': deposit_id, 'state': 'awaiting_tool'}
+    identity = payment_operations.identity_headers(operation_id)
+    code, result = request('GET', 'operation-status', params={'operation_id': operation_id},
+        headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
+    if code == 200 and result.get('state') != 'complete':
+        with spend_service._budget_transaction() as conn:
+            had_inclusion = conn.execute('SELECT 1 FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+            conn.execute('UPDATE x402_batch_included_funding SET verified_at=0,quarantined=CASE WHEN ? '
+                         'THEN 1 ELSE quarantined END WHERE deposit_id=?',
+                         (result.get('state') == 'review', deposit_id))
+        if had_inclusion or result.get('receipt') or result.get('state') == 'review':
+            raise ChannelUnavailable('Original funded tool operation is not complete; existing commitments remain held.')
+        return {'depositId': deposit_id, 'state': 'submitted'}
+    receipt = result.get('receipt') if code == 200 else None
+    if isinstance(receipt, dict) and receipt.get('transaction'):
+        if (receipt.get('extra') or {}).get('depositState') == 'included':
+            # Only a completed original tool receipt can establish provisional
+            # funding; unresolved execution retains its operation lock.
+            extra = receipt.get('extra') or {}
+            if (result.get('state') != 'complete' or receipt.get('success') is not True
+                    or receipt.get('network') != network
+                    or str(receipt.get('payer', '')).lower() != wallet.lower()
+                    or extra.get('operationId') != operation_id or extra.get('state') != 'complete'
+                    or (extra.get('channelState') or {}).get('channelId', '').lower() != row['channel_id']):
+                raise ChannelUnavailable('Original funded tool receipt is unavailable or inconsistent.')
+            transaction = _record_included(deposit_id, row, record, network, receipt['transaction'])
+            return {'depositId': deposit_id, 'state': 'included', 'transaction': transaction}
+        args = record['approval']['arguments']
+        transaction = confirm_deposit_transaction(receipt['transaction'], args, row['channel_id'],
+                                                 f"eip155:{args['domain']['chainId']}")
+        with spend_service._budget_transaction() as conn:
+            conn.execute("UPDATE x402_batch_deposits SET state='confirmed',updated_at=? WHERE id=?",
+                         (spend_service._now(), deposit_id))
+        return {'depositId': deposit_id, 'state': 'confirmed', 'transaction': transaction}
+    with spend_service._budget_transaction() as conn:
+        included = conn.execute('SELECT 1 FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+        if included:
+            conn.execute('UPDATE x402_batch_included_funding SET verified_at=0 WHERE deposit_id=?', (deposit_id,))
+    if included:
+        raise ChannelUnavailable('Previously included deposit evidence is unavailable. Original charges and holds remain reserved.')
+    return {'depositId': deposit_id, 'state': 'submitted'}
+
+
+def _funding_receipt(deposit_id, row, record, network, receipt):
+    """A successful transfer and a billed fee are independent required evidence."""
+    args = record['approval']['arguments']
+    extra = (receipt.get('extra') or {}) if isinstance(receipt, dict) else {}
+    if not isinstance(extra, dict) or not isinstance(extra.get('channelState') or {}, dict):
+        raise ChannelUnavailable('Funding billing evidence has an invalid shape.')
+    if (not isinstance(receipt, dict) or receipt.get('success') is not True
+            or receipt.get('network') != network
+            or str(receipt.get('payer', '')).lower() != args['wallet_address'].lower()
+            or extra.get('operationId') != deposit_id or extra.get('state') != 'complete'
+            or extra.get('depositState') not in {'confirmed', 'included'} or extra.get('chargeKind') != 'funding'
+            or extra.get('chargedAmount') != str(FUNDING_CHARGE)
+            or extra.get('fundingChargedAmount') != str(FUNDING_CHARGE)
+            or extra.get('toolChargedAmount') != '0'
+            or (extra.get('channelState') or {}).get('channelId', '').lower() != row['channel_id']
+            or (extra.get('channelState') or {}).get('chargedCumulativeAmount') != str(record['cumulative'])):
+        raise ChannelUnavailable('Funding billing evidence is unavailable or differs from the approved one-unit charge.')
+    if extra['depositState'] == 'included':
+        if row['state'] == 'confirmed':
+            raise ChannelUnavailable('Finalized deposit evidence cannot regress to included.')
+        transaction = _record_included(deposit_id, row, record, network, receipt.get('transaction'))
+        return {'depositId': deposit_id, 'state': 'included', 'transaction': transaction,
+                'fundingChargedAmount': str(FUNDING_CHARGE), 'toolChargedAmount': '0'}
+    transaction = confirm_deposit_transaction(receipt.get('transaction'), args, row['channel_id'], network)
+    with spend_service._budget_transaction() as conn:
+        latest = conn.execute('SELECT request FROM x402_batch_deposits WHERE id=?', (deposit_id,)).fetchone()
+        if latest is None or payment_operations.unseal(latest['request']) != record:
+            raise ChannelUnavailable('Original funding identity changed during confirmation.')
+        conn.execute("UPDATE x402_batch_deposits SET state='confirmed',updated_at=? WHERE id=?",
+                     (spend_service._now(), deposit_id))
+    return {'depositId': deposit_id, 'state': 'confirmed', 'transaction': transaction,
+            'fundingChargedAmount': str(FUNDING_CHARGE), 'toolChargedAmount': '0'}
+
+
+def _submit_standalone_deposit(deposit_id, row, record, wallet, network, *, observe_only=False):
+    """Submit only the separately reviewed fee-bearing funding request, never a tool."""
+    args = record['approval']['arguments']
+    if args['wallet_address'].lower() != wallet.lower() or network != f"eip155:{args['domain']['chainId']}":
+        raise ChannelUnavailable('Select the original wallet and network to recover this funding operation.')
+    if row['state'] in {'expired', 'cancelled'}:
+        return {'depositId': deposit_id, 'state': row['state']}
+    if row['state'] in {'submitted', 'review', 'confirmed'}:
+        code, recovered = request('GET', 'operation-status', params={'operation_id': deposit_id},
+                                  headers={'X-Payment-Recovery-Token': record['recoveryToken']})
+        if code == 200 and recovered.get('state') == 'complete':
+            receipt = recovered.get('receipt') or {}
+            if (receipt.get('extra') or {}).get('depositState') == 'expired_unused':
+                return expire_deposit(deposit_id)
+            return _funding_receipt(deposit_id, row, record, network, receipt)
+        if code == 200:
+            with spend_service._budget_transaction() as conn:
+                included = conn.execute('SELECT 1 FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+                conn.execute('UPDATE x402_batch_included_funding SET verified_at=0,quarantined=CASE WHEN ? '
+                             'THEN 1 ELSE quarantined END WHERE deposit_id=?',
+                             (recovered.get('state') == 'review', deposit_id))
+            if included:
+                raise ChannelUnavailable('Previously included funding needs reconciliation. Original charges and holds remain reserved.')
+            # The backend owns the existing submitted operation and its finality
+            # worker. Never sign or POST again while it is known to exist.
+            return {'depositId': deposit_id, 'state': 'submitted'}
+        if not (code == 404 and recovered.get('state') == 'not_found'):
+            raise ChannelUnavailable('Original funding status is unavailable; existing commitments remain held.')
+        if row['state'] == 'confirmed':
+            raise ChannelUnavailable('Confirmed original funding evidence is unavailable; do not submit another deposit.')
+        with spend_service._budget_transaction() as conn:
+            previously_included = conn.execute('SELECT 1 FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone()
+            if previously_included:
+                conn.execute('UPDATE x402_batch_included_funding SET verified_at=0,quarantined=1 WHERE deposit_id=?', (deposit_id,))
+        if previously_included:
+            raise ChannelUnavailable('Previously included funding is missing upstream. Preserve the original operation for review.')
+    if observe_only:
+        return {'depositId': deposit_id, 'state': row['state']}
+    if args['message']['validBefore'] <= int(time.time()):
+        raise ChannelUnavailable('Original funding authorization expired; recover its outcome without renewing it.')
+    expected_fee = {'kind': 'escrow_funding', 'amount_micro_usdc': FUNDING_CHARGE,
+                    'cumulative_micro_usdc': record['cumulative']}
+    terms = record['terms']
+    if (record['approval'].get('funding_charge') != expected_fee or terms.get('amount') != str(FUNDING_CHARGE)
+            or (terms.get('extra') or {}).get('fundingCharge') != str(FUNDING_CHARGE)
+            or (terms.get('extra') or {}).get('fundingMode') != STANDALONE_FUNDING):
+        raise ChannelUnavailable('Original funding request lacks exact fee approval terms.')
+    if row['payload']:
+        payload = payment_operations.unseal(row['payload'])
+    else:
+        if deposit_approval_status(deposit_id)['state'] != 'approved':
+            raise ChannelUnavailable('The exact escrow deposit and funding charge need independent human approval.')
+        signature = wallet_manager.sign_batch_payment(**args)
+        voucher_args = dict(wallet_address=wallet, channel_config=args['channel_config'], deposit_salt=None,
+            domain=get_batch_settlement_eip712_domain(args['domain']['chainId']), types=VOUCHER_TYPES,
+            primary_type='Voucher', message={'channelId': row['channel_id'], 'maxClaimableAmount': record['cumulative']})
+        voucher_signature = wallet_manager.sign_batch_payment(**voucher_args)
+        payload = {'x402Version': 2, 'accepted': terms, 'payload': {
+            'type': 'deposit', 'channelConfig': args['channel_config'],
+            'voucher': {'channelId': row['channel_id'], 'maxClaimableAmount': str(record['cumulative']),
+                        'signature': '0x' + voucher_signature.hex()},
+            'deposit': {'amount': str(args['message']['value']), 'authorization': {'erc3009Authorization': {
+                'validAfter': str(args['message']['validAfter']), 'validBefore': str(args['message']['validBefore']),
+                'salt': args['deposit_salt'], 'signature': '0x' + signature.hex()}}}}}
+        # The durable custody signer retains exposure even if this update is
+        # interrupted. Retrying uses those exact same request digests/signatures.
+        storage = ClientChannelStorage()
+        context = storage.get(row['channel_id'])
+        if context is None:
+            raise ChannelUnavailable('Original funding channel is missing; signature exposure retained.')
+        context.signed_max_claimable = str(record['cumulative'])
+        context.signature = '0x' + voucher_signature.hex()
+        storage.set(row['channel_id'], context)
+        with spend_service._budget_transaction() as conn:
+            conn.execute("UPDATE x402_batch_deposits SET payload=?,state='signed',updated_at=? WHERE id=?",
+                         (payment_operations.seal(payload), spend_service._now(), deposit_id))
+    with spend_service._budget_transaction() as conn:
+        conn.execute("UPDATE x402_batch_deposits SET state='submitted',updated_at=? WHERE id=?",
+                     (spend_service._now(), deposit_id))
+    proof = base64.b64encode(json.dumps(payload, separators=(',', ':')).encode()).decode()
+    code, result = request('POST', 'channel-deposit', headers={'PAYMENT-SIGNATURE': proof,
+        'X-Payment-Operation-Id': deposit_id, 'X-Payment-Recovery-Token': record['recoveryToken']})
+    if code == 200 and result.get('state') == 'complete':
+        return _funding_receipt(deposit_id, row, record, network, result.get('receipt'))
+    if code in {202, 409}:
+        return {'depositId': deposit_id, 'state': 'submitted'}
+    raise ChannelUnavailable('Funding outcome is unresolved. Recover the original operation; no replacement was created.')
 
 
 def submit_deposit(deposit_id):
@@ -288,14 +773,16 @@ def submit_deposit(deposit_id):
             raise ValidationError('Unknown escrow deposit.')
         row = dict(row)
     record = payment_operations.unseal(row['request'])
+    if record.get('fundingMode') == 'first_paid_tool':
+        return observe_deposit(deposit_id)
+    if record.get('fundingMode') == STANDALONE_FUNDING:
+        return _submit_standalone_deposit(deposit_id, row, record, wallet, network)
     args = record['approval']['arguments']
     if args['wallet_address'].lower() != wallet.lower() or args['domain']['chainId'] != int(network.split(':')[1]):
         raise ChannelUnavailable('Select the original wallet and network to recover this deposit.')
-    if row['state'] == 'expired':
-        return {'depositId': deposit_id, 'state': 'expired'}
-    if row['state'] == 'confirmed':
-        return {'depositId': deposit_id, 'state': 'confirmed'}
-    if row['state'] in {'submitted', 'review'}:
+    if row['state'] in {'expired', 'cancelled'}:
+        return {'depositId': deposit_id, 'state': row['state']}
+    if row['state'] in {'submitted', 'review', 'confirmed'}:
         code, recovered = request('GET', 'operation-status', params={'operation_id': deposit_id},
                                   headers={'X-Payment-Recovery-Token': record['recoveryToken']})
         if code == 200 and recovered.get('state') == 'complete':
@@ -306,6 +793,8 @@ def submit_deposit(deposit_id):
             with spend_service._budget_transaction() as conn:
                 conn.execute("UPDATE x402_batch_deposits SET state='confirmed',updated_at=? WHERE id=?", (spend_service._now(), deposit_id))
             return {'depositId': deposit_id, 'state': 'confirmed', 'transaction': transaction}
+        if row['state'] == 'confirmed':
+            raise ChannelUnavailable('Confirmed deposit receipt is temporarily unavailable. Recover the original operation; do not deposit again.')
         if args['message']['validBefore'] <= int(time.time()):
             with spend_service._budget_transaction() as conn:
                 conn.execute("UPDATE x402_batch_deposits SET state='review',updated_at=? WHERE id=?", (spend_service._now(), deposit_id))
@@ -414,7 +903,8 @@ def prepare_refund(channel_id):
     unused = amount(current['availableAmount'])
     if unused <= 0:
         raise ChannelUnavailable('No unused escrow funds are available.')
-    terms, config, expected_key = _deposit_terms(wallet, network, 'channel-refund')
+    refund_salt = current['channelConfig']['salt']
+    terms, config, expected_key = _deposit_terms(wallet, network, 'channel-refund', channel_salt=refund_salt)
     if expected_key != key:
         raise ChannelUnavailable('Refund terms do not match the existing channel.')
     cumulative = amount(current['chargedCumulativeAmount'])
@@ -427,7 +917,7 @@ def prepare_refund(channel_id):
         row = conn.execute('SELECT pending_operation,context FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if not row or row['pending_operation'] or payment_operations.unseal(row['context'])['chargedCumulativeAmount'] != str(cumulative):
             raise ChannelUnavailable('Channel changed while preparing refund; recover or refresh first.')
-        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired')", (key,)).fetchone():
+        if conn.execute("SELECT 1 FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone():
             raise ChannelUnavailable('Resolve the pending deposit before requesting unused funds.')
         conn.execute('INSERT INTO x402_batch_refunds(id,channel_id,request,state,updated_at) VALUES(?,?,?,?,?)',
                      (identifier, key, payment_operations.seal(record), 'prepared', spend_service._now()))
@@ -519,6 +1009,8 @@ def expire_deposit(deposit_id):
     """Release funding admission only when finalized chain proves nonce unusable."""
     from eth_abi import encode
     with spend_service._budget_transaction() as conn:
+        if conn.execute('SELECT 1 FROM x402_batch_included_funding WHERE deposit_id=?', (deposit_id,)).fetchone():
+            raise ChannelUnavailable('Previously included funding requires reconciliation; its charges and holds cannot expire automatically.')
         row = conn.execute('SELECT d.*,c.network FROM x402_batch_deposits d JOIN x402_batch_channels c '
                            'ON c.channel_id=d.channel_id WHERE d.id=?', (deposit_id,)).fetchone()
     if row is None:
@@ -528,7 +1020,7 @@ def expire_deposit(deposit_id):
     wallet, network = get_payer_wallet(), get_network()
     if wallet.lower() != args['wallet_address'].lower() or network != row['network']:
         raise ChannelUnavailable('Select the original deposit wallet and network.')
-    if row['state'] in {'confirmed', 'expired'}:
+    if row['state'] in {'confirmed', 'expired', 'cancelled'}:
         return {'depositId': deposit_id, 'state': row['state']}
     urls = configured_urls()
     if network not in urls:

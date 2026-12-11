@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-read"
+description = "Public wallet status, checked selection, private dialog launch, and exact setup decisions through the existing human custody authority. No secrets or arbitrary RPC."
+commands.allow = ["wallet_manage", "wallet_action", "wallet_setup", "desktop_mode", "read_snapshot", "refresh_balances", "open_protected_ui"]

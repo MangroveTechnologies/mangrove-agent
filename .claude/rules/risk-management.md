@@ -125,28 +125,39 @@ incident — it is a bill. Never describe it as a breach, a trip, or a halt.
 
 ### When the budget runs out
 
-This is the one thing to get right. **The user's consent is the control; the
-tool only records it.**
+Chat may propose a spending change, but independent human approval is required.
 
-1. Call **`x402_spend_status`** and show them where the money went — the
-   total, and what the biggest line items were.
-2. Tell them what is still left to do and roughly what it will cost.
-3. **Ask.** "That is the $25 budget gone, mostly the three sweeps. Want me to
-   authorize $50 and carry on?"
-4. Only after they say yes, call **`x402_spend_reset`** with `confirm=true`
-   and the `cap_usd` *they* chose. It refuses without `confirm`.
+1. Call **`x402_spend_status`** and show the ledger and remaining allowance.
+2. Explain the work remaining and its estimated cost.
+3. Use **`x402_spending_limit_request`** with a stable UUID and the user's chosen
+   exact total USDC allowance string. This is a lifetime total including previous
+   spending, not a fresh period or escrow deposit. Reuse the UUID after an
+   uncertain outcome.
+4. The human reviews the exact terms in the independent protected approval
+   screen. Chat messages and `confirm=true` cannot approve. The general agent must
+   not launch privileged commands or collect approval-window contents.
+5. Use **`x402_spending_limit_status`** to inspect synchronization. An approved
+   request waiting for MangroveAI acknowledgment is not active. The acknowledged
+   policy is mirrored into the local budget without clearing its usage or history.
 
-Never call `x402_spend_reset` to get past your own refused payment. If there
-is no human in the loop — a scheduler tick, an autonomous run — the correct
-behaviour is to stop and leave it stopped until someone is asked. That is
-precisely the case the budget exists for.
+`x402_spend_reset` and the HTTP reset route are retired. Never reset a reporting
+budget or alter configuration to bypass custody. Without human approval, stop
+paid work when the allowance is insufficient. Escrow funding remains a separate
+exact deposit approval; a higher spending limit does not transfer funds.
 
-Outside a conversation the same thing is reachable at
-`GET /api/v1/agent/x402/spend[/payments]` and
-`POST /api/v1/agent/x402/spend/reset`, and `/status` carries an `x402_spend`
-block beside `portfolio_risk`. Paper trading, local tools and anything reached
-with an API key are unaffected — the budget only governs outbound x402
-payments.
+Escrow allocates capacity within that total; it is not extra spending permission.
+For a 10-USDC allowance, depositing 6 leaves 4 unallocated. After verified tool
+charges of 2, 4 remains allocated to escrow and 4 remains unallocated. Never add
+the deposit and the charges twice. Pending tools occupy their existing escrow
+allocation; pending deposits and uncertain authorizations retain their holds.
+Custody enforces this shared allocation while preserving its independent gross
+deposit and signing-exposure limits. Show actual billed charges only from verified
+accounting, separately from authorized exposure. A refund promise, wall-clock
+expiry or missing transaction is not evidence that capacity is available again.
+
+REST equivalents are `GET /api/v1/agent/x402/spend[/payments]` and
+`GET`/`POST /api/v1/agent/x402/spend/approvals`. Paper trading, local tools and
+API-key access remain outside the outbound x402 spending budget.
 
 ## Rules for you
 

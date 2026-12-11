@@ -7,6 +7,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from src.custody.refusal_errors import PolicyRefused, public_code
+
 
 def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -26,7 +28,7 @@ class Policy:
     """The agent cannot raise these bounds or reset this ledger via RPC."""
 
     def __init__(self, settings: dict, state_dir: Path):
-        self.settings = settings
+        self._base_settings = settings
         # The daemon reads requests in worker threads and serializes every
         # ledger use behind one dispatch lock, so the connection crosses threads.
         self.db = sqlite3.connect(state_dir / "policy.db", check_same_thread=False)
@@ -46,11 +48,32 @@ class Policy:
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL, operation TEXT NOT NULL,
                 digest TEXT NOT NULL, outcome TEXT NOT NULL, policy_digest TEXT NOT NULL);
         """)
+        if 'reason_code' not in {row[1] for row in self.db.execute('PRAGMA table_info(audit)')}:
+            self.db.execute('ALTER TABLE audit ADD COLUMN reason_code TEXT')
         self.db.commit()
+        from src.custody.spending_approvals import initialize
+        initialize(self.db)
+        from src.custody.allocation import initialize as initialize_allocation
+        initialize_allocation(self.db)
+        from src.custody.allocation import Allocation
+        Allocation(self).adopt_existing()
+        from src.custody.allocation_scope import initialize as initialize_scope
+        with self.db:
+            initialize_scope(self.db)
 
-    def _record(self, operation, request_digest, outcome):
-        self.db.execute("INSERT INTO audit(at,operation,digest,outcome,policy_digest) VALUES(?,?,?,?,?)",
-                        (int(time.time()), operation, request_digest, outcome, digest(self.settings)))
+    @property
+    def approval_base_settings(self):
+        from src.custody.wallet_enrollment import settings
+        return settings(self)
+
+    @property
+    def settings(self):
+        from src.custody.spending_approvals import effective_settings
+        return effective_settings(self)
+
+    def _record(self, operation, request_digest, outcome, reason_code=None):
+        self.db.execute("INSERT INTO audit(at,operation,digest,outcome,policy_digest,reason_code) VALUES(?,?,?,?,?,?)",
+                        (int(time.time()), operation, request_digest, outcome, digest(self.settings), public_code(reason_code)))
 
     def _add_usage(self, scope: str, delta: int):
         row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
@@ -58,6 +81,35 @@ class Policy:
         self.db.execute("INSERT INTO usage VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET amount=excluded.amount",
                         (scope, str(total)))
         return total
+
+    def _budget_usage(self, scope: str) -> int:
+        if scope in {'x402', 'x402_deposits'} and 'enrollment_revision' in self.approval_base_settings:
+            from src.custody.allocation_scope import budget_usage, selected
+            return budget_usage(self, scope, selected(self))
+        return self._global_budget_usage(scope)
+
+    def _global_budget_usage(self, scope: str) -> int:
+        """Retain gross history; exclude only custody-proven unused expiries.
+
+        Completed deposits and uncertain signatures still consume the ceiling.
+        The unique replay slot prevents repeated recovery from adding credit.
+        """
+        row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
+        gross = int(row[0]) if row else 0
+        if scope != 'x402_deposits':
+            return gross
+        credit = 0
+        for amount, released, reserved in self.db.execute(
+                "SELECT d.amount,s.released,s.reserved FROM allowance_deposits d "
+                "JOIN slot_claims s ON s.replay_key=d.replay_key "
+                "WHERE d.state='expired_unused' AND s.scope='x402_deposits'"):
+            amount, released, reserved = int(amount), int(released), int(reserved)
+            if not 0 <= released <= reserved <= amount:
+                raise ValueError('Expired deposit exposure conflicts with signing history')
+            credit += reserved
+        if credit > gross:
+            raise ValueError('Expired deposit credit exceeds signing history')
+        return gross - credit
 
     def _slot(self, replay_key: str) -> dict[str, tuple[int, int]]:
         rows = self.db.execute("SELECT scope, released, reserved FROM slot_claims WHERE replay_key=?", (replay_key,))
@@ -119,9 +171,8 @@ class Policy:
         for scope, amount, cap in claims:
             released, reserved = slot.get(scope, (0, 0))
             target = max(reserved, amount)
-            row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
-            if (int(row[0]) if row else 0) + target - reserved > cap:
-                raise ValueError("Custody policy budget exhausted")
+            if self._budget_usage(scope) + target - reserved > cap:
+                raise PolicyRefused("CUSTODY_BUDGET_EXHAUSTED", "Custody policy budget exhausted")
             self._add_usage(scope, target - reserved)
             self._set_slot(replay_key, scope, released, target)
             slot[scope] = (released, target)
@@ -194,7 +245,7 @@ class Policy:
                 or value <= 0 or value > integer(rule.get("max_payment_micro_usd", 0))
                 or message["validAfter"] > now or message["validBefore"] <= now
                 or message["validBefore"] - now > integer(rule.get("max_validity_seconds", 0))):
-            raise ValueError("Payment violates independent custody policy")
+            raise PolicyRefused("CUSTODY_PAYMENT_POLICY", "Payment violates independent custody policy")
         claims = [("x402", value, integer(rule.get("lifetime_micro_usd", 0)))]
         nonce = message["nonce"]
         if isinstance(nonce, str):
@@ -205,6 +256,9 @@ class Policy:
 
     def authorize(self, operation, args):
         """Validate against policy; return the replay key and its budget claims."""
+        if operation == 'sign_accounting_identity':
+            from src.custody.accounting_identity import authorize
+            return authorize(self, args)
         if operation == "sign":
             return self._swap(args)
         if operation == "sign_x402_authorization":
@@ -224,7 +278,7 @@ class Policy:
             if (origin not in self.settings.get("siwx_origins", [])
                     or args["chain"] not in self.settings.get("identity_chains", [])
                     or args["wallet_address"].lower() not in {wallet.lower() for wallet in self.settings.get("identity_wallets", [])}):
-                raise ValueError("Identity destination is not authorized by custody policy")
+                raise PolicyRefused("CUSTODY_IDENTITY_POLICY", "Identity destination is not authorized by custody policy")
             return "siwx:" + digest(args), []
         if operation == "sign_marketplace_proof":
             from src.services.wallet_manager import _validate_marketplace_proof
@@ -248,15 +302,15 @@ class Policy:
                 or config["receiver"].lower() != rule.get("receiver", "").lower()
                 or config["receiverAuthorizer"].lower() != rule.get("receiver_authorizer", "").lower()
                 or config["withdrawDelay"] != rule.get("withdraw_delay_seconds")):
-            raise ValueError("Batch channel is not independently authorized")
+            raise PolicyRefused("CUSTODY_CHANNEL_POLICY", "Batch channel is not independently authorized")
         if args["primary_type"] == "ReceiveWithAuthorization":
             request_digest = digest({"operation": "sign_batch_payment", "arguments": args})
             if amount > integer(rule.get("max_deposit_micro_usd", 0)):
-                raise ValueError("Escrow deposit exceeds independent policy")
+                raise PolicyRefused("CUSTODY_DEPOSIT_LIMIT", "Escrow deposit exceeds independent policy")
             if not replay:
                 approval = self.db.execute("SELECT created_at FROM approvals WHERE digest=?", (request_digest,)).fetchone()
                 if not approval or approval[0] < int(time.time()) - 600:
-                    raise ValueError("Escrow deposit requires an exact, recent human approval")
+                    raise PolicyRefused("CUSTODY_DEPOSIT_APPROVAL", "Escrow deposit requires an exact, recent human approval")
                 self.db.execute("DELETE FROM approvals WHERE digest=?", (request_digest,))
             from src.custody.batch import bytes32
             return f"batch-deposit:{config['payer'].lower()}:{chain}:" + bytes32(args['message']['nonce']), [("x402_deposits", amount,
@@ -268,7 +322,7 @@ class Policy:
         # stays counted by the slot's high-water mark and is never revoked here.
         if (amount - reserved > integer(rule.get("max_payment_micro_usd", 0))
                 or amount > integer(rule.get("max_channel_micro_usd", 0))):
-            raise ValueError("Batch voucher exceeds independent payment or channel policy")
+            raise PolicyRefused("CUSTODY_VOUCHER_LIMIT", "Batch voucher exceeds independent payment or channel policy")
         return slot, [("x402", amount, integer(rule.get("lifetime_micro_usd", 0)))]
 
     def _batch_withdrawal(self, args):
@@ -313,9 +367,14 @@ class Policy:
           released a signature is refused.
         """
         request_digest = digest({"operation": operation, "arguments": args})
-        policy_digest = digest(self.settings)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            policy_digest = digest(self.settings)
+            from src.custody.allocation import Allocation
+            allocation = Allocation(self)
+            allocation_key = None
+            if operation == "sign_batch_payment" and args["primary_type"] == "ReceiveWithAuthorization":
+                allocation.ensure_not_cancelled(args)
             # Exact retries return the protected stored signature and never sign
             # or reserve twice, whatever policy was active when it was signed.
             previous = self.db.execute("SELECT result, policy_digest FROM signatures WHERE digest=? AND result IS NOT NULL",
@@ -331,7 +390,7 @@ class Policy:
                     self._x402(args)
                 elif operation == "sign_batch_payment":
                     self._batch(args, replay=True)
-                elif operation == "sign_siwx_message":
+                elif operation in {"sign_siwx_message", "sign_accounting_identity"}:
                     self.authorize(operation, args)
                 elif operation == "sign_marketplace_proof":
                     from src.services.wallet_manager import _validate_marketplace_proof
@@ -339,21 +398,34 @@ class Policy:
                 self._record(operation, request_digest, "replayed")
                 self.db.commit()
                 return json.loads(previous[0])
+            if operation in {'sign_x402_authorization', 'sign_batch_payment'}:
+                from src.custody.wallet_selection import require_new_payment
+                require_new_payment(self, args['wallet_address'],
+                                    args.get('channel_config') if operation == 'sign_batch_payment' else None)
             replay_key, claims = self.authorize(operation, args)
+            if operation == 'sign_batch_payment':
+                from src.custody.allocation_scope import bind_channel
+                from src.custody.batch import validate
+                channel, config, _amount, chain = validate(**args)
+                bind_channel(self.db, channel, config, chain)
             self._release_unsigned(replay_key)
             other = self.db.execute("SELECT 1 FROM signatures WHERE replay_key=? AND digest<>? AND result IS NOT NULL",
                                     (replay_key, request_digest)).fetchone()
             if other and not replay_key.startswith(("tx:", "batch-voucher:", "batch-deposit:")):
-                raise ValueError("A different request already used this signing nonce")
+                raise PolicyRefused("CUSTODY_NONCE_CONFLICT", "A different request already used this signing nonce")
+            allocation_key = allocation.before_sign(operation, args)
             self._reserve(replay_key, claims)
+            if operation in {"sign_x402_authorization", "sign_batch_payment"}:
+                allocation.require_capacity()
             self.db.execute("INSERT INTO signatures(replay_key,digest,policy_digest,result) VALUES(?,?,?,NULL)",
                             (replay_key, request_digest, policy_digest))
             self._record(operation, request_digest, "replacement_reserved" if other else "reserved")
             # Commit BEFORE signing: a crash after signing must not release budget.
             self.db.commit()
-        except Exception:
+        except Exception as error:
             self.db.rollback()
-            self._record(operation, request_digest, "refused")
+            self._record(operation, request_digest, "refused",
+                         error.code if isinstance(error, PolicyRefused) else "CUSTODY_REQUEST_REFUSED")
             self.db.commit()
             raise
         try:
@@ -368,6 +440,7 @@ class Policy:
         self.db.execute("UPDATE signatures SET result=? WHERE replay_key=? AND digest=?",
                         (canonical(result), replay_key, request_digest))
         self._confirm_released(replay_key, claims)
+        allocation.signed(allocation_key)
         self._record(operation, request_digest, "signed")
         self.db.commit()
         return result

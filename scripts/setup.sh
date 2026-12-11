@@ -59,6 +59,7 @@ AUTH_MODE=""
 OAUTH_ACTION=""
 OAUTH_ARGS=()
 WALLET_ACTION=""
+WALLET_SETUP="no"
 ESCROW_ACTION=""
 ESCROW_DEPOSIT_ID=""
 ESCROW_CHANNEL_ID=""
@@ -67,6 +68,7 @@ ROBINHOOD_ACTION=""
 CONFIG_ARGS=(--url "$BASE_URL")
 MARKETS_URL_DEFAULT="https://mangrovemarkets-pcqgpciucq-uc.a.run.app"
 MARKETS_URL_ARG=""
+LOCAL_BACKEND="no"
 
 GREEN="\033[32m"; RED="\033[31m"; YELLOW="\033[33m"; DIM="\033[2m"; CLR="\033[0m"
 step() { printf "${YELLOW}==>${CLR} %s\n" "$1"; }
@@ -105,12 +107,15 @@ Options:
                         .claude/.onboarded marker before Claude Code launches.
                         Replay it later by asking or 'rm .claude/.onboarded'.
   --auth MODE           api-key, oauth or x402. Existing mode is preserved by default.
+  --local-backend       Developer opt-in: use MangroveAI at http://127.0.0.1:5013.
   --oauth ACTION        login, status or disconnect. Login runs within setup.
   --oauth-scope SCOPE   Request a specific permission with browser approval (repeatable).
   --api-key-stdin       Read upstream key from stdin (use a private pipe).
                         Interactive users should use --auth api-key instead.
   --wallet ACTION       Run an explicit user-requested create/import/list/select
                         action, then exit. Interactive setup includes a guided wallet flow.
+  --wallet-setup        With --yes, open the interactive wallet wizard after local
+                        startup. Each wallet action still requires confirmation.
   --escrow ACTION       status, prepare, top-up, submit, expire, withdraw, or escape-prepare (human-only withdrawal).
   --channel-id ID       Saved channel for --escrow withdraw or escape-prepare.
   --withdraw-action A   initiate (default) or finalize after the channel delay.
@@ -130,6 +135,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --docker) MODE="docker"; shift ;;
+    --local-backend) LOCAL_BACKEND="yes"; shift ;;
     --foreground) FOREGROUND="yes"; shift ;;
     --no-mcp) DO_MCP="no"; shift ;;
     --no-verify) DO_VERIFY="no"; shift ;;
@@ -142,6 +148,7 @@ while [ $# -gt 0 ]; do
       case "$2" in strategies:read|strategies:write|strategies:archive|strategies:evaluate|backtests:read|backtests:run|sweeps:read|sweeps:run|signals:read|signals:evaluate|positions:read|data:read|offline_access) ;; *) fail "Unsupported OAuth scope" ;; esac
       OAUTH_ARGS+=(--scope "$2"); shift 2 ;;
     --wallet) [ $# -ge 2 ] || fail "--wallet needs create/import/list/select"; WALLET_ACTION="$2"; shift 2 ;;
+    --wallet-setup) WALLET_SETUP="yes"; shift ;;
     --escrow) [ $# -ge 2 ] || fail "--escrow needs status/prepare/top-up/submit/expire/withdraw/escape-prepare"; ESCROW_ACTION="$2"; shift 2 ;;
     --channel-id) [ $# -ge 2 ] || fail "--channel-id needs an existing channel ID"; ESCROW_CHANNEL_ID="$2"; shift 2 ;;
     --withdraw-action) [ $# -ge 2 ] || fail "--withdraw-action needs initiate/finalize"; ESCROW_WITHDRAW_ACTION="$2"; shift 2 ;;
@@ -155,6 +162,11 @@ while [ $# -gt 0 ]; do
 done
 
 # -- 0. validate before changing configuration or state -----------------------
+if [ "$WALLET_SETUP" = yes ]; then
+  [ "$ASSUME_YES" = yes ] && [ "$AUTH_MODE" = x402 ] && [ -t 0 ] \
+    && [ -z "$WALLET_ACTION$ESCROW_ACTION$OAUTH_ACTION$ROBINHOOD_ACTION$API_KEY_STDIN" ] \
+    || fail "--wallet-setup requires --yes --auth x402 in an interactive terminal, without other wallet or sign-in actions."
+fi
 case "$ESCROW_ACTION" in ""|status|prepare|top-up|submit|escape-prepare|withdraw|expire) ;; *) fail "--escrow must be status/prepare/top-up/submit/expire/withdraw/escape-prepare" ;; esac
 if [ -n "$ESCROW_ACTION" ]; then
   [ -z "$AUTH_MODE$API_KEY_STDIN$MARKETS_URL_ARG$WALLET_ACTION$OAUTH_ACTION$ROBINHOOD_ACTION" ] \
@@ -253,12 +265,13 @@ fi
 # Decorative only: printed for terminals, and never allowed to fail setup.
 if [ -t 1 ]; then "$PY" "$SUPPORT" banner || true; fi
 
-# Serialize all setup/configuration actions. Never steal a potentially live lock.
+# Serialize setup; recover dead owners or a verified orphaned desktop waiter.
 mkdir -p agent-data
 chmod 700 agent-data
 LOCK_DIR="agent-data/.setup.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  fail "Another setup is active, or a previous run was interrupted. Check agent-data/.setup.lock/pid; remove the lock directory only after confirming no setup is running."
+  "$PY" "$SCRIPT_DIR/setup_lock.py" || fail "Setup could not safely resume."
+  mkdir "$LOCK_DIR" 2>/dev/null || fail "Another setup started first; use that session."
 fi
 printf '%s\n' "$$" > "$LOCK_DIR/pid"
 LOCK_OWNED=yes
@@ -286,12 +299,27 @@ step "1. Configure access"
 [ -z "$AUTH_MODE" ] || CONFIG_ARGS+=(--auth "$AUTH_MODE")
 [ "$ASSUME_YES" = "no" ] || CONFIG_ARGS+=(--yes)
 [ -z "$MARKETS_URL_ARG" ] || CONFIG_ARGS+=(--markets-url "$MARKETS_URL_ARG")
+[ "$LOCAL_BACKEND" = "no" ] || CONFIG_ARGS+=(--local-backend)
 if [ -n "$API_KEY_STDIN" ]; then
   "$PY" "$SUPPORT" configure "${CONFIG_ARGS[@]}" --api-key-stdin
 else
   "$PY" "$SUPPORT" configure "${CONFIG_ARGS[@]}"
 fi
-ok "config ready; existing wallets and spending records preserved"
+ok "Configuration saved"
+
+# The macOS handoff opens an independent human Terminal. This process never
+# invokes sudo, receives an administrator password, or copies wallet state.
+# Unattended/API-key/OAuth setup continues without provisioning custody.
+if [ "$MODE" = bare ] && [ "$ASSUME_YES" = no ] && [ -t 0 ]; then
+  CUSTODY_HANDOFF=0
+  "$PY" -I "$SCRIPT_DIR/custody_bootstrap.py" offer || CUSTODY_HANDOFF=$?
+  case "$CUSTODY_HANDOFF" in
+    0) ;;
+    20) exit 0 ;;
+    130) exit 130 ;;
+    *) fail "Custody setup could not continue. Existing state was preserved." ;;
+  esac
+fi
 
 # -- 2. agent-data directory -------------------------------------------------
 
@@ -464,9 +492,11 @@ RUNTIME_APPLIED=yes
 apply_runtime
 
 # The parent owns the setup lock throughout wallet onboarding and application.
+# Supported native custody uses the independent approval window; onboarding
+# resumes its public plan and escrow-setup skips duplicate terminal prompts.
 # Do not recursively invoke setup.sh: that would conflict with this lock.
 ONBOARD_ARGS=(onboard)
-[ "$ASSUME_YES" = "no" ] || ONBOARD_ARGS+=(--yes)
+if [ "$ASSUME_YES" = yes ] && [ "$WALLET_SETUP" = no ]; then ONBOARD_ARGS+=(--yes); fi
 BEFORE_WALLET_CONFIG="$("$PY" "$SUPPORT" fingerprint)"
 "$PY" "$SUPPORT" "${ONBOARD_ARGS[@]}"
 if [ "$BEFORE_WALLET_CONFIG" != "$("$PY" "$SUPPORT" fingerprint)" ]; then

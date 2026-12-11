@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import importlib.util
 import json
 import os
 import pwd
@@ -16,6 +17,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
 
@@ -51,7 +54,7 @@ def service_definition(command, custody_user, custody_gid, state, socket_dir, pl
             "ExecStart=" + shlex.join(command), "Environment=PATH=/usr/bin:/bin", "UnsetEnvironment=PYTHONPATH PYTHONHOME LD_PRELOAD LD_LIBRARY_PATH",
             "NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "PrivateTmp=yes",
             "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes", "RestrictSUIDSGID=yes",
-            "RestrictAddressFamilies=AF_UNIX", "UMask=0077", "ReadWritePaths=" + shlex.join([str(state), str(socket_dir)]),
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "UMask=0077", "ReadWritePaths=" + shlex.join([str(state), str(socket_dir)]),
             *(["RuntimeDirectory=" + socket_dir.name, "RuntimeDirectoryMode=0755"] if socket_dir.parent == Path("/run") else []),
             "Restart=on-failure", "RestartSec=3", "", "[Install]", "WantedBy=multi-user.target", ""])
         return "mangrove-custody.service", service.encode()
@@ -84,6 +87,16 @@ def install(args):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
     from src.custody.transport import check_no_extended_acl
     custody, agent = pwd.getpwnam(args.custody_user), pwd.getpwnam(args.agent_user)
+    human_name = getattr(args, 'human_user', None)
+    human = pwd.getpwnam(human_name) if human_name else None
+    if human and (human.pw_uid <= 0 or human.pw_uid in {agent.pw_uid, custody.pw_uid}):
+        raise ValueError('The enrolled human desktop identity must differ from agent, custody and root')
+    receipt_key = getattr(args, 'approval_receipt_public_key', '') or ''
+    if receipt_key and not re.fullmatch(r'[0-9a-fA-F]{64}', receipt_key):
+        raise ValueError('Invalid server approval public key')
+    revision = getattr(args, 'source_revision', '') or ''
+    if revision and not re.fullmatch(r'[0-9a-f]{40,64}', revision):
+        raise ValueError('Invalid reviewed source revision')
     os.umask(0o022)
     if custody.pw_uid == agent.pw_uid or min(custody.pw_uid, agent.pw_uid) <= 0:
         raise ValueError("Custody and agent must be distinct non-root OS users")
@@ -106,6 +119,11 @@ def install(args):
             if parent.exists():
                 check_no_extended_acl(parent)
     source = Path(__file__).resolve().parent.parent
+    if sys.platform == 'darwin' and human:
+        spec = importlib.util.spec_from_file_location('wallet_release', source / 'scripts/wallet_release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        release.validate_source(source)
     destination.mkdir(mode=0o755, parents=True)
     for directory in ("server", "scripts"):
         shutil.copytree(source / directory, destination / directory,
@@ -119,6 +137,11 @@ def install(args):
     # no source build can fetch unhashed build dependencies.
     subprocess.run([str(python), "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:",
                     "-r", str(destination / "server/requirements-custody.lock")], check=True)
+    # Exercise the actual locked runtime, not the developer's broader venv.
+    subprocess.run([str(python), '-I', '-c',
+                    'import sys; sys.path.insert(0,sys.argv[1]); '
+                    'from src.custody.runtime_check import check_identity_encoding; check_identity_encoding()',
+                    str(destination / 'server')], check=True)
     for path in destination.rglob("*"):
         if not path.is_symlink():
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
@@ -134,6 +157,15 @@ def install(args):
     policy = {"custody_uid": custody.pw_uid, "agent_uid": agent.pw_uid,
               "state_dir": str(state), "socket_path": str(socket_dir / "agent.sock"),
               "policy": {"swap_rules": [], "x402": {}, "siwx_origins": [], "identity_chains": [], "identity_wallets": []}}
+    if human:
+        policy.update(human_uid=human.pw_uid, human_socket_path=str(socket_dir / 'human.sock'))
+        policy['policy']['audit_enabled'] = True
+        policy['installation_consent'] = {'id': str(uuid.uuid4()), 'at': int(time.time()),
+                                          'platform': sys.platform, 'consent_version': 1}
+        if revision:
+            policy['installation_consent']['source_revision'] = revision
+    if receipt_key:
+        policy['policy']['approval_receipt_public_key'] = receipt_key.lower()
     policy_path = config_home / "policy.json"
     policy_path.write_text(json.dumps(policy, indent=2) + "\n")
     command = [str(python), "-I", str(destination / "scripts/custody-service.py"), "daemon", "--config", str(policy_path)]
@@ -150,6 +182,9 @@ def argument_parser(platform=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--custody-user", required=True)
     parser.add_argument("--agent-user", required=True)
+    parser.add_argument('--human-user', help='Explicitly enroll a separate human desktop identity for native approvals')
+    parser.add_argument('--approval-receipt-public-key', default='', help='Independently verified Ed25519 server public key (hex)')
+    parser.add_argument('--source-revision', default='', help='Reviewed source revision for the installation audit')
     mac = (platform or sys.platform) == "darwin"
     parser.add_argument("--destination", default="/Library/MangroveCustody/app" if mac else "/opt/mangrove-custody")
     parser.add_argument("--config-home", default="/Library/MangroveCustody/configuration" if mac else "/etc/mangrove-custody")

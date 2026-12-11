@@ -42,6 +42,11 @@ def submit_deposit(deposit_id: UUID):
     return batch_payment_service.submit_deposit(str(deposit_id))
 
 
+@router.get('/deposit/{deposit_id}/approval')
+def deposit_approval_status(deposit_id: UUID):
+    return batch_payment_service.deposit_approval_status(str(deposit_id))
+
+
 class PrepareWithdrawal(BaseModel):
     channel_id: str
     action: str

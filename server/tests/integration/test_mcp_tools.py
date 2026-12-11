@@ -123,7 +123,7 @@ async def test_local_strategy_tools_are_not_discoverable_or_callable(mcp_server,
 
 
 
-# -- x402 spend budget: the top-up is a conversation, not a terminal trip ----
+# -- x402 spend budget: chat cannot grant human authority ----
 
 
 @pytest.mark.asyncio
@@ -153,26 +153,13 @@ async def test_spend_status_returns_budget_and_ledger(mcp_server):
 
 
 @pytest.mark.asyncio
-async def test_spend_reset_refuses_without_confirmation(mcp_server):
-    """The agent must not be able to unblock its own payment reflexively.
-    confirm=true is the assertion that a human said yes."""
-    result = await _call(mcp_server, "x402_spend_reset", {"api_key": "test-key-1"})
-    assert result["error"] is True
-    assert result["code"] == "CONFIRMATION_REQUIRED"
-
-
-@pytest.mark.asyncio
-async def test_spend_reset_authorizes_a_new_budget(mcp_server):
-    """The whole point of the branch change: 'yes, make it $50' in-conversation."""
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_spend_reset_never_authorizes_a_new_budget(mcp_server, confirm):
     from src.services import spend_service
 
-    budget = spend_service.get_status()["cap_usd"]
-    spend_service.reserve(value=int(budget * 1_000_000), wallet_address="0xPayer")
-    assert spend_service.get_status()["exhausted"] is True
-
+    spend_service.reserve(value=250_000, wallet_address="0xPayer")
+    before = spend_service.get_status()
     result = await _call(mcp_server, "x402_spend_reset",
-                         {"confirm": True, "cap_usd": 50, "api_key": "test-key-1"})
-    assert result["exhausted"] is False
-    assert result["cap_usd"] == 50.0
-    assert result["cap_source"] == "authorized"  # reset returns the budget directly
-    assert spend_service.check_before_payment()["allowed"] is True
+                         {"confirm": confirm, "cap_usd": 50, "api_key": "test-key-1"})
+    assert result["code"] == "INDEPENDENT_APPROVAL_REQUIRED"
+    assert spend_service.get_status() == before

@@ -219,7 +219,7 @@ def _register_discovery(server: FastMCP) -> None:
 
 def _register_wallet(server: FastMCP) -> None:
     @server.tool(
-        title="Create local wallet",
+        title="Retired agent wallet creation",
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )
     async def create_wallet(
@@ -227,11 +227,11 @@ def _register_wallet(server: FastMCP) -> None:
         chain_id: int | None = 8453, label: str | None = None,
         api_key: str = "",
     ) -> str:
-        """Create a wallet in the isolated custody service.
+        """Retired compatibility tool: agents cannot create wallets.
 
-        Returns public metadata and human-admin backup instructions. No usable
-        export token or plaintext is returned. A human administrator must save
-        and confirm its backup outside the agent's execution identity.
+        The human separately approves creation in the protected custody approval
+        screen, then confirms backup there. Refresh list_wallets afterward to
+        select the public address. Installation grants no wallet or spending consent.
         """
         if not _require(api_key):
             return _auth_error()
@@ -245,8 +245,9 @@ def _register_wallet(server: FastMCP) -> None:
     register_tool(ToolEntry(
         name="create_wallet",
         description=(
-            "Create an isolated-custody wallet. Returns public metadata and human "
-            "administrator backup instructions; no export capability. Supports EVM and XRPL."
+            "Retired compatibility tool. The human creates a wallet in the protected "
+            "custody approval screen, separately confirms backup, then refreshes list_wallets. "
+            "Agent calls cannot create keys or approve spending."
         ),
         access="auth",
         parameters=[
@@ -555,15 +556,7 @@ def _run_bounded(fn, timeout_s: float) -> Any:
 
 
 def _register_x402_spend(server: FastMCP) -> None:
-    """The budget the agent pays MangroveAI out of, and the top-up.
-
-    These are MCP tools and not just REST routes for a specific reason. The
-    budget does not refill itself -- a human has to authorize more -- and if
-    the only way to give that consent were a terminal, the control would fire
-    hardest exactly where the risk it guards against does not exist: in a
-    live conversation, with the user right there. A cron tick at 3am still
-    finds nobody to ask and stays stopped, which is the case that matters.
-    """
+    """Budget reporting and proposals; independent custody owns human approval."""
 
     @server.tool(
         title="Read x402 spending budget and ledger",
@@ -614,52 +607,100 @@ def _register_x402_spend(server: FastMCP) -> None:
     ))
 
     @server.tool(
-        title="Authorize a new x402 budget period",
-        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+        title="Retired x402 budget reset",
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     )
     async def x402_spend_reset(
         confirm: bool = False, cap_usd: float | None = None, api_key: str = "",
     ) -> str:
-        """Authorize a fresh x402 budget after the user has agreed to it.
-
-        THE USER'S CONSENT IS THE CONTROL — this tool records it, it does not
-        substitute for it. Never call it to get past your own refused
-        payment. The sequence is: show them `x402_spend_status`, tell them
-        what is left to do and roughly what it will cost, ask, and call this
-        only once they have said yes.
-
-        `cap_usd` is the budget THEY chose; omit it to start the same size
-        again. Past payments stay on the ledger under their old period.
-        """
+        """Retired: chat confirmation cannot authorize or reset wallet spending."""
         if not _require(api_key):
             return _auth_error()
-        if not confirm:
-            return _err(
-                "CONFIRMATION_REQUIRED",
-                "Authorizing more x402 spending needs the user's explicit agreement.",
-                "Show the user x402_spend_status, ask whether to continue and at "
-                "what budget, then call again with confirm=true.",
-            )
-        try:
-            from src.api.routes.x402_spend import SpendResetRequest
-            from src.api.routes.x402_spend import reset_spend_cap as route
-            return json.dumps(await route(SpendResetRequest(cap_usd=cap_usd)))
-        except (AgentError, AIAPIError, MarketsAPIError, HTTPStatusError) as e:
-            return _handle_agent_error(e)
+        return _err(
+            "INDEPENDENT_APPROVAL_REQUIRED",
+            "Chat cannot approve or reset wallet spending.",
+            "Use x402_spending_limit_request, then review in the protected human approval screen.",
+            status=410,
+        )
 
     register_tool(ToolEntry(
         name="x402_spend_reset",
-        description=(
-            "Start a fresh x402 budget period after the USER has agreed to "
-            "it. Requires confirm=true. Optional cap_usd sets the budget they "
-            "authorized. Never call this to unblock your own payment."
-        ),
+        description="Retired. Always refuses; use an independent human spending-limit approval.",
         access="auth",
         parameters=[
             ToolParam(name="confirm", type="boolean", required=False,
-                      description="Must be true. Asserts the user agreed to spend more."),
+                      description="Deprecated; cannot authorize spending."),
             ToolParam(name="cap_usd", type="number", required=False,
-                      description="Budget in dollars the user chose. Omit to keep the current size."),
+                      description="Deprecated; cannot change a budget."),
+            _APIKEY,
+        ],
+    ))
+
+    @server.tool(
+        title="Request independent spending-limit approval",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
+    async def x402_spending_limit_request(
+        approval_id: str, total_limit_usdc: str, api_key: str = "",
+    ) -> str:
+        """Propose a total lifetime USDC allowance; this does not approve it.
+
+        Reuse the UUID after an uncertain response. Show spending history first.
+        Human review happens in the protected screen, independently of chat.
+        Existing usage remains counted; wallet setup and escrow deposits are separate.
+        """
+        if not _require(api_key):
+            return _auth_error()
+        from pydantic import ValidationError as RequestValidationError
+
+        from src.api.routes.x402_spend import SpendingLimitRequest
+        from src.services import spending_approval_service
+        try:
+            body = SpendingLimitRequest(approval_id=approval_id, total_limit_usdc=total_limit_usdc)
+            return json.dumps(spending_approval_service.propose(body.approval_id, body.total_limit_usdc))
+        except RequestValidationError:
+            return _err("VALIDATION_ERROR", "Provide a lowercase UUID and an exact USDC total string of at most 32 characters.")
+        except (AgentError, AIAPIError, MarketsAPIError, HTTPStatusError) as error:
+            return _handle_agent_error(error)
+
+    register_tool(ToolEntry(
+        name="x402_spending_limit_request",
+        description="Propose a total lifetime spending limit for independent human review; never approves or funds escrow.",
+        access="auth",
+        parameters=[
+            ToolParam(name="approval_id", type="string", required=True,
+                      description="Lowercase UUID; reuse this identity after an uncertain response."),
+            ToolParam(name="total_limit_usdc", type="string", required=True,
+                      description="Exact total USDC allowance, including previous usage; at most six decimal places."),
+            _APIKEY,
+        ],
+    ))
+
+    @server.tool(
+        title="Read spending approval and custody policy status",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
+    async def x402_spending_limit_status(approval_id: str | None = None, api_key: str = "") -> str:
+        """Read custody approval state and mirror acknowledged policy into the local budget.
+
+        Never treats chat consent or a pending request as approval. Does not reset
+        usage, approve a request, retry a receipt or authorize an escrow deposit.
+        """
+        if not _require(api_key):
+            return _auth_error()
+        from src.services import spending_approval_service
+        try:
+            return json.dumps(spending_approval_service.status(approval_id))
+        except (AgentError, AIAPIError, MarketsAPIError, HTTPStatusError) as error:
+            return _handle_agent_error(error)
+
+    register_tool(ToolEntry(
+        name="x402_spending_limit_status",
+        description="Read custody approval status and synchronize acknowledged allowance into the local budget without resetting usage.",
+        access="auth",
+        parameters=[
+            ToolParam(name="approval_id", type="string", required=False,
+                      description="Optional approval UUID to inspect alongside the current policy."),
             _APIKEY,
         ],
     ))

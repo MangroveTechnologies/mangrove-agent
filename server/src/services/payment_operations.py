@@ -41,7 +41,7 @@ def fingerprint(payer: str, network: str, method: str, resource: str, content: b
     return digest.hexdigest()
 
 
-def _recover_pending(digest: str, operation_id: str | None) -> None:
+def _recover_pending(digest: str, operation_id: str | None) -> str | None:
     from src.services import payment_reconciliation_worker as worker
 
     try:
@@ -54,6 +54,13 @@ def _recover_pending(digest: str, operation_id: str | None) -> None:
         if row is not None:
             from src.services.batch_payer import restore_prepared_proof
             restore_prepared_proof(row['id'])
+            with spend_service._budget_transaction() as conn:
+                batch = conn.execute('SELECT channel_id,prepared FROM x402_batch_authorizations WHERE operation_id=?',
+                                     (row['id'],)).fetchone()
+            if batch:
+                from src.services.batch_payer import recover_channel_operation
+                recover_channel_operation(batch['channel_id'], operation_id=row['id'])
+                return row['id']
             from src.services.x402_reconciliation import reconcile_unspendable
             for reservation_id in reservation_ids(row['id']):
                 result = reconcile_unspendable(reservation_id)
@@ -80,9 +87,10 @@ def begin(digest: str, operation_id: str | None = None) -> tuple[dict, bool]:
                 operation_id = link['next_id']
             else:
                 raise ValidationError('Payment recovery history limit reached.')
-    _recover_pending(digest, operation_id)
+    recovered_id = _recover_pending(digest, operation_id)
     with spend_service._budget_transaction() as conn:
-        row = conn.execute('SELECT * FROM x402_operations WHERE id = ?', (operation_id,)).fetchone() if operation_id else None
+        lookup_id = operation_id or recovered_id
+        row = conn.execute('SELECT * FROM x402_operations WHERE id = ?', (lookup_id,)).fetchone() if lookup_id else None
         for _ in range(64):
             link = conn.execute('SELECT next_id FROM x402_recovery_state WHERE operation_id=?', (row['id'],)).fetchone() if row else None
             if not link or not link['next_id']:
@@ -315,6 +323,16 @@ def tracked_payment(function):
                     raw = cached.get('mcp_result') or {'content': cached['body']}
                     cached['body'] = CallToolResult.model_validate(raw).content
                 return x402_payer.PaymentResult(**cached)
+            if operation['payment_headers']:
+                from src.services.batch_payer import funded_replay_ready
+                try:
+                    ready = await anyio.to_thread.run_sync(funded_replay_ready, oid)
+                except Exception:
+                    raise X402PaymentUncertain(operation_id=oid, reservation_ids=reservation_ids(oid)) from None
+                if not ready:
+                    return x402_payer.PaymentResult(status_code=202, body={'operation_id': oid, 'state': 'pending'},
+                        paid=False, network=network, payer=payer,
+                        payment_scheme='batch-settlement', payment_state='pending')
             if values.get('resource') and operation['payment_headers']:
                 recovery = unseal(operation['payment_headers'])
                 if recovery.get('transport') == 'mcp' and recovery.get('idempotency') == 'v1':

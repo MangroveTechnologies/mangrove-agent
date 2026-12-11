@@ -117,3 +117,47 @@ def test_handler_returns_error_response_body():
     r = client.get("/raise-sdk")
     assert r.status_code == 502
     assert r.json()["code"] == "SDK_ERROR"
+
+
+@pytest.mark.parametrize("state", ["unresolved", "settled", "released"])
+def test_uncertain_payment_never_invites_automatic_fresh_retry(state):
+    from src.shared.errors import X402PaymentUncertain
+    error = X402PaymentUncertain(operation_id="original-operation")
+    error.payment_state = state
+    result = error.to_dict()
+    assert result["retry_payment"] is False
+    assert "Do not automatically retry" in result["suggestion"]
+    assert "channel availability" in result["suggestion"]
+    assert "fresh call to the same tool" not in result["suggestion"]
+
+
+@pytest.mark.parametrize("code", [None, 'UNKNOWN_PRIVATE_CODE', 'DEPOSIT_REVIEW_NOT_FOUND'])
+def test_custody_refusal_survives_http_handler(code):
+    from src.custody.client import CustodyRefused
+    app = FastAPI()
+    app.add_exception_handler(AgentError, agent_error_handler)
+
+    @app.get('/refusal')
+    def refusal():
+        raise CustodyRefused('Custody refused this operation.', code=code)
+
+    response = TestClient(app).get('/refusal')
+    assert response.status_code == 500
+    expected = code if code == 'DEPOSIT_REVIEW_NOT_FOUND' else 'SIGNING_ERROR'
+    assert response.json()['code'] == expected
+    assert 'UNKNOWN_PRIVATE_CODE' not in response.text
+
+
+def test_public_payer_identity_does_not_require_payment_acknowledgment(monkeypatch):
+    from src.services import payment_identity, x402_payer
+    from src.custody import client
+    address = '0x' + '12' * 20
+    monkeypatch.setattr(payment_identity, 'get_payer_wallet', lambda: address)
+    monkeypatch.setattr(x402_payer, 'get_payer_wallet', lambda: address)
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    def refused(*args):
+        raise client.CustodyRefused('Selection is pending')
+    monkeypatch.setattr(client, 'call', refused)
+    assert payment_identity.configured_payer_address() == address
+    with pytest.raises(client.CustodyRefused):
+        x402_payer.resolve_payer_wallet()

@@ -6,12 +6,18 @@ import socket
 import stat
 from pathlib import Path
 
+from src.custody.refusal_errors import REASONS, diagnostic_id, public_code
+from src.custody.review_errors import public_review_code
 from src.custody.transport import check_ancestors, peer_uid, receive, send
 from src.shared.errors import SigningError
 
 
 class CustodyRefused(SigningError):
     """Authenticated custody response refusing to disclose a signature."""
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = public_review_code(code) or public_code(code) or SigningError.code
 
 
 def configured() -> bool:
@@ -34,15 +40,21 @@ def call(operation: str, arguments: dict):
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != expected_uid:
             raise ValueError
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(15)
+            timeout = 40 if operation == 'wallet_selection_wait' else 15
+            connection.settimeout(timeout)
             connection.connect(str(path))
             if peer_uid(connection) != expected_uid:
                 raise ValueError
             send(connection, {"operation": operation, "arguments": arguments})
-            result = receive(connection)
+            result = receive(connection, timeout_seconds=timeout)
     except (OSError, ValueError, TypeError):
         raise SigningError("The isolated custody service is unavailable or its OS identity could not be verified.") from None
     if result.get("ok") is not True:
         # The service returns a fixed public refusal, never arbitrary exception text.
-        raise CustodyRefused("The isolated custody service refused this operation. Review its protected policy and audit log in the administrator terminal.")
+        code = public_code(result.get('code'))
+        message = REASONS[code] if code else "The isolated custody service refused this operation. Review its protected policy and audit log in the administrator terminal."
+        identifier = diagnostic_id(result.get('diagnostic_id'))
+        if identifier:
+            message += " Diagnostic ID: " + identifier
+        raise CustodyRefused(message, code=result.get('code'))
     return result.get("result")

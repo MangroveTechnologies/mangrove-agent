@@ -108,21 +108,31 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        from src.services.guided_wallet_setup import start_background
         from src.services.scheduler_service import shutdown as scheduler_shutdown
         from src.services.scheduler_service import start as scheduler_start
         from src.shared.db.sqlite import init_db
 
         init_db()  # emits db.migrated log event; idempotent
+        from src.custody import client as custody_client
+        from src.custody import runtime as custody_runtime
+        if custody_client.configured() and not custody_runtime.active():
+            from src.shared.crypto.recovery_store import initialize
+            initialize()
         scheduler_start()  # emits scheduler.started; non-blocking BackgroundScheduler
+        guided_worker = None
         # FastMCP's session manager must be running for the /mcp endpoint to
         # handle requests. Without this, calls into /mcp raise
         # "RuntimeError: Task group is not initialized."
         try:
+            guided_worker = start_background()
             async with mcp_server.session_manager.run():
                 _log.info("app.startup", version=application.version, environment=str(app_config.ENVIRONMENT))
                 yield
                 _log.info("app.shutdown")
         finally:
+            if guided_worker is not None:
+                guided_worker.shutdown(wait=False)
             # Always, even when startup or the session manager raised: open MangroveAI
             # MCP sessions and their transport tasks must not outlive the app.
             from src.mcp.mangrove_proxy import close_sessions

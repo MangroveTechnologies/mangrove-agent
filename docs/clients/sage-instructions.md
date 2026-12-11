@@ -245,7 +245,7 @@ a new paid launch; preserve its original operation identity for recovery.
 
 ## SOURCE: .claude/rules/wallet-presentation.md
 
-<!-- sha256: 7445f96f28d4c6397c45146c7f7704965ecdbeb71f863951b470383e317cf81f -->
+<!-- sha256: dba7401b1f7f938a8fdf29db295c720b43b1e1640e230c8001993d50a6600737 -->
 
 # Wallet custody and presentation
 
@@ -265,8 +265,11 @@ access or write access to that enforcement. Loading this policy or starting a
 second same-user process does not create isolation. Unsupported or unconfigured
 custody refuses signing; paper and managed-service API-key access remain usable.
 
-Backup, secret import and backup confirmation run directly in an independent
-human administrator terminal under the custody UID. There is no agent RPC for
+Wallet creation, secret import, backup display and backup confirmation require
+separate actions in the independent protected human approval screen under the
+enrolled human desktop UID. Custody authenticates that UID on a separate socket;
+the restricted agent UID cannot use it. Protected human administrator terminal commands remain available
+where a native desktop session is unsupported. There is no agent RPC for
 these operations. Both former reveal endpoints, stash, import and backup-confirm
 HTTP routes return 410. The compatibility MCP import tool refuses requests.
 Never call these operations through shell, a captured PTY, HTTP or file access
@@ -289,23 +292,27 @@ because an address appears in a router allowlist.
 
 ## Creation, import and backup
 
-`create_wallet` returns its public address, metadata, `backup_required`, and a
-human-admin backup command. Its deprecated `vault_token` is empty and TTL is zero.
-Do not tell the user to redeem a token or use the retired reveal/stash helpers.
-Display the address in a copy-friendly code block with the network and correct
-explorer: Base mainnet `https://basescan.org/address/ADDRESS`, Base Sepolia
+The agent's `create_wallet` and `import_wallet` tools are retired compatibility
+interfaces that refuse agent authority. Installing storage does not create a
+wallet or grant spending permission. The human approves creation or import in
+the independent protected approval screen, then separately confirms backup.
+Afterward refresh `list_wallets` and select the public wallet address. Display
+that address in a copy-friendly code block with its network and correct explorer:
+Base mainnet `https://basescan.org/address/ADDRESS`, Base Sepolia
 `https://sepolia.basescan.org/address/ADDRESS`, and the appropriate XRPL explorer.
 
-Tell the human administrator to use the protected installation's
-`custody-service.py admin --config POLICY backup ADDRESS`, save the secret outside
-the agent, then run `confirm-backup ADDRESS`. The exact interpreter and absolute
-paths are set by the human installation; see docs/custody.md. The general agent
-must not run these privileged commands, collect their output or elevate itself.
+The general agent must not launch privileged commands, collect screen output,
+read a handoff secret file, or request a recovery secret in chat. No agent RPC
+creates/imports wallets or confirms backup. On supported installed native desktop
+sessions the installed desktop launcher opens the approval window automatically
+in the enrolled human session using its separate authenticated custody channel;
+the Tauri wallet is the desktop entry point and Python supplies only private
+dialogs. Missing desktop/private-dialog support fails closed. Native installation
+acceptance is still required, and Windows custody remains unsupported; never
+weaken isolation to work around this. Human terminal administration remains a separate fallback.
 
-For import, direct the human administrator to `admin ... import` in that separate
-terminal, then select the returned public address. Do not collect a raw secret,
-read a handoff file, or call the deprecated `import_wallet` tool. Never claim a
-user has an independent backup merely because an ordinary agent set a flag.
+Spending-limit changes and escrow deposits have their own exact approvals.
+Neither wallet creation, import, backup nor a chat confirmation authorizes them.
 
 Preserve legacy databases, master keys and recovery copies until the explicit
 human migration validates identities, backups and custody signing. Active legacy
@@ -353,7 +360,7 @@ from verified current results, never infer control from local row presence.
 
 ## SOURCE: .claude/rules/risk-management.md
 
-<!-- sha256: 370305c8437c406fc6c4ff9bd2677b019a80c126872c481052e2054f66049fa3 -->
+<!-- sha256: f836c1ae60b0c1c9fb536c1029767a71a6dd4e9fbe1f94773bbe55fed01a9cdf -->
 
 # Risk Management -- What Happens Behind the Scenes
 
@@ -482,28 +489,39 @@ incident -- it is a bill. Never describe it as a breach, a trip, or a halt.
 
 ### When the budget runs out
 
-This is the one thing to get right. **The user's consent is the control; the
-tool only records it.**
+Chat may propose a spending change, but independent human approval is required.
 
-1. Call **`x402_spend_status`** and show them where the money went -- the
-   total, and what the biggest line items were.
-2. Tell them what is still left to do and roughly what it will cost.
-3. **Ask.** "That is the $25 budget gone, mostly the three sweeps. Want me to
-   authorize $50 and carry on?"
-4. Only after they say yes, call **`x402_spend_reset`** with `confirm=true`
-   and the `cap_usd` *they* chose. It refuses without `confirm`.
+1. Call **`x402_spend_status`** and show the ledger and remaining allowance.
+2. Explain the work remaining and its estimated cost.
+3. Use **`x402_spending_limit_request`** with a stable UUID and the user's chosen
+   exact total USDC allowance string. This is a lifetime total including previous
+   spending, not a fresh period or escrow deposit. Reuse the UUID after an
+   uncertain outcome.
+4. The human reviews the exact terms in the independent protected approval
+   screen. Chat messages and `confirm=true` cannot approve. The general agent must
+   not launch privileged commands or collect approval-window contents.
+5. Use **`x402_spending_limit_status`** to inspect synchronization. An approved
+   request waiting for MangroveAI acknowledgment is not active. The acknowledged
+   policy is mirrored into the local budget without clearing its usage or history.
 
-Never call `x402_spend_reset` to get past your own refused payment. If there
-is no human in the loop -- a scheduler tick, an autonomous run -- the correct
-behaviour is to stop and leave it stopped until someone is asked. That is
-precisely the case the budget exists for.
+`x402_spend_reset` and the HTTP reset route are retired. Never reset a reporting
+budget or alter configuration to bypass custody. Without human approval, stop
+paid work when the allowance is insufficient. Escrow funding remains a separate
+exact deposit approval; a higher spending limit does not transfer funds.
 
-Outside a conversation the same thing is reachable at
-`GET /api/v1/agent/x402/spend[/payments]` and
-`POST /api/v1/agent/x402/spend/reset`, and `/status` carries an `x402_spend`
-block beside `portfolio_risk`. Paper trading, local tools and anything reached
-with an API key are unaffected -- the budget only governs outbound x402
-payments.
+Escrow allocates capacity within that total; it is not extra spending permission.
+For a 10-USDC allowance, depositing 6 leaves 4 unallocated. After verified tool
+charges of 2, 4 remains allocated to escrow and 4 remains unallocated. Never add
+the deposit and the charges twice. Pending tools occupy their existing escrow
+allocation; pending deposits and uncertain authorizations retain their holds.
+Custody enforces this shared allocation while preserving its independent gross
+deposit and signing-exposure limits. Show actual billed charges only from verified
+accounting, separately from authorized exposure. A refund promise, wall-clock
+expiry or missing transaction is not evidence that capacity is available again.
+
+REST equivalents are `GET /api/v1/agent/x402/spend[/payments]` and
+`GET`/`POST /api/v1/agent/x402/spend/approvals`. Paper trading, local tools and
+API-key access remain outside the outbound x402 spending budget.
 
 ## Rules for you
 

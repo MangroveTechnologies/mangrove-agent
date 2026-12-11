@@ -5,6 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -27,8 +28,16 @@ def local_agent(tmp_path, monkeypatch):
         def do_GET(self):
             state['events'].append(('GET', self.path))
             code = 200
-            if self.path.endswith('/status'):
-                body = {'custody': state['custody']}
+            if urlsplit(self.path).path.endswith('/wallet/setup-status'):
+                code = 200 if self.headers.get('X-API-Key') == 'synthetic-key' else 401
+                selected = parse_qs(urlsplit(self.path).query).get('address', [cfg.get('X402_PAYER_WALLET')])[0]
+                wallet = next((w for w in state['wallets'] if w['address'] == selected), None)
+                wallet_state = ('migration_required' if wallet and wallet.get('custody_status') != 'isolated'
+                                else 'backed_up' if wallet and wallet.get('backup_confirmed_at')
+                                else 'backup_required' if wallet else 'not_found')
+                body = {'service': 'ready' if state['custody']['configured'] else 'unconfigured',
+                        'wallet': wallet_state, 'identity': 'approved', 'payment_policy': 'configured',
+                        'signed': False, 'funds_checked': False, **state.get('readiness', {})}
             elif self.path.endswith('/wallet/list'):
                 code = 200 if self.headers.get('X-API-Key') else 401
                 body = state['wallets'] if code == 200 else {}
@@ -40,9 +49,14 @@ def local_agent(tmp_path, monkeypatch):
 
         def do_POST(self):
             state['events'].append(('POST', self.path))
+            # Consume the request before closing the connection. Leaving its
+            # body unread can reset the socket and truncate the error response.
+            self.rfile.read(int(self.headers.get('Content-Length', '0')))
+            body = json.dumps(state['error']).encode()
             self.send_response(500)
+            self.send_header('Content-Length', str(len(body)))
             self.end_headers()
-            self.wfile.write(json.dumps(state['error']).encode())
+            self.wfile.write(body)
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever)
@@ -72,7 +86,7 @@ def test_unconfigured_custody_never_prompts_mutates_or_changes_checkpoint(local_
     monkeypatch.setattr(setup, 'choose', Mock(side_effect=AssertionError('No wallet menu')))
     setup.onboard(cfg)
     assert (checkpoint.read_bytes() if checkpoint.exists() else None) == before
-    assert state['events'] == [('GET', '/api/v1/agent/status')]
+    assert state['events'] == [('GET', '/api/v1/agent/wallet/setup-status')]
     output = capsys.readouterr().out
     assert 'CUSTODY_SOCKET and CUSTODY_UID' in output
     assert 'separate restricted agent and custody OS users' in output
@@ -86,7 +100,7 @@ def test_direct_wallet_command_preflights_before_confirmation(local_agent, monke
     before = Mock(side_effect=AssertionError('No mutation checkpoint'))
     with pytest.raises(setup.SetupError, match='needs isolated custody'):
         setup.wallet_action(action, cfg, before_mutation=before)
-    assert state['events'] == [('GET', '/api/v1/agent/status')]
+    assert state['events'] == [('GET', '/api/v1/agent/wallet/setup-status')]
 
 
 @pytest.mark.parametrize('custody_status', ['migration_required', 'custody_unconfigured', None])
@@ -145,3 +159,37 @@ def test_isolated_wallet_can_finish_backup_check_without_mutation(local_agent):
     setup.finish_onboarding(cfg)
     assert not checkpoint.exists()
     assert all(method == 'GET' for method, _ in state['events'])
+
+
+@pytest.mark.parametrize('readiness', [
+    {'identity': 'policy_required'}, {'identity': 'configuration_mismatch'},
+    {'payment_policy': 'policy_required'}, {'payment_policy': 'limit_reached'},
+    {'service': 'unavailable'}, {'service': 'inspection_refused'},
+])
+def test_payment_readiness_preserves_checkpoint_and_never_requests_escrow(local_agent, readiness):
+    cfg, state, checkpoint = local_agent
+    state['custody']['configured'] = True
+    state['wallets'] = [dict(address=ADDR, chain='evm', custody_status='isolated',
+                             backup_confirmed_at='confirmed-by-admin')]
+    state['readiness'] = readiness
+    cfg.update(X402_PAYER_WALLET=ADDR, X402_BATCH_ENABLED=True)
+    setup.save_onboarding(dict(stage='selected', action='create', address=ADDR, network=cfg['X402_NETWORK']))
+    before = checkpoint.read_bytes()
+    setup.finish_onboarding(cfg)
+    setup.setup_escrow(cfg)
+    assert checkpoint.read_bytes() == before
+    assert len(state['events']) == 2
+    assert all(method == 'GET' and urlsplit(path).path.endswith('/wallet/setup-status')
+               for method, path in state['events'])
+
+
+@pytest.mark.parametrize('action', ['create', 'select'])
+@pytest.mark.parametrize('service', ['unavailable', 'inspection_refused', 'upgrade_required'])
+def test_configured_but_unusable_custody_blocks_direct_mutations(local_agent, monkeypatch, action, service):
+    cfg, state, _ = local_agent
+    state['custody']['configured'] = True
+    state['readiness'] = {'service': service}
+    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No confirmation')))
+    with pytest.raises(setup.SetupError):
+        setup.wallet_action(action, cfg, before_mutation=Mock(side_effect=AssertionError('No checkpoint')))
+    assert state['events'] == [('GET', '/api/v1/agent/wallet/setup-status')]

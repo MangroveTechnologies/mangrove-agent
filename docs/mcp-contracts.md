@@ -12,7 +12,7 @@ does not list every tool because the remote catalogs change without a change to 
 
 | Owner | Examples | How the agent serves them |
 |-------|----------|---------------------------|
-| The agent | `status`, `list_tools`, `set_agent_name`, `create_wallet`, `import_wallet`, `list_wallets`, `execute_swap`, `cex_*`, `marketplace_prepare`, `marketplace_submit`, `x402_spend_status`, `x402_spend_reset`, `agent_*` | Registered locally in `server/src/mcp/` |
+| The agent | `status`, `list_tools`, `set_agent_name`, `create_wallet`, `import_wallet`, `list_wallets`, `execute_swap`, `cex_*`, `marketplace_prepare`, `marketplace_submit`, `x402_spend_status`, `x402_spending_limit_request`, `x402_spending_limit_status`, `agent_*` | Registered locally in `server/src/mcp/` |
 | MangroveMarkets | `marketplace_*`, `dex_*`, `oneinch_*`, approved `wallet_*` tools | Discovered from the configured Markets MCP server; wrapped with local authentication and wallet coordination |
 | MangroveAI | Strategies, backtests, signals, market and on-chain data, knowledge base, trade history, `load_skill`, `discover_tools` | Discovered from MangroveAI's MCP server and forwarded unchanged |
 
@@ -22,13 +22,13 @@ Local tools exist because they need things only the user's machine has: keys, wa
 local database, the scheduler and venue connections.
 
 - Discovery and identity: `status`, `list_tools`, `set_agent_name`.
-- Wallets: `create_wallet` and `list_wallets` return public metadata only, with no export capability. `import_wallet` is a retired compatibility tool that refuses agent authority; human import runs directly in isolated custody.
+- Wallets: `list_wallets` returns public metadata only, with no export capability. `create_wallet` and `import_wallet` are compatibility tools that refuse agent authority; humans create/import in the independent protected custody screen, then refresh the wallet list.
 - DEX execution: `execute_swap` (needs `confirm=true` and an explicit `slippage_pct` of at
   most 0.0025).
 - Kraken: `cex_status`, `cex_connect_kraken`, `cex_balances`, `cex_validate_order`,
   `cex_sync_fills`.
 - Marketplace approvals: `marketplace_prepare`, `marketplace_submit`.
-- Spend budget: `x402_spend_status`, `x402_spend_reset`.
+- Spend budget: `x402_spend_status`, `x402_spending_limit_request`, `x402_spending_limit_status`. Proposals require independent protected human approval and server acknowledgment before activation; previous usage remains counted. `x402_spend_reset` is retired and always refuses, including with `confirm=true`.
 - Robinhood venue: `agent_robinhood_status`, `agent_configure_execution_venue`,
   `agent_configure_strategy_market`, `agent_list_venue_orders`,
   `agent_reconcile_venue_orders`, `agent_cancel_venue_order`.

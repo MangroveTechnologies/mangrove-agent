@@ -44,7 +44,9 @@ EXPECTED_HINTS = {
     "agent_get_paper_schedule": (True, False, True, True),
     "agent_reconcile_paper_schedule": (False, True, False, True),
     "x402_spend_status": (True, False, True, False),
-    "x402_spend_reset": (False, True, False, False),
+    "x402_spend_reset": (True, False, True, False),
+    "x402_spending_limit_request": (False, False, True, False),
+    "x402_spending_limit_status": (False, False, True, False),
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 

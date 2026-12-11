@@ -4,13 +4,13 @@
   "version": 1,
   "without_upstream_pricing": {
     "agent_cancel_venue_order": "Local Robinhood venue coordination using broker OAuth; outside MangroveAI billing. Brokerage fees remain applicable.",
-    "agent_get_deployment": "Local deployment record read; no upstream request.",
-    "agent_stop_deployment": "Local scheduler stop; pending broker orders remain tracked. No upstream request.",
     "agent_configure_strategy_market": "Local configuration of a fresh inactive stateless strategy; no upstream call or activation.",
+    "agent_get_deployment": "Local deployment record read; no upstream request.",
     "agent_list_paper_schedules": "Local schedule metadata only; no upstream request or strategy definition copy.",
     "agent_list_venue_orders": "Local Robinhood venue coordination using broker OAuth; outside MangroveAI billing. Brokerage fees remain applicable.",
     "agent_reconcile_venue_orders": "Local Robinhood venue coordination using broker OAuth; outside MangroveAI billing. Brokerage fees remain applicable.",
     "agent_robinhood_status": "Local Robinhood venue coordination using broker OAuth; outside MangroveAI billing. Brokerage fees remain applicable.",
+    "agent_stop_deployment": "Local scheduler stop; pending broker orders remain tracked. No upstream request.",
     "cex_balances": "Kraken credentials/operations or MangroveMarkets telemetry, outside MangroveAI pricing.",
     "cex_connect_kraken": "Kraken credentials/operations or MangroveMarkets telemetry, outside MangroveAI pricing.",
     "cex_status": "Kraken credentials/operations or MangroveMarkets telemetry, outside MangroveAI pricing.",
@@ -27,6 +27,8 @@
     "set_agent_name": "User-chosen name stored in the local agent database; no upstream request or charge.",
     "status": "Local agent state, custody, discovery or audit operation; no upstream price binding.",
     "x402_spend_reset": "Local agent state, custody, discovery or audit operation; no upstream price binding.",
-    "x402_spend_status": "Local agent state, custody, discovery or audit operation; no upstream price binding."
+    "x402_spend_status": "Local agent state, custody, discovery or audit operation; no upstream price binding.",
+    "x402_spending_limit_request": "Local custody approval coordination; no upstream billable tool.",
+    "x402_spending_limit_status": "Local custody approval coordination; no upstream billable tool."
   }
 }

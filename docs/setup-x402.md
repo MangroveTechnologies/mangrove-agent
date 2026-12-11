@@ -5,8 +5,10 @@ access methods. Plugin installation is a separate API-key path. For a client-neu
 walkthrough, start with the [user guide](user-guide.md).
 
 On interactive setup runs, choose API-key, x402, or browser sign-in access.
-API-key input is hidden. Fresh x402 installations use Base Mainnet and USDC on Base;
-an existing different network is changed only after an explicit menu choice.
+API-key input is hidden. Fresh protected macOS wallet setup and the restricted
+payment launcher default to Base Sepolia test USDC. The older generic setup
+configuration still defaults to Base Mainnet when used outside that protected
+flow; always review the displayed network. Reruns preserve the saved network.
 The script always creates or preserves a separate local credential for the AI client's
 access to the agent. Omitting an upstream key never disables local authentication.
 Select either mode from this menu, or use `--auth api-key` / `--auth x402` to
@@ -38,103 +40,109 @@ status. That local read should work without shell commands or an explicit key
 argument. A connected status alone does not prove authenticated tool execution.
 See [Claude's dynamic-header documentation](https://code.claude.com/docs/en/mcp#use-dynamic-headers-for-custom-authentication).
 
-Wallet backup, secret import and backup confirmation require the independent
-human custody administrator terminal. The former agent reveal/stash helpers are
+Wallet creation, backup, secret import and backup confirmation belong to the
+independent protected human approval app. Human custody administrator commands
+remain an operator fallback. The former agent reveal/stash helpers are
 retired. See [isolated custody](custody.md) before enabling wallet payment.
 Verification checks local authentication, required tools and scheduler readiness.
 It can read upstream discovery and, in API-key mode, verify the configured key.
 It does not sign payments or establish wallet/payment readiness.
 
-## Guided x402 wallet setup
+## Guided macOS wallet setup
 
-Interactive setup keeps one session open through wallet creation/import, backup,
-payer review, and applying settings. Fresh installations use **Base Mainnet**;
-x402 payments spend real USDC. Creating/importing a wallet makes no payment.
+Run `./scripts/setup.sh` interactively and choose wallet access. When protected
+custody needs installation or a reviewed update, follow the independent human
+administrator Terminal. That flow creates or validates the restricted agent and
+custody identities, verifies the runtime/source, and starts the protected service.
+The coding agent must never receive administrator credentials or type approvals.
 
-- **Create:** select Create, review the network and type `CREATE`. Custody creates the wallet and setup displays its public address. The human administrator saves and confirms its backup using the protected installed Python `-I` launcher in an independent terminal. Return to setup and choose **Check backup and continue**. The ordinary agent cannot confirm the backup itself.
-- **Import:** importing through ordinary setup is refused before secret input. Have the human administrator run direct custody import, verify its public address, then choose **Use saved**. Never give setup or the AI client a wallet secret or import handoff.
-- **Use saved:** choose from all saved EVM wallets. Each entry shows its address,
-  backup status, and whether it is the current payer. The current payer is
-  highlighted by default. Keeping it preserves spending settings without another
-  budget prompt; choosing another wallet completes any missing backup and opens
-  payment-settings review.
-- **Finish later:** complete local installation without enabling a new payer.
+The restricted payment launcher owns client configuration and startup. The
+administrator-reviewed snapshot adapter keeps existing `~/MangroveAgent`
+installations and their manifest-based upgrades. A standalone invocation of
+`scripts/setup-payment-wallet.py` installs the exact published Git revision into
+`~/mangrove-agent`. Both paths use the same private configuration and startup
+logic; the snapshot adapter avoids moving existing databases or credentials just
+to convert a working installation into Git. Unrelated directories are refused.
 
-The new/imported address is carried into payment-settings review automatically.
-Review the effective spending cap and type `SELECT` to save. Setup applies the
-configuration, restarts its agent if necessary, and verifies local authenticated
-access without asking you to rerun commands. Existing spending records and
-budget authorizations are preserved. Funding and paid access are not verified;
-setup never transfers funds or makes a paid test call.
+Fresh client installations choose a free loopback port from 9082 through 9102;
+reruns retain their existing port, network, credentials, payer and history.
+The restricted agent starts before the independent human approval app opens.
+Continue in that app to:
 
-Interrupted flows use `agent-data/wallet-setup.json`, which contains only
-public wallet/workflow metadata, never secrets or vault tokens. When a saved
-wallet still needs setup, choose **Resume this wallet**, **Choose a different
-setup option**, or **Finish later**. Choosing a different option returns to the
-Create/Import/Use saved menu; it dismisses only the setup checkpoint and keeps
-the wallet, backup status, payer settings, and spending history intact. If a create/import
-response is uncertain, setup does not repeat the mutation: it asks you to refresh
-saved wallets and identify the intended public address. If none appears, finish
-later and investigate the operation before retrying. Changing access modes does
-not discard unfinished wallet progress. `--yes` never creates/imports a wallet.
+1. Create, import or select a custody wallet on the displayed network.
+2. Display/save its backup and separately confirm it.
+3. Review the exact spending permission. It becomes active only after custody
+   verifies MangroveAI's acknowledgment.
+4. Optionally prepare escrow funding and separately approve the exact deposit
+   plus its disclosed 0.000001-USDC funding charge, taken within the deposit.
+5. Inspect verified completion and current wallet status.
 
-### Standalone wallet commands
+The terminal offers **Observe wallet setup** or **Finish later**. Observation uses
+read-only status requests; the background worker owns execution of already-approved
+work. Finish later does not approve, cancel or replace an operation, and closing
+the observer does not revoke previously given human approval. `--yes` defers
+onboarding. No paid test call is made by installation.
 
-The following commands remain available for manual administration outside the
-wizard. They call existing local wallet services and do not install packages or
-restart the agent. They read the configured local URL, including a custom port.
-Do not run a second `setup.sh` while the wizard owns the setup lock. Backup reveal
-and confirmation commands can run while the wizard waits.
+A pending request retains its original amount and identity. If the UI shows an
+unfinished request, recover or safely cancel that request before changing its
+terms. Never delete checkpoints, generate a replacement nonce or reinstall as a
+response to an uncertain payment. See [human approvals](human-wallet-approvals.md)
+for request states and [custody](custody.md) for installation and recovery.
 
-### Create a wallet
+The supported guided installation is macOS. Windows custody is deferred; Unix
+identity checks must not be advertised as Windows isolation. The coding client
+must also run as the restricted account with its own sign-in. Starting only the
+local server under that account does not restrict an existing desktop client.
+The `client_session.py codex`/`grok` launchers check the installed custody identity
+and peer before exporting a local credential for a configured x402 client. Use
+`--custody-policy` only to select an existing protected custom installation.
 
-```bash
-./scripts/setup.sh --wallet create
-```
 
-Review the configured network and type `CREATE`. Custody returns the public address and human backup instructions. A human then uses the independent administrator commands documented in [custody](custody.md), including the actual protected interpreter, launcher, policy and custody OS user. The old reveal/confirm scripts cannot perform these operations.
+### Existing installed custody
 
-If creation times out, list wallets before retrying; do not create a replacement automatically or delete recovery state.
+If the protected accounts and service already exist, run the
+[restricted payment launcher](custody.md#connect-the-restricted-payment-client-without-elevation)
+from the restricted account. It verifies the process identity and service before
+provisioning. `--prepare-only` starts and verifies the local agent without opening
+wallet onboarding. It does not grant wallet or payment permission.
 
-### Import an existing wallet
+### Public wallet commands and allowance changes
 
-Wallet import is direct human custody administration, not `setup.sh --wallet import` or an MCP handoff. In the independent terminal, use the installed protected launcher with `admin --config POLICY import`, acknowledge the independent backup, and enter hidden input there. Give the ordinary agent only the derived public address and select that saved wallet. The separate protected policy must authorize its wallet/network/payees and spending limits.
+`./scripts/setup.sh --wallet list` shows public saved wallet metadata. Creation,
+import, backup display and backup confirmation are independent human operations;
+ordinary agent wallet-creation/import interfaces are retired. Do not enter secrets
+into setup, chat or a coding-client terminal.
 
-### Use a wallet already saved in this agent
+The compatibility `--wallet select` command can select an already backed-up,
+authorized public payer, but cannot increase protected limits or clear usage.
+Use the approval app for the guided journey. `x402_spend_status` and
+`x402_spending_limit_status` expose the current allowance and synchronization.
+`x402_spending_limit_request` proposes an exact lifetime total for independent
+human review. The old `x402_spend_reset` interface is retired and refuses resets.
+Changing `X402_SPEND_CAP_USD` does not grant custody authority.
 
-```bash
-./scripts/setup.sh --wallet list
-```
-
-This lists saved EVM public addresses and their backup status. A saved EVM wallet can be used on either Base network without importing its secret again; the configured payment network decides which one, and balances are separate on each network. If necessary, have the human administrator complete custody backup and confirmation before selecting a payer. Ordinary payer selection cannot raise custody limits.
-
-### Select the payer and review spending
-
-```bash
-./scripts/setup.sh --wallet select
-```
-
-Choose a saved, backup-confirmed EVM wallet and review the spending cap, then type `SELECT` to save the public payer address (`X402_PAYER_WALLET`) and the cap (`X402_SPEND_CAP_USD`). Selection reads and displays the effective budget. It does not reset spending history, release uncertain payments or clear an exhausted budget. A cap that a human previously authorized for the current period overrides the configured value, so selection refuses a different cap rather than saving one that has no effect. Check `x402_spend_status` with your AI client before paid use. Budget reset is a separate, explicit human authorization (`x402_spend_reset`) and is not part of setup.
-
-Apply the saved configuration:
-
-```bash
-./scripts/setup.sh --yes
-```
-
-For Docker installations, add `--docker` to setup and rerun commands; Docker uses port 9080. Bare-metal installs with a custom port set `BARE_PORT=9082` on the first run, and later runs retain it. All setup traffic stays on loopback.
-
-## The spend budget
-
-The agent limits what it pays out. `X402_SPEND_CAP_USD` (default `25`) is a cumulative budget for outbound x402 payments, in dollars. It bounds total volume, not the price of one call; a separate per-payment ceiling of $1, fixed in the source, limits any single automatic payment. Once the budget is spent, payments stop until a human authorizes a new budget; raising the config value does not refill a budget that is already spent. `x402_spend_status` shows what was spent, what is reserved, the cap and where the cap came from, and `x402_spend_reset` is the explicit human top-up.
-
-Payments also require a backup-confirmed payer wallet and USDC on the configured network, and the agent allows at most one signed retry per upstream request. A tool can make several requests (pagination or polling), each potentially billable. Free responses need no payment. MangroveMarkets reads and local-only tools follow their own access rules (see [Markets read tools](markets-read-tools.md)).
+Per-payment, network, token, recipient, escrow and lifetime guards still apply.
+A configured client, active allowance and funded escrow are separate facts.
+Paper trading can still incur paid data or backtest charges.
 
 ## Network and funding
 
-Fresh installs default to Base mainnet (`eip155:8453`) and the hosted production API. Fund the selected public address with real USDC on Base mainnet only after you check the network that setup displays. Setup prints the selected network but never funds a wallet or makes a paid test call, and funding alone does not select the payer or apply configuration. Existing configurations keep their selected network, backend URL, payer and spending history on reruns.
+Fresh protected wallet setup defaults to Base Sepolia (`eip155:84532`). The
+standalone restricted launcher requires `--network mainnet` to choose real Base
+USDC on a fresh installation. The generic setup configuration outside this flow
+retains its older mainnet default; do not infer the network from the service's
+production/development label. Existing installations keep their saved network.
 
-For local testing against your own backend, edit `server/src/config/local-config.json`. Set `X402_MANGROVE_BASE_URL` to your backend's `/api/v1` URL (see [configuration](configuration.md#advanced-service-overrides)) and use the same payment network on both sides:
+Check the selected wallet, token and network before funding. Test USDC cannot pay
+a mainnet service. A mismatch between the protected network and signed service
+terms stops setup rather than switching networks silently. Installation does not
+fund a wallet, approve a deposit or make a paid test call.
+
+For a fresh developer installation, use `./scripts/setup.sh --auth x402
+--local-backend` to select the explicit localhost backend. Existing protected
+connections and receipt-key pins are not silently replaced by editing the ordinary
+client configuration. Service/network changes require the documented independent
+human review. The network/token pairs are:
 
 | Agent setting | Base mainnet | Base Sepolia |
 | --- | --- | --- |
@@ -142,11 +150,16 @@ For local testing against your own backend, edit `server/src/config/local-config
 | `X402_USDC_CONTRACT` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `0x036CbD53842c5426634e7929541eC2318f3dCF7e` |
 | Funding | Real USDC on Base | Test USDC on Base Sepolia |
 
-Rerun `./scripts/setup.sh --yes` after editing to apply the configuration and set up payment reconciliation for the selected network. This does not switch the remote backend, which must be configured for the same network. Test USDC cannot pay a mainnet service. Switching networks does not move funds: the same saved EVM wallet has a separate balance on each network. Confirm the backup and select a payer before paid use.
+Reruns preserve the selected network and original operations. Switching networks
+does not move funds, and a saved EVM address has separate balances on each network.
+Confirm the backup and active permission before paid use.
 
-The agent's `X402_FACILITATOR_URL`, `X402_PAY_TO` and CDP credential settings configure its own receiving endpoint for the `hello_mangrove` demo, not the remote MangroveAI receiver. Users who pay MangroveAI do not need CDP credentials. Ordinary outbound payments follow the payment challenge the MangroveAI backend returns.
-
-Mangrove's hosted services, MangroveAI and MangroveMarkets, receive x402 payments on Base at `x402-agents.base.eth` (`0xDA913CF1D855A40560e39a1a2e0387a5f3117A2e`); the name is that address's primary Base name. The agent records the payee of every payment in its local ledger (`GET /x402/spend/payments`, see the [API reference](api-reference.md)), so you can check that your payments went to this address.
+The generic agent receiving-demo configuration is separate from its outbound
+MangroveAI connection. Wallet users do not need provider CDP credentials.
+Protected payment terms come from the reviewed service metadata and the exact
+payment challenge; inspect the approved recipient and authority rather than
+assuming a hard-coded documentation address. The public payment ledger records
+actual payees and operation identities for inspection.
 
 Once configured, paid tools can pay automatically within the signing and spend controls. Paper trading simulates trades, but data, signals and backtests can still incur API costs. MangroveMarkets and other providers have their own access requirements, so keyless MangroveAI access does not prove that every trading capability works without other credentials.
 

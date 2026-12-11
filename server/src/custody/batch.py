@@ -45,7 +45,7 @@ def quantity(value, *, maximum=2**128 - 1):
 
 def validate(*, domain, types, primary_type, message, wallet_address, channel_config, deposit_salt=None):
     """Validate exactly what will be signed and return normalized immutable terms."""
-    from src.services.wallet_manager import canonical_usdc_addresses
+    from src.custody.usdc import canonical_usdc_addresses
 
     wallet = address(wallet_address)
     chain = domain.get("chainId")
@@ -124,3 +124,49 @@ def validate_withdrawal(*, unsigned_tx, wallet_address, channel_config, action, 
     if not unsigned_tx['gas'] or not unsigned_tx['gasPrice']:
         raise ValueError('Withdrawal gas and fee must be positive')
     return config, chain
+
+
+def validate_escrow_request(request):
+    """Validate exact deposit intent and optional, separately disclosed funding price."""
+    if (not isinstance(request, dict) or set(request) not in ({'operation', 'arguments'}, {'operation', 'arguments', 'funding_charge'})
+            or request.get('operation') != 'sign_batch_payment' or not isinstance(request.get('arguments'), dict)
+            or request['arguments'].get('primary_type') != 'ReceiveWithAuthorization'):
+        raise ValueError('Expected an exact escrow deposit request')
+    result = validate(**request['arguments'])
+    if 'funding_charge' in request:
+        fee = request['funding_charge']
+        if (not isinstance(fee, dict) or set(fee) != {'amount_micro_usdc', 'cumulative_micro_usdc', 'kind'}
+                or fee['kind'] != 'escrow_funding' or type(fee['amount_micro_usdc']) is not int
+                or fee['amount_micro_usdc'] != 1 or quantity(fee['cumulative_micro_usdc']) < 1):
+            raise ValueError('Invalid exact funding charge')
+    return result
+
+
+def validate_funding_charge(policy, request):
+    """Bind the disclosed fee to verified cumulative billing and existing limits."""
+    if 'funding_charge' not in request:
+        return
+    import json
+
+    from src.custody.allocation import Allocation
+    channel, config, _amount, chain = validate_escrow_request(request)
+    Allocation(policy).require_accounting_baseline(config['payer'], chain, fresh=True)
+    row = policy.db.execute('SELECT body FROM allowance_accounting WHERE id=1').fetchone()
+    body = json.loads(row[0]) if row and row[0] else None
+    if body is not None and (body['expires_at'] <= int(time.time()) or body['wallet_address'] != config['payer'].lower()
+                             or body['network'] != f'eip155:{chain}'):
+        raise ValueError('Fresh exact-wallet billing is required for funding charge approval')
+    entry = next((c for c in body['channels'] if c['channelId'].lower() == channel), None) if body else None
+    base = int(entry['chargedCumulativeAmount']) if entry else 0
+    watermark = policy.db.execute('SELECT charged FROM allowance_charge_watermarks WHERE channel_id=?', (channel,)).fetchone()
+    if (watermark and int(watermark[0]) > base) or (entry and int(entry['reservedAmount'])):
+        raise ValueError('Recover existing channel billing before approving funding')
+    fee = request['funding_charge']
+    if fee['cumulative_micro_usdc'] != base + 1:
+        raise ValueError('Funding voucher must authorize exactly the current billed amount plus the disclosed fee')
+    rule = policy.settings.get('x402_batch', {})
+    if rule.get('max_payment_micro_usd', 0) < 1:
+        raise ValueError('Funding charge exceeds per-payment policy')
+    args = dict(domain=get_batch_settlement_eip712_domain(chain), types=VOUCHER_TYPES, primary_type='Voucher',
+                message={'channelId': channel, 'maxClaimableAmount': base + 1}, wallet_address=config['payer'], channel_config=config)
+    policy._batch(args, replay=True)

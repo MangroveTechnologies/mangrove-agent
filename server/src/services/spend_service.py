@@ -451,6 +451,8 @@ def check_before_payment() -> dict:
     instead of a network round trip to a server that is about to quote a
     price the agent cannot pay.
     """
+    from src.services.spending_approval_service import refresh_budget
+    refresh_budget()
     state = _get_state()
     cap = _cap_micro_usd(state)
     spent = _spent_micro_usd(state["period_id"])
@@ -516,6 +518,8 @@ def reserve(
     Raises `X402SpendCapExceeded` when the latch is set or the payment does
     not fit. Raises `ValidationError` when the amount is unreadable.
     """
+    from src.services.spending_approval_service import refresh_budget
+    refresh_budget()
     amount = _coerce_micro_usd(value)
     resource = strip_query(resource)
     valid_before = _coerce_unix_seconds(valid_before)
