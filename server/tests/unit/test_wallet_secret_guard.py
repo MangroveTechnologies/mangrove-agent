@@ -800,7 +800,13 @@ def _text_bytes_base64():
     ('mcp__Claude_Browser__computer', lambda data: [{'type': 'image', 'source': {
         'type': 'url', 'media_type': 'image/png', 'data': data}}]),
     ('mcp__mangrove-agent__chart', lambda data: {'content': [_mcp_image(data, 'application/octet-stream')]}),
-    # A key-named ancestor removes the exemption.
+    # Image-shaped values where hosts do not render an image are text.
+    ('mcp__mangrove-agent__chart', lambda data: {'structuredContent': {'thumb': _mcp_image(data)}}),
+    ('mcp__mangrove-agent__chart', lambda data: {'content': [{'content': [_mcp_image(data)]}]}),
+    ('mcp__Claude_Browser__computer', lambda data: [[_source_image(data)]]),
+    ('Read', lambda data: {'result': _read_image(data)}),
+    ('Read', lambda data: [_read_image(data)]),
+    ('Read', lambda data: _source_image(data)),
     ('mcp__mangrove-agent__chart', lambda data: {'private_key': _mcp_image(data)}),
     ('mcp__mangrove-agent__chart', lambda data: {'seed': [_source_image(data)]}),
 ])
@@ -822,16 +828,35 @@ def test_image_blocks_in_prompts_and_tool_input_are_still_scanned(client):
     assert XRPL not in pre.stdout + pre.stderr + prompt.stdout + prompt.stderr
 
 
-def test_without_image_data_replaces_only_image_bytes():
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('shape', sorted(IMAGE_RESULTS))
+@pytest.mark.parametrize('secret', [HEX, XRPL, PHRASE])
+def test_secret_text_inside_image_bytes_is_withheld(client, shape, secret):
+    tool, build = IMAGE_RESULTS[shape]
+    chunk = b'tEXtComment\0' + secret.encode() + b'\0'
+    data = base64.b64encode(IMAGE_SIGNATURES['image/png'] + chunk).decode()
+    result = invoke(client, 'PostToolUse', tool_name=tool, tool_response=build(data, 'image/png'))
+    assert json.loads(result.stdout)['decision'] == 'block'
+    assert data not in result.stdout + result.stderr
+
+
+def test_scan_image_blocks_replaces_only_rendered_image_bytes():
     data = _image_base64()
     caption = {'type': 'text', 'text': 'Screenshot size: 800x600'}
-    value = [_source_image(data), caption, {'content': [_mcp_image(data)]}, _read_image(data)]
-    original = json.loads(json.dumps(value))
-    scanned = detector.without_image_data(value)
-    assert value == original  # the input is not modified
+    listed = [_source_image(data), caption, _mcp_image(data)]
+    original = json.loads(json.dumps(listed))
+    scanned, found = detector.scan_image_blocks(listed)
+    assert not found
+    assert listed == original  # the input is not modified
     assert scanned[0]['source'] == {'type': 'base64', 'media_type': 'image/png', 'data': detector.HOOK_REDACTED}
     assert scanned[1] is caption
-    assert scanned[2]['content'][0] == dict(_mcp_image(data), data=detector.HOOK_REDACTED)
-    assert scanned[3]['file'] == dict(_read_image(data)['file'], base64=detector.HOOK_REDACTED)
-    plain = {'stdout': data, 'nested': [caption]}
-    assert detector.without_image_data(plain) is plain
+    assert scanned[2] == dict(_mcp_image(data), data=detector.HOOK_REDACTED)
+    result = {'content': [caption, _mcp_image(data)], 'isError': False}
+    scanned, _ = detector.scan_image_blocks(result)
+    assert scanned == {'content': [caption, dict(_mcp_image(data), data=detector.HOOK_REDACTED)], 'isError': False}
+    scanned, _ = detector.scan_image_blocks(_read_image(data))
+    assert scanned['file'] == dict(_read_image(data)['file'], base64=detector.HOOK_REDACTED)
+    for other in ({'stdout': data}, [_read_image(data)], {'structuredContent': {'thumb': _mcp_image(data)}},
+                  [[_source_image(data)]], {'content': [{'content': [_mcp_image(data)]}]}, _mcp_image(data)):
+        assert detector.scan_image_blocks(other) == (other, False)
+        assert detector.scan_image_blocks(other)[0] is other

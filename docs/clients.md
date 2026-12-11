@@ -391,11 +391,13 @@ or `eth_getTransactionReceipt` request whose call names `https://mainnet.base.or
 or `https://sepolia.base.org` in a URL or endpoint field. Tool output and errors
 also allow a line holding only a hash label and one hash
 (`Transaction hash: 0x...`), and MCP tool results also allow the whole value of
-a public transaction, block or digest hash field. Tool output does not scan the
-base64 bytes of an image content block (a `Read` of an image file, a
-screenshot) as text when they are strict base64 of PNG, JPEG, GIF or WebP data,
-because random base64 often matches the XRPL seed shape; the block's other
-fields are scanned. The JSON-RPC exemption applies
+a public transaction, block or digest hash field. An image block that the host
+shows as an image (the top-level `Read` result of an image file, or a block in
+the top-level or `content` list, such as a screenshot) is scanned as its
+decoded PNG, JPEG, GIF or WebP bytes instead of as base64 text, because random
+base64 often matches the XRPL seed shape; the block's other fields are scanned
+as usual, and an image-shaped value anywhere else is scanned as text. The
+JSON-RPC exemption applies
 only to the request that is the endpoint object itself, one of its field values
 or an element of a batch list there, never to a request nested deeper. A
 secret-named ancestor removes every exemption. The string values of the whole

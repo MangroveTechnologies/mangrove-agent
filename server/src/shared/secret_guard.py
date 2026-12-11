@@ -138,17 +138,20 @@ only exemptions are:
 
 Label words in free text never exempt a value in hook content.
 
-Image bytes in tool output (``without_image_data``): before scanning tool
-output, the hook adapter replaces the base64 data of each image content block
-with the withheld marker. Image bytes are not text, and the XRPL seed pattern
-often matches random base64. A block qualifies when its ``type`` is ``image``,
-it declares a PNG, JPEG, GIF or WebP media type, and its data is strict base64
-(no other characters) whose bytes begin with one of those formats' signatures.
-Three shapes are recognized: the Claude Code ``Read`` result (``file.base64``),
-a Messages API block (``source.data`` with ``source.type`` ``base64``) and an
-MCP block (``data`` with ``mimeType``). The block's other fields are scanned as
-usual. A block below a key-named field, a block inside JSON text, prompts and
-tool input get no exemption.
+Image bytes in tool output (``scan_image_blocks``): the hook adapter reads an
+image block that the host shows as an image as bytes, not as base64 text,
+because the XRPL seed pattern often matches random base64. The decoded bytes,
+read as Latin-1 text, get the hook text scan, so a secret written into image
+metadata is found. The block's base64 is replaced by the withheld marker
+before the output scan, and its other fields are scanned as usual. Only these
+blocks qualify: the top-level Claude Code ``Read`` result (``file.base64``),
+and in the top-level list or the top-level ``content`` list, a Messages API
+block (``source.data`` with ``source.type`` ``base64``) or an MCP block
+(``data`` with ``mimeType``). Each has ``type`` ``image``, a PNG, JPEG, GIF or
+WebP media type, and strict base64 data (no other characters) whose bytes
+begin with one of those formats' signatures. An image-shaped value anywhere
+else, such as in ``structuredContent`` or in JSON text, is scanned as text, as
+are prompts and tool input.
 
 ``hook_raw_text_hit`` is the linear fallback for hook content too large or too
 deeply nested to walk: it scans serialized JSON text, with escapes read as
@@ -1061,66 +1064,76 @@ _IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/w
 _IMAGE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
 
 
-def _image_bytes(data: Any) -> bool:
-    """``data`` is strict base64 whose bytes begin with a PNG, JPEG, GIF or WebP signature."""
+def _image_bytes(data: Any) -> bytes | None:
+    """The bytes of strict base64 ``data`` when they begin with a PNG, JPEG, GIF or WebP signature."""
     if not isinstance(data, str) or not data:
-        return False
+        return None
     try:
-        head = base64.b64decode(data, validate=True)[:12]
+        raw = base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError):
-        return False
-    return head.startswith(_IMAGE_SIGNATURES) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+        return None
+    head = raw[:12]
+    if head.startswith(_IMAGE_SIGNATURES) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        return raw
+    return None
 
 
-def _image_data_field(block: dict) -> tuple[str | None, str] | None:
-    """(parent field or None, data field) of an image content block's base64 bytes, or None."""
-    if block.get("type") != "image":
+def _image_block(block: Any, *, listed: bool) -> tuple[str | None, str, bytes] | None:
+    """(parent field or None, data field, image bytes) of an image block a host renders, or None.
+
+    A top-level block (``listed`` False) counts in the Claude Code ``Read``
+    shape; a block in a content list counts in the Messages API or MCP shape.
+    """
+    if not isinstance(block, dict) or block.get("type") != "image":
         return None
     file, source = block.get("file"), block.get("source")
-    if isinstance(file, dict) and file.get("type") in _IMAGE_MEDIA_TYPES:
+    if not listed and isinstance(file, dict) and file.get("type") in _IMAGE_MEDIA_TYPES:
         parent, holder, key = "file", file, "base64"  # Claude Code Read result
-    elif (isinstance(source, dict) and source.get("type") == "base64"
+    elif (listed and isinstance(source, dict) and source.get("type") == "base64"
           and source.get("media_type") in _IMAGE_MEDIA_TYPES):
         parent, holder, key = "source", source, "data"  # Messages API image block
-    elif block.get("mimeType") in _IMAGE_MEDIA_TYPES:
+    elif listed and block.get("mimeType") in _IMAGE_MEDIA_TYPES:
         parent, holder, key = None, block, "data"  # MCP image content
     else:
         return None
-    return (parent, key) if _image_bytes(holder.get(key)) else None
+    raw = _image_bytes(holder.get(key))
+    return None if raw is None else (parent, key, raw)
 
 
-def without_image_data(value: Any) -> Any:
-    """Tool output with each image content block's base64 bytes replaced by ``HOOK_REDACTED``.
+def scan_image_blocks(value: Any) -> tuple[Any, bool]:
+    """Read the image blocks of tool output as bytes rather than as base64 text.
 
-    Only the data string of a qualifying block is replaced (module docstring,
-    "Image bytes in tool output"). Other fields, values below a key-named field
-    and content past the traversal limit are left as they are, so the scan
-    still reads them. Returns ``value`` itself when nothing was replaced and
-    never modifies it.
+    Returns the output with each qualifying block's base64 replaced by
+    ``HOOK_REDACTED`` (``value`` itself when no block qualifies; ``value`` is
+    never modified), and whether any image's bytes, read as Latin-1 text, hold
+    a secret shape. The module docstring, "Image bytes in tool output", lists
+    the qualifying blocks.
     """
-    nodes = 0
+    found = False
 
-    def strip(item: Any, depth: int) -> Any:
-        nonlocal nodes
-        nodes += 1
-        if depth > HOOK_MAX_DEPTH or nodes > HOOK_MAX_NODES:
-            return item
-        if isinstance(item, list):
-            items = [strip(child, depth + 1) for child in item]
-            return items if any(new is not old for new, old in zip(items, item)) else item
-        if not isinstance(item, dict):
-            return item
-        found = _image_data_field(item)
-        if found is not None:
-            parent, key = found
-            if parent is None:
-                return {**item, key: HOOK_REDACTED}
-            return {**item, parent: {**item[parent], key: HOOK_REDACTED}}
-        children = {key: child if is_key_field(str(key), arguments=True) else strip(child, depth + 1)
-                    for key, child in item.items()}
-        return children if any(children[key] is not child for key, child in item.items()) else item
+    def replaced(block: Any, listed: bool) -> Any:
+        nonlocal found
+        image = _image_block(block, listed=listed)
+        if image is None:
+            return block
+        parent, key, raw = image
+        found = found or _hook_text_hit(raw.decode("latin-1"), [_WINDOW_BUDGET])
+        if parent is None:
+            return {**block, key: HOOK_REDACTED}
+        return {**block, parent: {**block[parent], key: HOOK_REDACTED}}
 
-    return strip(value, 0)
+    def replaced_list(blocks: list) -> list:
+        result = [replaced(block, True) for block in blocks]
+        return result if any(new is not old for new, old in zip(result, blocks)) else blocks
+
+    if isinstance(value, list):
+        clean = replaced_list(value)
+    elif isinstance(value, dict) and isinstance(value.get("content"), list):
+        content = replaced_list(value["content"])
+        clean = value if content is value["content"] else {**value, "content": content}
+    else:
+        clean = replaced(value, False)
+    return clean, found
 
 
 def scan_hook_content(value: Any, *, output: bool, structured: bool = False) -> tuple[Any, bool]:
