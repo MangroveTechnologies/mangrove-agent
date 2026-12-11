@@ -48,7 +48,9 @@ PyJWT>=2.9.0
 # 2.8.0 adds Oracle result-search filters and order-book, order-flow and liquidation
 # market-data reads; its runtime dependencies (httpx, pydantic) are unchanged.
 # 2.8.1 surfaces CALLER_LIMIT_REACHED immediately while preserving ordinary 429 retries.
-mangroveai>=2.8.1,<3.0.0
+# 2.9.0 adds execution.paper_cost_quote, which prices every paper fill; its runtime
+# dependencies (httpx, pydantic) are unchanged.
+mangroveai>=2.9.0,<3.0.0
 # mangrovemarkets 1.0.0 moved EVM wallet keypair generation client-side.
 # The agent's wallet_manager.create_wallet() is unaffected — the SDK
 # call signature is unchanged, only the implementation shifted from

@@ -206,7 +206,7 @@ jobs:
         run: ruff check --config server/pyproject.toml scripts/mcp_contract.py server/tests/unit/test_mcp_contract.py
 
       - name: Lint installed SDK compatibility checks
-        run: ruff check --config server/pyproject.toml server/tests/integration/test_installed_sdk_local_deployment.py
+        run: ruff check --config server/pyproject.toml server/tests/integration/test_installed_sdk_local_deployment.py server/tests/integration/test_installed_sdk_paper_cost_quote.py
 
       # Offline: imports test config in an isolated child with networking,
       # database connections and writes blocked. No receiver credentials needed.

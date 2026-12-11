@@ -53,6 +53,11 @@ class OrderIntent(BaseModel):
     # Explicit chain-level addresses for live execution. Both or neither.
     input_token_address: str | None = None
     output_token_address: str | None = None
+    # Per-fill costs the engine priced this PAPER order with. Paper fills apply
+    # it; live never reads it. None means the engine sent no usable quote.
+    execution_cost_quote: dict | None = None
+    execution_cost_quote_reason: str | None = None
+    exit_reason: str | None = None
 
 
 class Evaluation(BaseModel):
