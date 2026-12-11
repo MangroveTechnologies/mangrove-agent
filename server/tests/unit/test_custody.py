@@ -1066,3 +1066,61 @@ def test_migration_never_prints_a_crafted_skipped_address(custody, protected_dir
     assert "\\x1b[2J\\nMigrated 999 wallets" in printed
     assert all(line.startswith(("Skipped ", "Migrated 1 wallets", "Backup confirmations"))
                for line in printed.splitlines())
+
+
+def test_readiness_never_signs_or_changes_protected_state(custody, monkeypatch):
+    wm, wallet, broker, _ = custody
+    wm.confirm_backup(wallet.address)
+    broker.dispatch(payment(wallet))
+    before = list(broker.policy.db.iterdump())
+    monkeypatch.setattr(wm, '_load_secret', lambda *a, **k: pytest.fail('Readiness cannot load keys'))
+    monkeypatch.setattr(broker.policy, 'sign', lambda *a, **k: pytest.fail('Readiness cannot sign'))
+    reply = broker.dispatch({'operation': 'readiness', 'arguments': {
+        'wallet_address': wallet.address, 'chain_id': 84532, 'origin': 'https://example.com'}})
+    assert reply['service'] == 'ready'
+    assert reply['wallet'] == 'backed_up'
+    assert reply['identity'] == 'policy_required'
+    assert reply['payment_policy'] == 'configured'
+    assert reply['limits']['remaining_micro_usd'] == 2000
+    assert reply['signed'] is False
+    assert list(broker.policy.db.iterdump()) == before
+
+
+
+def test_readiness_distinguishes_backup_network_identity_and_limits(custody, monkeypatch):
+    from src.config import app_config
+
+    wm, wallet, broker, settings = custody
+    monkeypatch.setattr(app_config, 'X402_MANGROVE_BASE_URL', 'https://example.com/api/v1')
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:84532')
+    args = {'wallet_address': wallet.address, 'chain_id': 84532, 'origin': 'https://example.com'}
+    def inspect(**changes):
+        return broker.dispatch({'operation': 'readiness', 'arguments': {**args, **changes}})
+    assert inspect()['wallet'] == 'backup_required'
+    assert inspect(chain_id=8453)['payment_policy'] == 'policy_required'
+    assert inspect(wallet_address='0x' + '33' * 20)['wallet'] == 'not_found'
+    assert inspect(batch=True)['payment_policy'] == 'policy_required'
+    settings['policy'].update(siwx_origins=[args['origin']], identity_chains=['eip155:84532'],
+                              identity_wallets=[wallet.address])
+    assert inspect()['identity'] == 'approved'
+    assert inspect(origin='https://attacker.example')['identity'] == 'policy_required'
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:8453')
+    assert inspect()['identity'] == 'configuration_mismatch'
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:84532')
+    wm.confirm_backup(wallet.address)
+    broker.dispatch(payment(wallet, value=2000))
+    broker.dispatch(payment(wallet, nonce=2, value=1000))
+    assert inspect()['payment_policy'] == 'limit_reached'
+    assert inspect()['limits']['remaining_micro_usd'] == 0
+
+
+
+@pytest.mark.parametrize('args', [
+    {'chain_id': True}, {'chain_id': 1}, {'batch': 'true'}, {'wallet_address': 'secret'},
+    {'origin': 'https://example.com/path'}, {'origin': 'https://user:password@example.com'},
+    {'confirm': True}, {'export': True},
+])
+def test_readiness_refuses_unrecognized_or_invalid_inputs(custody, args):
+    _, _, broker, _ = custody
+    with pytest.raises((ValueError, TypeError)):
+        broker.dispatch({'operation': 'readiness', 'arguments': args})

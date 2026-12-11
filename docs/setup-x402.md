@@ -152,7 +152,7 @@ Once configured, paid tools can pay automatically within the signing and spend c
 
 ## Readiness and recovery
 
-- **Local readiness** proves that a protected wallet-list read works with the configured credential and is refused without it. Verification also checks scheduler readiness and that the required onboarding tools are discoverable, and in API-key mode it presents the configured key to the platform once. None of this creates a wallet, signs a payment or establishes payment readiness.
+- **Local readiness** proves that the protected wallet setup-status read works with the configured credential and is refused without it. Verification also checks scheduler readiness and that the required onboarding tools are discoverable, and in API-key mode it presents the configured key to the platform once. None of this creates a wallet, signs a payment or establishes payment readiness.
 - **Claude registration** is saved configuration. Open or reconnect Claude to confirm the actual connection. If the CLI is absent, setup reports registration as skipped; install it and rerun setup.
 - **Wallet instructions and funding** are separate from installation success. `--yes` defers the instructions; rerun interactively to see them again.
 - **Reruns** preserve wallet state, credentials and the spending ledger. A managed bare-metal agent restarts when the configuration, source or dependency fingerprint changes. An agent whose process ownership setup cannot establish must be stopped manually first.
@@ -171,3 +171,19 @@ When an endpoint is configured, a background worker checks pending authorization
 `x402_spend_status` reports `settled_usd` (net of confirmed refunds) and `reserved_usd` separately, along with the configured reconciliation networks. `spent_usd` is their sum. Uncertain reservations keep consuming budget until proven unpaid. A fresh request after a proven non-payment gets a new operation identity within the existing budget, and explicitly replaying a closed old operation never authorizes a new charge. A paid operation whose response was lost recovers the original result instead of paying again.
 
 For the complete model, including operation identity, evidence rules, refunds and operator inspection, see [payment operations and reconciliation](x402-payment-uncertainty.md), [remote MCP payments](remote-mcp-payments.md) and [the synchronous x402 transport](x402-sync-transport.md).
+
+### Unsigned custody readiness
+
+Setup inspects custody through the authenticated wallet setup-status endpoint.
+This reads public wallet metadata and protected policy/usage without loading a
+wallet key, signing an identity proof, contacting a chain or checking funds.
+Local authentication can pass while the signer is unavailable; wallet and escrow
+setup remain deferred with their checkpoints preserved.
+
+A selected wallet is complete only after a fresh readiness check confirms its
+migration status, backup, identity policy and payment limits. Escrow setup checks
+these before querying remote channel status or preparing funding. A ready result
+is a snapshot of configured permissions, not approval for a transaction or proof
+of available funds. The signing path continues to enforce every original guard.
+Upgrade the protected custody service with the agent: an older daemon that lacks
+readiness is reported as inspection refused and cannot pass wallet preflight.

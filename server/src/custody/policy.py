@@ -107,6 +107,11 @@ class Policy:
             raise
         return len(keys)
 
+    def _budget_usage(self, scope: str) -> int:
+        """Read the same persisted usage that signing enforces, without mutation."""
+        row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
+        return int(row[0]) if row else 0
+
     def _reserve(self, replay_key: str, claims):
         """Charge each scope up to the largest amount ever signed or reserved at this slot.
 
@@ -119,8 +124,7 @@ class Policy:
         for scope, amount, cap in claims:
             released, reserved = slot.get(scope, (0, 0))
             target = max(reserved, amount)
-            row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
-            if (int(row[0]) if row else 0) + target - reserved > cap:
+            if self._budget_usage(scope) + target - reserved > cap:
                 raise ValueError("Custody policy budget exhausted")
             self._add_usage(scope, target - reserved)
             self._set_slot(replay_key, scope, released, target)
