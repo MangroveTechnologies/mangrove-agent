@@ -773,14 +773,24 @@ def test_startup_sweep_refunds_crashed_payment_reservation(custody):
     assert restarted.dispatch(payment(wallet, nonce=10, value=2000)).startswith("0x")
 
 
-def test_startup_sweep_keeps_released_signatures_counted(custody):
+@pytest.mark.parametrize("restart_delay", [0, 2])
+def test_startup_sweep_keeps_released_signatures_counted(custody, monkeypatch, restart_delay):
     wm, wallet, broker, settings = custody
     wm.confirm_backup(wallet.address)
-    signature = broker.dispatch(payment(wallet, nonce=11, value=2000))
+    request = payment(wallet, nonce=11, value=2000)
+    signature = broker.dispatch(copy_request(request))
+    # Restart across a clock boundary without rebuilding the signed terms.
+    # payment() calculates validBefore from the current time on every call.
+    replay_at = int(time.time()) + restart_delay
+    monkeypatch.setattr(time, "time", lambda: replay_at)
     restarted = Broker(settings)
     assert restarted.policy.recover_unfinished() == 0
     assert restarted.policy.db.execute("SELECT amount FROM usage WHERE scope='x402'").fetchone()[0] == "2000"
-    assert restarted.dispatch(payment(wallet, nonce=11, value=2000)) == signature
+    assert restarted.dispatch(copy_request(request)) == signature
+    changed = copy_request(request)
+    changed["arguments"]["message"]["validBefore"] += 1
+    with pytest.raises(ValueError, match="already used this signing nonce"):
+        restarted.dispatch(changed)
     with pytest.raises(ValueError, match="budget"):
         restarted.dispatch(payment(wallet, nonce=12, value=1001))
 

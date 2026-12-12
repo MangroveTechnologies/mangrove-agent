@@ -463,3 +463,25 @@ APScheduler job definitions do not prevent first initialization. They do not
 exempt other encrypted data or unknown files. Unconfigured clients and the
 custody process itself do not run this initialization path. It creates no wallet,
 signature, spending approval, deposit, or payment.
+
+## Bounded receipt and accounting transport
+
+`src.custody.receipt_transport` provides a shared transport for subsequent
+approval, audit, and accounting integration. This foundation alone does not
+register an agent route or enable approval delivery or accounting refresh.
+Callers remain responsible for protected destination selection, signing, and
+verification of receipt signatures and scope before using any response.
+
+The helper runs with isolated Python, a minimal environment, closed inherited
+file descriptors, and a fixed script path. Request data travels over stdin,
+not command-line arguments. It imports no wallet or application configuration.
+The parent enforces an absolute deadline (at most 30 seconds), kills and reaps
+a timed-out helper, and closes its pipes. Inactivity timeouts alone would not
+bound slow DNS, headers, or a continuously trickling response.
+
+POST requests and responses are limited to 16 KiB. Accounting GET is restricted
+to `/api/v1/x402/channel-status` with one exact challenge and a bounded SIWX
+header; its response limit is 440 KiB. HTTPS is required except on loopback.
+Redirects, environment proxies, encoded responses, and oversized bodies are
+not accepted as a way to continue a request. Non-success responses are returned
+to the caller for signature verification; an HTTP status alone is not approval.

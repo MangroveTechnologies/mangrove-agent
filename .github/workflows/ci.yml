@@ -177,6 +177,7 @@ jobs:
         run: >-
           ruff check --config server/pyproject.toml
           scripts/custody-service.py scripts/custody-retire-legacy.py
+          scripts/custody-receipt-http.py server/tests/unit/test_receipt_transport.py
           scripts/install-custody.py scripts/custody_security_e2e.py scripts/hash_custody_lock.py
           scripts/setup-custody-macos.py server/tests/unit/test_custody_macos_setup.py server/tests/unit/test_custody_install.py
           scripts/connect-custody.py server/tests/unit/test_connect_custody.py
