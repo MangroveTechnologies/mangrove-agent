@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Local wallet management and exact approvals; private dialogs never return secrets. No remote content, shell or filesystem access.",
+  "windows": ["main"],
+  "permissions": ["allow-desktop-read"]
+}
