@@ -45,7 +45,7 @@ def quantity(value, *, maximum=2**128 - 1):
 
 def validate(*, domain, types, primary_type, message, wallet_address, channel_config, deposit_salt=None):
     """Validate exactly what will be signed and return normalized immutable terms."""
-    from src.services.wallet_manager import canonical_usdc_addresses
+    from src.custody.usdc import canonical_usdc_addresses
 
     wallet = address(wallet_address)
     chain = domain.get("chainId")
