@@ -279,6 +279,15 @@ def exercise(settings):
             check('unauthorized UID cannot create through human socket: ' + str(uid),
                   rpc('create_wallet', {'network_name': 'Base Mainnet (real funds)'},
                       uid=uid, socket_path=HUMAN_SOCKET).get('ok') is False)
+        for operation in ('verification_prepare', 'verification_status', 'verification_sign',
+                          'verification_record', 'verification_cancel', 'verification_recover'):
+            check('agent endpoint refuses human diagnostic: ' + operation,
+                  rpc(operation, {}).get('ok') is False)
+            check('agent UID cannot use human diagnostic endpoint: ' + operation,
+                  rpc(operation, {}, uid=AGENT, socket_path=HUMAN_SOCKET).get('ok') is False)
+        absent = rpc('verification_status', {}, uid=HUMAN, socket_path=HUMAN_SOCKET)
+        check('enrolled human receives bounded missing-diagnostic status without signing',
+              absent.get('ok') is False and absent.get('verification_code') == 'NO_DIAGNOSTIC')
         check('refused creation leaves wallet inventory empty', rpc('list_wallets', {}).get('result') == [])
         WALLET = create_test_wallet('Base Mainnet (real funds)')
         inspected = http.get('/api/v1/agent/wallet/setup-status', params={'address': WALLET})

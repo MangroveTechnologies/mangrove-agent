@@ -566,4 +566,5 @@ otherwise. It does not grant human approval. See
 [x402 payment uncertainty](x402-payment-uncertainty.md) for recovery behavior.
 The authority-correction and funding-provenance helper scripts use the existing
 macOS policy path; run them only from the independently enrolled human session.
-Desktop approval UI and verification tools remain separate follow-up work.
+Desktop approval UI remains separate follow-up work. Human-only verification
+tools are described in [funding verification](funding-verification.md).

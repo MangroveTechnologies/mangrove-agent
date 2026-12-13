@@ -26,7 +26,9 @@ def test_wrong_key_ack_never_activates_spending(approvals, monkeypatch):  # noqa
 
 
 @pytest.mark.parametrize('operation', ['approve', 'reject', 'enrollment_approve', 'guided_approve',
-                                       'authority_approve', 'approve_escrow_request', 'refresh_accounting', 'verification_sign'])
+                                       'authority_approve', 'approve_escrow_request', 'refresh_accounting', 'verification_sign',
+                                       'verification_prepare', 'verification_status', 'verification_record',
+                                       'verification_cancel', 'verification_recover'])
 def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation):  # noqa: F811 -- fixture injection
     broker = object.__new__(Broker)
     broker.policy = approvals.policy
@@ -34,10 +36,12 @@ def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation
         broker.dispatch({'operation': operation, 'arguments': {}})
 
 
-@pytest.mark.parametrize('operation', ['verification_sign', 'verification_prepare', 'verification_record'])
+@pytest.mark.parametrize('operation', ['verification_submit', 'verification_settle', 'verification_delete'])
 def test_human_core_does_not_register_future_operations(monkeypatch, operation):
     monkeypatch.setattr(human_channel, 'HumanApprovals', Mock())
     monkeypatch.setattr(human_channel, 'SpendingApprovals', Mock())
+    from src.custody import verification
+    monkeypatch.setattr(verification, 'FundingVerification', Mock())
     broker = human_channel.HumanBroker(SimpleNamespace(policy=Mock(), settings={}))
     with pytest.raises(ValueError, match='not available'):
         broker.dispatch({'operation': operation, 'arguments': {}})
@@ -66,3 +70,27 @@ def test_agent_guided_routes_preserve_implementation_guards(approvals, monkeypat
     factory.assert_called_once_with(broker.policy)
     getattr(guarded, method).assert_called_once_with(**arguments)
     assert list(broker.policy.db.iterdump()) == before
+
+
+@pytest.mark.parametrize('operation,method,arguments', [
+    ('verification_prepare', 'prepare', {}),
+    ('verification_status', 'status', {}),
+    ('verification_sign', 'sign', {'expected_digest': 'original-revision'}),
+    ('verification_record', 'record', {'expected_digest': 'original-revision', 'result': {'public': 'evidence'}}),
+    ('verification_cancel', 'cancel_unsigned', {'expected_digest': 'original-revision'}),
+    ('verification_recover', 'recover_expiry', {'expected_digest': 'original-revision'}),
+])
+def test_human_verification_routes_preserve_implementation_guards(monkeypatch, operation, method, arguments):
+    from src.custody import verification
+    monkeypatch.setattr(human_channel, 'HumanApprovals', Mock())
+    monkeypatch.setattr(human_channel, 'SpendingApprovals', Mock())
+    guarded = Mock()
+    getattr(guarded, method).side_effect = ValueError('Exact diagnostic refused by guarded implementation')
+    factory = Mock(return_value=guarded)
+    monkeypatch.setattr(verification, 'FundingVerification', factory)
+    core = SimpleNamespace(policy=Mock(), settings={})
+    broker = human_channel.HumanBroker(core)
+    with pytest.raises(ValueError, match='Exact diagnostic refused'):
+        broker.dispatch({'operation': operation, 'arguments': arguments})
+    factory.assert_called_once_with(core)
+    getattr(guarded, method).assert_called_once_with(**arguments)
