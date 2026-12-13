@@ -501,3 +501,13 @@ Existing audit entries and financial journals are retained. A refusal records
 its public code after transaction rollback, preserving released signatures,
 reservations, nonce protection and spending limits.
 These diagnostics do not grant approval or enable additional RPC operations.
+
+## Reviewed USDC bindings
+
+Custody's fixed USDC chain/token bindings live in `src.custody.usdc`, independently
+of application configuration. Batch validation uses that module directly; the
+existing `wallet_manager.canonical_usdc_addresses()` interface remains available
+and returns a copy of the same reviewed mapping. Only Base mainnet (8453) and
+Base Sepolia (84532) are included. Configuration cannot add a chain or substitute
+a token, and a token from the wrong chain is still refused. This refactor does
+not change signing, approval, network-selection or spending behavior.
