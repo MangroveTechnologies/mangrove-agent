@@ -485,3 +485,19 @@ header; its response limit is 440 KiB. HTTPS is required except on loopback.
 Redirects, environment proxies, encoded responses, and oversized bodies are
 not accepted as a way to continue a request. Non-success responses are returned
 to the caller for signature verification; an HTTP status alone is not approval.
+
+## Public refusal diagnostics
+
+Signing refusals return an allowlisted `CUSTODY_*` reason and, when the request
+can be encoded, a SHA-256 diagnostic ID. For requests that reach the signing
+policy, this ID matches the protected audit record. The response never contains
+the request arguments or internal exception text.
+The client displays only fixed local messages and validates the diagnostic ID;
+unknown codes retain the generic signing-error response. Peer authentication
+still precedes request processing, and unauthorized peers receive no diagnostic.
+
+The protected audit database adds a nullable `reason_code` column on startup.
+Existing audit entries and financial journals are retained. A refusal records
+its public code after transaction rollback, preserving released signatures,
+reservations, nonce protection and spending limits.
+These diagnostics do not grant approval or enable additional RPC operations.

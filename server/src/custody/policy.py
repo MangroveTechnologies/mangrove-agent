@@ -7,6 +7,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from src.custody.refusal_errors import PolicyRefused, public_code
+
 
 def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -46,11 +48,13 @@ class Policy:
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL, operation TEXT NOT NULL,
                 digest TEXT NOT NULL, outcome TEXT NOT NULL, policy_digest TEXT NOT NULL);
         """)
+        if 'reason_code' not in {row[1] for row in self.db.execute('PRAGMA table_info(audit)')}:
+            self.db.execute('ALTER TABLE audit ADD COLUMN reason_code TEXT')
         self.db.commit()
 
-    def _record(self, operation, request_digest, outcome):
-        self.db.execute("INSERT INTO audit(at,operation,digest,outcome,policy_digest) VALUES(?,?,?,?,?)",
-                        (int(time.time()), operation, request_digest, outcome, digest(self.settings)))
+    def _record(self, operation, request_digest, outcome, reason_code=None):
+        self.db.execute("INSERT INTO audit(at,operation,digest,outcome,policy_digest,reason_code) VALUES(?,?,?,?,?,?)",
+                        (int(time.time()), operation, request_digest, outcome, digest(self.settings), public_code(reason_code)))
 
     def _add_usage(self, scope: str, delta: int):
         row = self.db.execute("SELECT amount FROM usage WHERE scope=?", (scope,)).fetchone()
@@ -125,7 +129,7 @@ class Policy:
             released, reserved = slot.get(scope, (0, 0))
             target = max(reserved, amount)
             if self._budget_usage(scope) + target - reserved > cap:
-                raise ValueError("Custody policy budget exhausted")
+                raise PolicyRefused("CUSTODY_BUDGET_EXHAUSTED", "Custody policy budget exhausted")
             self._add_usage(scope, target - reserved)
             self._set_slot(replay_key, scope, released, target)
             slot[scope] = (released, target)
@@ -198,7 +202,7 @@ class Policy:
                 or value <= 0 or value > integer(rule.get("max_payment_micro_usd", 0))
                 or message["validAfter"] > now or message["validBefore"] <= now
                 or message["validBefore"] - now > integer(rule.get("max_validity_seconds", 0))):
-            raise ValueError("Payment violates independent custody policy")
+            raise PolicyRefused("CUSTODY_PAYMENT_POLICY", "Payment violates independent custody policy")
         claims = [("x402", value, integer(rule.get("lifetime_micro_usd", 0)))]
         nonce = message["nonce"]
         if isinstance(nonce, str):
@@ -228,7 +232,7 @@ class Policy:
             if (origin not in self.settings.get("siwx_origins", [])
                     or args["chain"] not in self.settings.get("identity_chains", [])
                     or args["wallet_address"].lower() not in {wallet.lower() for wallet in self.settings.get("identity_wallets", [])}):
-                raise ValueError("Identity destination is not authorized by custody policy")
+                raise PolicyRefused("CUSTODY_IDENTITY_POLICY", "Identity destination is not authorized by custody policy")
             return "siwx:" + digest(args), []
         if operation == "sign_marketplace_proof":
             from src.services.wallet_manager import _validate_marketplace_proof
@@ -252,15 +256,15 @@ class Policy:
                 or config["receiver"].lower() != rule.get("receiver", "").lower()
                 or config["receiverAuthorizer"].lower() != rule.get("receiver_authorizer", "").lower()
                 or config["withdrawDelay"] != rule.get("withdraw_delay_seconds")):
-            raise ValueError("Batch channel is not independently authorized")
+            raise PolicyRefused("CUSTODY_CHANNEL_POLICY", "Batch channel is not independently authorized")
         if args["primary_type"] == "ReceiveWithAuthorization":
             request_digest = digest({"operation": "sign_batch_payment", "arguments": args})
             if amount > integer(rule.get("max_deposit_micro_usd", 0)):
-                raise ValueError("Escrow deposit exceeds independent policy")
+                raise PolicyRefused("CUSTODY_DEPOSIT_LIMIT", "Escrow deposit exceeds independent policy")
             if not replay:
                 approval = self.db.execute("SELECT created_at FROM approvals WHERE digest=?", (request_digest,)).fetchone()
                 if not approval or approval[0] < int(time.time()) - 600:
-                    raise ValueError("Escrow deposit requires an exact, recent human approval")
+                    raise PolicyRefused("CUSTODY_DEPOSIT_APPROVAL", "Escrow deposit requires an exact, recent human approval")
                 self.db.execute("DELETE FROM approvals WHERE digest=?", (request_digest,))
             from src.custody.batch import bytes32
             return f"batch-deposit:{config['payer'].lower()}:{chain}:" + bytes32(args['message']['nonce']), [("x402_deposits", amount,
@@ -272,7 +276,7 @@ class Policy:
         # stays counted by the slot's high-water mark and is never revoked here.
         if (amount - reserved > integer(rule.get("max_payment_micro_usd", 0))
                 or amount > integer(rule.get("max_channel_micro_usd", 0))):
-            raise ValueError("Batch voucher exceeds independent payment or channel policy")
+            raise PolicyRefused("CUSTODY_VOUCHER_LIMIT", "Batch voucher exceeds independent payment or channel policy")
         return slot, [("x402", amount, integer(rule.get("lifetime_micro_usd", 0)))]
 
     def _batch_withdrawal(self, args):
@@ -348,16 +352,17 @@ class Policy:
             other = self.db.execute("SELECT 1 FROM signatures WHERE replay_key=? AND digest<>? AND result IS NOT NULL",
                                     (replay_key, request_digest)).fetchone()
             if other and not replay_key.startswith(("tx:", "batch-voucher:", "batch-deposit:")):
-                raise ValueError("A different request already used this signing nonce")
+                raise PolicyRefused("CUSTODY_NONCE_CONFLICT", "A different request already used this signing nonce")
             self._reserve(replay_key, claims)
             self.db.execute("INSERT INTO signatures(replay_key,digest,policy_digest,result) VALUES(?,?,?,NULL)",
                             (replay_key, request_digest, policy_digest))
             self._record(operation, request_digest, "replacement_reserved" if other else "reserved")
             # Commit BEFORE signing: a crash after signing must not release budget.
             self.db.commit()
-        except Exception:
+        except Exception as error:
             self.db.rollback()
-            self._record(operation, request_digest, "refused")
+            self._record(operation, request_digest, "refused",
+                         error.code if isinstance(error, PolicyRefused) else "CUSTODY_REQUEST_REFUSED")
             self.db.commit()
             raise
         try:
