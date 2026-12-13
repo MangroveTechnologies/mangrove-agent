@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from src.shared.errors import (
     AgentError,
     AllocationInsufficient,
@@ -117,3 +116,20 @@ def test_handler_returns_error_response_body():
     r = client.get("/raise-sdk")
     assert r.status_code == 502
     assert r.json()["code"] == "SDK_ERROR"
+
+
+@pytest.mark.parametrize("code", [None, 'UNKNOWN_PRIVATE_CODE', 'DEPOSIT_REVIEW_NOT_FOUND'])
+def test_custody_refusal_survives_http_handler(code):
+    from src.custody.client import CustodyRefused
+    app = FastAPI()
+    app.add_exception_handler(AgentError, agent_error_handler)
+
+    @app.get('/refusal')
+    def refusal():
+        raise CustodyRefused('Custody refused this operation.', code=code)
+
+    response = TestClient(app).get('/refusal')
+    assert response.status_code == 500
+    expected = code if code == 'DEPOSIT_REVIEW_NOT_FOUND' else 'SIGNING_ERROR'
+    assert response.json()['code'] == expected
+    assert 'UNKNOWN_PRIVATE_CODE' not in response.text

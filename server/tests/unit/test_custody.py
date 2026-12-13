@@ -1134,3 +1134,161 @@ def test_readiness_refuses_unrecognized_or_invalid_inputs(custody, args):
     _, _, broker, _ = custody
     with pytest.raises((ValueError, TypeError)):
         broker.dispatch({'operation': 'readiness', 'arguments': args})
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_socket_refusal_reports_only_fixed_reason_and_digest(monkeypatch, known):
+    import threading
+
+    from src.custody import daemon
+    from src.custody.policy import digest
+    from src.custody.refusal_errors import PolicyRefused
+    from src.custody.transport import send
+    secret = "synthetic-secret-must-never-leak"
+    class RefusingBroker:
+        def dispatch(self, request):
+            if known:
+                raise PolicyRefused("CUSTODY_CHANNEL_POLICY", secret)
+            raise RuntimeError(secret)
+    request = {"operation": "sign_batch_payment", "arguments": {"synthetic": "value"}}
+    left, right = socket.socketpair()
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    thread = threading.Thread(target=daemon._handle,
+        args=(left, RefusingBroker(), os.getuid(), threading.Lock(), slots))
+    thread.start()
+    try:
+        send(right, request)
+        response = receive(right)
+    finally:
+        right.close()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert response['code'] == ("CUSTODY_CHANNEL_POLICY" if known else "CUSTODY_REQUEST_REFUSED")
+    assert response['diagnostic_id'] == digest(request)
+    assert secret not in json.dumps(response)
+    assert "arguments" not in response
+
+
+
+def test_refusal_diagnostics_preserve_existing_signed_reservations(custody):
+    from src.custody.policy import digest
+    from src.custody.refusal_errors import PolicyRefused
+    wm, wallet, broker, settings = custody
+    wm.confirm_backup(wallet.address)
+    broker.dispatch(payment(wallet, value=2000))
+    before = broker.policy.db.execute('SELECT * FROM slot_claims').fetchall()
+    rejected = payment(wallet, nonce=2, value=2000)
+    with pytest.raises(PolicyRefused) as error:
+        broker.dispatch(rejected)
+    assert error.value.code == 'CUSTODY_BUDGET_EXHAUSTED'
+    assert broker.policy.db.execute('SELECT * FROM slot_claims').fetchall() == before
+    assert broker.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 1
+    assert broker.policy.db.execute('SELECT digest,outcome,reason_code FROM audit ORDER BY id DESC LIMIT 1').fetchone() == (
+        digest(rejected), 'refused', 'CUSTODY_BUDGET_EXHAUSTED')
+    restarted = Broker(settings)
+    assert restarted.policy.db.execute('SELECT * FROM slot_claims').fetchall() == before
+
+
+
+def test_public_refusal_codes_reject_arbitrary_error_values():
+    from src.custody.client import CustodyRefused
+    from src.custody.refusal_errors import diagnostic_id, public_code
+    assert public_code('private exception') is None
+    assert diagnostic_id('private exception') is None
+    assert CustodyRefused('fixed', code='private exception').code == 'SIGNING_ERROR'
+    assert CustodyRefused('fixed', code='CUSTODY_CHANNEL_POLICY').code == 'CUSTODY_CHANNEL_POLICY'
+
+
+
+def test_existing_audit_schema_migrates_without_changing_signed_state(custody):
+    wm, wallet, broker, settings = custody
+    wm.confirm_backup(wallet.address)
+    request = payment(wallet)
+    signature = broker.dispatch(request)
+    broker.policy.db.execute('ALTER TABLE audit DROP COLUMN reason_code')
+    broker.policy.db.commit()
+    restarted = Broker(settings)
+    assert 'reason_code' in {r[1] for r in restarted.policy.db.execute('PRAGMA table_info(audit)')}
+    assert restarted.dispatch(request) == signature
+
+
+
+def test_client_does_not_reflect_untrusted_refusal_text(monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    from src.config import app_config
+    from src.custody import client
+    monkeypatch.setattr(app_config, 'CUSTODY_SOCKET', '/synthetic/agent.sock')
+    monkeypatch.setattr(app_config, 'CUSTODY_UID', os.getuid() + 100)
+    monkeypatch.setattr(client, 'check_ancestors', lambda *a, **k: None)
+    monkeypatch.setattr(client.Path, 'lstat', lambda *a: SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=os.getuid()+100))
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def settimeout(self, value): pass
+        def connect(self, path): pass
+    monkeypatch.setattr(client.socket, 'socket', lambda *a: Connection())
+    monkeypatch.setattr(client, 'peer_uid', lambda *a: os.getuid()+100)
+    monkeypatch.setattr(client, 'send', lambda *a: None)
+    monkeypatch.setattr(client, 'receive', lambda *a, **k: {
+        'ok': False, 'code': 'CUSTODY_CHANNEL_POLICY', 'diagnostic_id': 'a'*64,
+        'error': 'synthetic private exception'})
+    with pytest.raises(client.CustodyRefused) as error:
+        client.call('sign_batch_payment', {})
+    result = error.value.to_dict()
+    assert result['code'] == 'CUSTODY_CHANNEL_POLICY'
+    assert 'a'*64 in result['message']
+    assert 'synthetic private exception' not in json.dumps(result)
+
+
+def test_unauthorized_peer_gets_no_diagnostics_or_dispatch(monkeypatch):
+    import threading
+    from unittest.mock import Mock
+
+    from src.custody import daemon
+
+    broker = Mock()
+    left, right = socket.socketpair()
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(daemon, 'peer_uid', lambda _: os.getuid() + 1)
+    try:
+        daemon._handle(left, broker, os.getuid(), threading.Lock(), slots)
+        assert receive(right) == {'ok': False, 'error': 'Custody operation refused'}
+    finally:
+        left.close()
+        right.close()
+    broker.dispatch.assert_not_called()
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+@pytest.mark.parametrize('value', [None, 1, True, [], {}, 'private exception', 'A' * 64, 'a' * 63])
+def test_diagnostic_allowlists_refuse_non_public_values(value):
+    from src.custody.refusal_errors import diagnostic_id, public_code
+    from src.custody.review_errors import public_review_code
+
+    assert public_code(value) is None
+    assert public_review_code(value) is None
+    assert diagnostic_id(value) is None
+
+
+def test_audit_upgrade_preserves_all_existing_financial_rows(custody):
+    wm, wallet, broker, settings = custody
+    wm.confirm_backup(wallet.address)
+    request = payment(wallet, nonce=37, value=2000)
+    broker.dispatch(copy_request(request))
+    tables = ('usage', 'slot_claims', 'signatures', 'approvals')
+    before = {table: broker.policy.db.execute('SELECT * FROM ' + table).fetchall() for table in tables}
+    audit = broker.policy.db.execute('SELECT id,at,operation,digest,outcome,policy_digest FROM audit').fetchall()
+    broker.policy.db.execute('ALTER TABLE audit DROP COLUMN reason_code')
+    broker.policy.db.commit()
+    restarted = Broker(settings)
+    try:
+        assert {table: restarted.policy.db.execute('SELECT * FROM ' + table).fetchall() for table in tables} == before
+        assert restarted.policy.db.execute('SELECT id,at,operation,digest,outcome,policy_digest FROM audit').fetchall() == audit
+        assert all(row[0] is None for row in restarted.policy.db.execute('SELECT reason_code FROM audit'))
+    finally:
+        restarted.policy.db.close()

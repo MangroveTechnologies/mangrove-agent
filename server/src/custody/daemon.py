@@ -100,6 +100,7 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
     try:
         with connection:
             connection.settimeout(READ_DEADLINE_SECONDS)
+            request = None
             try:
                 if peer_uid(connection) != agent_uid:
                     raise ValueError("Unauthorized custody peer")
@@ -107,10 +108,22 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                 with dispatch_lock:
                     result = broker.dispatch(request)
                 send(connection, {"ok": True, "result": result})
-            except Exception:
+            except Exception as error:
                 # Never reflect a request, signature, internal exception or secret.
+                response = {"ok": False, "error": "Custody operation refused"}
+                from src.custody.policy import digest
+                from src.custody.refusal_errors import PolicyRefused, public_code
+                if isinstance(request, dict) and str(request.get('operation', '')).startswith('sign'):
+                    response['code'] = (public_code(error.code) if isinstance(error, PolicyRefused)
+                                        else None) or 'CUSTODY_REQUEST_REFUSED'
+                    # Same digest as the signing audit; no arguments or secrets are exposed.
+                    try:
+                        response['diagnostic_id'] = digest(request)
+                    except (ValueError, TypeError):
+                        pass
+
                 try:
-                    send(connection, {"ok": False, "error": "Custody operation refused"})
+                    send(connection, response)
                 except (OSError, ValueError):
                     pass  # The client disconnected or stalled; it gets no response.
     finally:
