@@ -95,3 +95,20 @@ def test_sudo_inspection_prefers_system_binary_over_caller_path(installer, monke
     monkeypatch.setattr(installer.subprocess, 'run', inspect)
     installer.require_no_sudo_authority('agent')
     assert inspect.call_args.args[0][0] == '/usr/bin/sudo'
+
+
+@pytest.mark.parametrize('human_uid', [0, 501, 502])
+def test_human_enrollment_refuses_shared_or_root_identity_before_writes(installer, monkeypatch, human_uid):
+    from unittest.mock import Mock
+
+    args = installer.argument_parser('linux').parse_args([
+        '--custody-user', 'custody', '--agent-user', 'agent', '--human-user', 'human'])
+    accounts = {'custody': SimpleNamespace(pw_uid=501), 'agent': SimpleNamespace(pw_uid=502),
+                'human': SimpleNamespace(pw_uid=human_uid)}
+    monkeypatch.setattr(installer.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(installer.pwd, 'getpwnam', lambda name: accounts[name])
+    create = Mock(side_effect=AssertionError('Invalid roles must never write installation state'))
+    monkeypatch.setattr(installer.Path, 'mkdir', create)
+    with pytest.raises(ValueError, match='distinct non-root'):
+        installer.install(args)
+    create.assert_not_called()

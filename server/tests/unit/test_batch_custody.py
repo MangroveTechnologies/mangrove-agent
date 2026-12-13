@@ -127,6 +127,8 @@ def test_voucher_jump_and_unknown_receiver_refused(channel, tmp_path):
 
 def test_deposit_needs_human_approval_and_does_not_count_as_tool_spend(channel, tmp_path):
     p = policy(channel, tmp_path)
+    # Funding now allocates inside the total allowance, independently of exact approval.
+    p._base_settings['x402_batch']['lifetime_micro_usd'] = 10_000_000
     args = deposit(channel)
     validate(**args)
     with pytest.raises(ValueError, match='human approval'):

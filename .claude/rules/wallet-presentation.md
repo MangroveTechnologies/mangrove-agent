@@ -40,23 +40,20 @@ because an address appears in a router allowlist.
 
 ## Creation, import and backup
 
-`create_wallet` returns its public address, metadata, `backup_required`, and a
-human-admin backup command. Its deprecated `vault_token` is empty and TTL is zero.
-Do not tell the user to redeem a token or use the retired reveal/stash helpers.
-Display the address in a copy-friendly code block with the network and correct
-explorer: Base mainnet `https://basescan.org/address/ADDRESS`, Base Sepolia
-`https://sepolia.basescan.org/address/ADDRESS`, and the appropriate XRPL explorer.
+The agent's `create_wallet` and `import_wallet` are retired compatibility tools.
+The independently enrolled human creates a wallet using the protected
+`custody-human.py --config POLICY create` terminal command (Base Sepolia by
+default). The agent must never execute this command or capture its terminal.
+Creation returns only a public address and grants no spending permission.
 
-Tell the human administrator to use the protected installation's
-`custody-service.py admin --config POLICY backup ADDRESS`, save the secret outside
-the agent, then run `confirm-backup ADDRESS`. The exact interpreter and absolute
-paths are set by the human installation; see docs/custody.md. The general agent
-must not run these privileged commands, collect their output or elevate itself.
-
-For import, direct the human administrator to `admin ... import` in that separate
-terminal, then select the returned public address. Do not collect a raw secret,
-read a handoff file, or call the deprecated `import_wallet` tool. Never claim a
-user has an independent backup merely because an ordinary agent set a flag.
+Backup, import and confirmation remain available through the separate custody
+administrator's `custody-service.py admin --config POLICY` commands. The human
+uses `backup ADDRESS`, saves the secret outside the agent, then separately runs
+`confirm-backup ADDRESS`. Import accepts a hidden terminal prompt, never chat.
+No agent RPC creates/imports wallets or confirms backup. Refresh `list_wallets`
+after the human finishes and show the public address with its exact network.
+See docs/human-wallet-approvals.md for enrollment and limit approvals. Desktop
+installation and guided funding are separate pending features.
 
 Preserve legacy databases, master keys and recovery copies until the explicit
 human migration validates identities, backups and custody signing. Active legacy

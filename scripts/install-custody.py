@@ -84,6 +84,9 @@ def install(args):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
     from src.custody.transport import check_no_extended_acl
     custody, agent = pwd.getpwnam(args.custody_user), pwd.getpwnam(args.agent_user)
+    human = pwd.getpwnam(args.human_user) if getattr(args, "human_user", None) else None
+    if human is not None and (human.pw_uid <= 0 or human.pw_uid in {custody.pw_uid, agent.pw_uid}):
+        raise ValueError("Human, custody and agent must be distinct non-root OS users")
     os.umask(0o022)
     if custody.pw_uid == agent.pw_uid or min(custody.pw_uid, agent.pw_uid) <= 0:
         raise ValueError("Custody and agent must be distinct non-root OS users")
@@ -134,6 +137,8 @@ def install(args):
     policy = {"custody_uid": custody.pw_uid, "agent_uid": agent.pw_uid,
               "state_dir": str(state), "socket_path": str(socket_dir / "agent.sock"),
               "policy": {"swap_rules": [], "x402": {}, "siwx_origins": [], "identity_chains": [], "identity_wallets": []}}
+    if human is not None:
+        policy.update(human_uid=human.pw_uid, human_socket_path=str(socket_dir / "human.sock"))
     policy_path = config_home / "policy.json"
     policy_path.write_text(json.dumps(policy, indent=2) + "\n")
     command = [str(python), "-I", str(destination / "scripts/custody-service.py"), "daemon", "--config", str(policy_path)]
@@ -150,6 +155,7 @@ def argument_parser(platform=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--custody-user", required=True)
     parser.add_argument("--agent-user", required=True)
+    parser.add_argument("--human-user", help="Separate human OS account for the protected approval terminal")
     mac = (platform or sys.platform) == "darwin"
     parser.add_argument("--destination", default="/Library/MangroveCustody/app" if mac else "/opt/mangrove-custody")
     parser.add_argument("--config-home", default="/Library/MangroveCustody/configuration" if mac else "/etc/mangrove-custody")

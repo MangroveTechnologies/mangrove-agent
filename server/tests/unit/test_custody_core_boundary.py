@@ -1,0 +1,44 @@
+"""Security and route boundaries for the independently usable approval core."""
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from src.custody import human_channel, receipt_transport
+from src.custody.daemon import Broker
+from src.custody.policy import canonical
+
+from tests.unit.test_spending_approvals import approvals, propose  # noqa: F401
+
+
+def test_wrong_key_ack_never_activates_spending(approvals, monkeypatch):  # noqa: F811 -- fixture injection
+    a = approvals
+    request = propose(a)
+    body = dict(approval_id=request['approval_id'], revision=request['revision'],
+                status='recorded', recorded_at='2026-12-02T00:00:00+00:00')
+    body['signature'] = Ed25519PrivateKey.generate().sign(
+        ('Mangrove approval acknowledgment v1\n' + canonical(body)).encode()).hex()
+    monkeypatch.setattr(receipt_transport, 'post_json', lambda *args, **kwargs:
+                        httpx.Response(200, json=body, request=httpx.Request('POST', 'https://service.example')))
+    assert a.store.approve(request['approval_id'], request['revision'])['state'] == 'approved_pending_sync'
+    assert a.store.status(a.wallet, 84532)['total_limit_micro_usd'] == 10_000_000
+
+
+@pytest.mark.parametrize('operation', ['guided_setup_status', 'guided_setup_report', 'guided_accounting_report',
+                                       'propose_escrow_review', 'escrow_review_status', 'approve', 'refresh_accounting'])
+def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation):  # noqa: F811 -- fixture injection
+    broker = object.__new__(Broker)
+    broker.policy = approvals.policy
+    with pytest.raises(ValueError, match='not available'):
+        broker.dispatch({'operation': operation, 'arguments': {}})
+
+
+@pytest.mark.parametrize('operation', ['guided_approve', 'verification_sign', 'authority_approve',
+                                       'approve_escrow_request'])
+def test_human_core_does_not_register_future_operations(monkeypatch, operation):
+    monkeypatch.setattr(human_channel, 'HumanApprovals', Mock())
+    monkeypatch.setattr(human_channel, 'SpendingApprovals', Mock())
+    broker = human_channel.HumanBroker(SimpleNamespace(policy=Mock(), settings={}))
+    with pytest.raises(ValueError, match='not available'):
+        broker.dispatch({'operation': operation, 'arguments': {}})

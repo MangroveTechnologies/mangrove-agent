@@ -2,7 +2,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MANGROVE_SECURITY_E2E=1 PIP_NO_CACHE_DIR=1
 RUN groupadd -g 22001 custody && useradd -u 22001 -g 22001 -M -s /usr/sbin/nologin custody \
  && groupadd -g 22002 agent && useradd -u 22002 -g 22002 -M -s /usr/sbin/nologin agent \
- && groupadd -g 22003 outsider && useradd -u 22003 -g 22003 -M -s /usr/sbin/nologin outsider
+ && groupadd -g 22003 outsider && useradd -u 22003 -g 22003 -M -s /usr/sbin/nologin outsider \
+ && groupadd -g 22004 human && useradd -u 22004 -g 22004 -M -s /usr/sbin/nologin human
 COPY server/requirements.lock /opt/requirements.lock
 RUN pip install --no-cache-dir -r /opt/requirements.lock && chmod -R go-w /usr/local
 WORKDIR /opt/mangrove
