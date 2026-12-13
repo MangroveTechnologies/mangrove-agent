@@ -177,6 +177,8 @@ jobs:
         run: >-
           ruff check --config server/pyproject.toml
           scripts/custody-service.py scripts/custody-retire-legacy.py scripts/custody-human.py
+          scripts/custody-authority-correction.py scripts/custody-reconcile-funding.py
+          server/tests/unit/test_guided_terminal.py
           server/tests/unit/test_human_terminal.py server/tests/unit/test_accounting_chain.py
           server/tests/unit/test_custody_core_boundary.py
           scripts/custody-receipt-http.py server/tests/unit/test_receipt_transport.py

@@ -261,7 +261,7 @@ class CustodialSigner:
         return reservation
 
 
-def resolve_payer_wallet(wallet_address: str | None = None) -> str:
+def resolve_payer_address(wallet_address: str | None = None) -> str:
     """Pick the wallet a payment is signed with: explicit arg, then config.
 
     Raises rather than guessing when neither is set. Spending money is not
@@ -280,6 +280,15 @@ def resolve_payer_wallet(wallet_address: str | None = None) -> str:
             ),
         )
     return _checksum(candidate)
+
+
+def resolve_payer_wallet(wallet_address: str | None = None) -> str:
+    """Resolve a payment wallet and require custody acknowledgment for use."""
+    address = resolve_payer_address(wallet_address)
+    from src.custody import client as custody_client
+    if custody_client.configured():
+        custody_client.call('wallet_selection_check', {'wallet_address': address})
+    return address
 
 
 def build_payment_client(
@@ -364,7 +373,7 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     reason, correlation = _safe_uncertain_metadata(structured)
     receipt = metadata.get(MCP_PAYMENT_RESPONSE_META_KEY)
     settlement = None
-    if reservations and valid_settlement(receipt, payer=payer, network=get_network()):
+    if reservations and not _batch_receipt(receipt) and valid_settlement(receipt, payer=payer, network=get_network()):
         settlement = {key: receipt[key] for key in ("success", "transaction", "payer", "network")}
     elif reservations:
         from src.services.batch_payer import accept_receipt
@@ -381,8 +390,10 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     if isinstance(recovery, dict) and recovery.get('state') == 'pending' and settlement is None:
         from src.services.batch_payer import pending_authorization
         if pending_authorization(reservation_ids=reservations):
-            result.payment_scheme, result.payment_state = 'batch-settlement', 'pending'
-            return result  # Accepted job result; retain authorization and recovery identity.
+            from dataclasses import replace
+            # PaymentResult is frozen. Preserve accepted pending status without
+            # converting it into an exception; keep the original reservation.
+            return replace(result, payment_scheme='batch-settlement', payment_state='pending')
     from types import SimpleNamespace
     try:
         _reconcile_budget(SimpleNamespace(reservations=reservations), result, settlement=settlement, url=resource)
@@ -996,6 +1007,13 @@ def _translate_payment_error(
     )
 
 
+def _batch_receipt(receipt):
+    # A first-tool receipt can carry the funding transaction. That transaction
+    # proves escrow funding, not collection of the tool's billed amount.
+    return isinstance(receipt, dict) and (receipt.get('scheme') == 'batch-settlement'
+        or isinstance(receipt.get('extra'), dict) and bool({'channelState', 'depositState'} & receipt['extra'].keys()))
+
+
 def decode_settlement(response: httpx.Response, *, payer: str | None = None,
                       network: str | None = None, operation_id: str | None = None) -> dict | None:
     """Return a validated server receipt, or None for an uncertain outcome."""
@@ -1008,7 +1026,7 @@ def decode_settlement(response: httpx.Response, *, payer: str | None = None,
     except (ValueError, RecursionError):
         _log.warning("x402.settlement.undecodable")
         return None
-    if not valid_settlement(decoded, payer=payer, network=network):
+    if _batch_receipt(decoded) or not valid_settlement(decoded, payer=payer, network=network):
         from src.services.batch_payer import accept_receipt
         batch = accept_receipt(decoded, operation_id=operation_id, payer=payer, network=network)
         if batch is not None:

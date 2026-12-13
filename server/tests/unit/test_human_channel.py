@@ -141,3 +141,32 @@ def test_remote_facade_never_invokes_local_wallet_controller():
     remote = human_client.RemoteApprovals(client)
     remote.import_wallet('synthetic-secret', 'Base Sepolia (test funds)')
     client.call.assert_called_once_with('import_wallet', {'secret': 'synthetic-secret', 'network_name': 'Base Sepolia (test funds)'})
+
+
+def test_escrow_queue_approval_binds_reviewed_revision_before_mutation(monkeypatch):
+    from src.custody import human_channel
+    controller = Mock()
+    monkeypatch.setattr(human_channel, 'HumanApprovals', Mock(return_value=controller))
+    monkeypatch.setattr(human_channel, 'SpendingApprovals', Mock())
+    broker = human_channel.HumanBroker(SimpleNamespace(policy=Mock(), settings={}))
+    queue = Mock()
+    queue.get_escrow.return_value = {'state': 'pending', 'revision': 'old', 'request': {'exact': 'terms'}}
+    monkeypatch.setattr(broker, '_escrow', lambda: queue)
+    guide = Mock()
+    monkeypatch.setattr(broker, '_guide', lambda: guide)
+    with pytest.raises(ValueError, match='changed'):
+        broker.approve_escrow_request('request-id', 'changed')
+    controller.approve_escrow.assert_not_called()
+    queue.mark_escrow.assert_not_called()
+    guide.check_funding_approval.assert_not_called()
+    guide.check_funding_approval.side_effect = ValueError('Insufficient verified balance')
+    with pytest.raises(ValueError, match='balance'):
+        broker.approve_escrow_request('request-id', 'old')
+    controller.approve_escrow.assert_not_called()
+    queue.mark_escrow.assert_not_called()
+    guide.check_funding_approval.side_effect = None
+    broker.approve_escrow_request('request-id', 'old')
+    guide.check_funding_approval.assert_called_with('request-id', 'old')
+    reviewed = controller.approve_escrow.call_args.args[0]
+    assert reviewed.request_json == '{"exact":"terms"}' and reviewed.revision == 'old'
+    queue.mark_escrow.assert_called_once_with('request-id', 'old', 'approved')

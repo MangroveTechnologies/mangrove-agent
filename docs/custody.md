@@ -542,3 +542,28 @@ commitments. Pending deposits, uncertain signatures and unknown external escrow
 remain held. Verified accounting cannot itself release signing exposure or grant
 permission. The daemon retries previously approved receipts and public audit
 events without requiring a desktop app or repeating the human action.
+
+## Guided funding and durable recovery
+
+The independently enrolled human can use `custody-human.py --config <policy.json>`
+with `guided-status`, `guided-balance`, and `guided-select <address>` to inspect
+and select a backed-up wallet. `guided-plan --total <micro-USDC> --funding
+<micro-USDC>` proposes exact allowance and deposit amounts; it does not approve
+or move funds. Read the full returned plan before `guided-approve <plan-id>`.
+The terminal displays the current plan and asks for explicit confirmation; custody
+checks its review digest again. Use `guided-cancel <plan-id>` or
+`guided-retry <plan-id>` to act on the same durable plan.
+
+The restricted agent resumes only approved work and reports public status.
+Selection acknowledgments, allowance activation and exact deposit review remain
+separate guards. For a pending escrow request, `escrow-approve <request-id>`
+and `escrow-reject <request-id>` display the exact request and bind the action
+to its revision. Approval is not proof that funds moved. Uncertain submissions
+retain their original identities and holds; expiry requires reconciliation.
+
+Setup observes guided status when supported and retains the legacy workflow
+otherwise. It does not grant human approval. See
+[x402 payment uncertainty](x402-payment-uncertainty.md) for recovery behavior.
+The authority-correction and funding-provenance helper scripts use the existing
+macOS policy path; run them only from the independently enrolled human session.
+Desktop approval UI and verification tools remain separate follow-up work.
