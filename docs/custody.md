@@ -511,3 +511,19 @@ and returns a copy of the same reviewed mapping. Only Base mainnet (8453) and
 Base Sepolia (84532) are included. Configuration cannot add a chain or substitute
 a token, and a token from the wrong chain is still refused. This refactor does
 not change signing, approval, network-selection or spending behavior.
+
+## Signed public audit contract
+
+`src.custody.audit_protocol` defines the shared public event format used by the
+custody client and backend. It validates exact envelope fields, canonical IDs,
+allowed action/outcome pairs, bounded public details, the intended service
+origin, device/public-key binding, and an Ed25519 signature over a versioned
+domain. Unknown fields, including secret-bearing details, are refused even
+when the envelope has a valid device signature.
+
+A device signature identifies the enrolled device key; it does not prove human
+approval or OS-user identity and does not authorize spending. This contract
+module alone creates no identity key, writes no audit records, enables no RPC,
+and sends no events. Durable outbox delivery and human-action integration are
+separate changes. Receipt acknowledgments and enrollment use distinct signing
+domains so those signatures cannot stand in for audit events.
