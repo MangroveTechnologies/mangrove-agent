@@ -178,6 +178,7 @@ jobs:
           ruff check --config server/pyproject.toml
           scripts/custody-service.py scripts/custody-retire-legacy.py scripts/custody-human.py
           scripts/custody-authority-correction.py scripts/custody-reconcile-funding.py
+          scripts/custody-test-channel.py scripts/custody-verify-funding.py scripts/wallet-funding-diagnostic.py
           server/tests/unit/test_guided_terminal.py
           server/tests/unit/test_human_terminal.py server/tests/unit/test_accounting_chain.py
           server/tests/unit/test_custody_core_boundary.py
