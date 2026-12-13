@@ -25,7 +25,7 @@ def propose(approval_id: str, total_limit_usdc: str) -> dict:
         raise ValidationError('Enter an exact nonnegative USDC total with at most six decimal places.') from None
     record = client.call('propose_spending_limit', {'approval_id': approval_id, **_identity(),
                                                  'total_limit_micro_usd': int(amount)})
-    return {**record, 'next_step': 'Review in the independent protected wallet approval terminal. Chat cannot approve.',
+    return {**record, 'next_step': 'Review in the independent protected wallet approval screen. Chat cannot approve.',
             'escrow_funding_authorized': False}
 
 

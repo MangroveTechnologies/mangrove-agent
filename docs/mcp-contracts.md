@@ -22,7 +22,7 @@ Local tools exist because they need things only the user's machine has: keys, wa
 local database, the scheduler and venue connections.
 
 - Discovery and identity: `status`, `list_tools`, `set_agent_name`.
-- Wallets: `list_wallets` returns public metadata only, with no export capability. `create_wallet` and `import_wallet` are compatibility tools that refuse agent authority; humans create/import in the independent protected custody terminal, then refresh the wallet list.
+- Wallets: `list_wallets` returns public metadata only, with no export capability. `create_wallet` and `import_wallet` are compatibility tools that refuse agent authority; humans create/import in the independent protected custody screen, then refresh the wallet list.
 - DEX execution: `execute_swap` (needs `confirm=true` and an explicit `slippage_pct` of at
   most 0.0025).
 - Kraken: `cex_status`, `cex_connect_kraken`, `cex_balances`, `cex_validate_order`,

@@ -490,8 +490,8 @@ def create_wallet(
     """Create and encrypt a wallet inside the dedicated custody service. Returns public metadata and human backup instructions, with an empty deprecated vault_token field."""
     if not custody_runtime.active():
         raise SigningError(
-            "Wallet creation requires a separate human approval in the protected human approval terminal.",
-            suggestion="Use the protected custody-human.py creation command or the independent administrator import command, then refresh the wallet list. This does not authorize spending.",
+            "Wallet creation requires a separate human approval in the protected wallet screen.",
+            suggestion="Open Wallets and backups in the independent custody approval screen, create or import the wallet, then refresh the wallet list. This does not authorize spending.",
         )
     chain_normalized = chain.lower()
     if chain_normalized == "xrpl":
