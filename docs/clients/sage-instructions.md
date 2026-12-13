@@ -360,7 +360,7 @@ from verified current results, never infer control from local row presence.
 
 ## SOURCE: .claude/rules/risk-management.md
 
-<!-- sha256: 806f99d6a1416299c1a3129cb84c966287ff48ad8b6a5111db84f392b4f1fd86 -->
+<!-- sha256: f836c1ae60b0c1c9fb536c1029767a71a6dd4e9fbe1f94773bbe55fed01a9cdf -->
 
 # Risk Management -- What Happens Behind the Scenes
 
@@ -498,7 +498,7 @@ Chat may propose a spending change, but independent human approval is required.
    spending, not a fresh period or escrow deposit. Reuse the UUID after an
    uncertain outcome.
 4. The human reviews the exact terms in the independent protected approval
-   terminal. Chat messages and `confirm=true` cannot approve. The general agent must
+   screen. Chat messages and `confirm=true` cannot approve. The general agent must
    not launch privileged commands or collect approval-window contents.
 5. Use **`x402_spending_limit_status`** to inspect synchronization. An approved
    request waiting for MangroveAI acknowledgment is not active. The acknowledged

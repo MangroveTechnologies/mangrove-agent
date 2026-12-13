@@ -59,7 +59,7 @@ async def list_spend_payments(
 @router.post("/reset", summary="Retired budget reset (independent approval required)")
 async def reset_spend_cap(body: SpendResetRequest | None = None) -> dict:
     """Retired: an agent API credential is not human payment consent."""
-    raise HTTPException(status_code=410, detail="Chat cannot approve or reset wallet spending. Request a spending-limit change and review it in the protected approval terminal.")
+    raise HTTPException(status_code=410, detail="Chat cannot approve or reset wallet spending. Request a spending-limit change and review it in the protected approval screen.")
 
 
 class SpendingLimitRequest(BaseModel):

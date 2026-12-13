@@ -134,7 +134,7 @@ Chat may propose a spending change, but independent human approval is required.
    spending, not a fresh period or escrow deposit. Reuse the UUID after an
    uncertain outcome.
 4. The human reviews the exact terms in the independent protected approval
-   terminal. Chat messages and `confirm=true` cannot approve. The general agent must
+   screen. Chat messages and `confirm=true` cannot approve. The general agent must
    not launch privileged commands or collect approval-window contents.
 5. Use **`x402_spending_limit_status`** to inspect synchronization. An approved
    request waiting for MangroveAI acknowledgment is not active. The acknowledged

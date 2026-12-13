@@ -230,7 +230,7 @@ def _register_wallet(server: FastMCP) -> None:
         """Retired compatibility tool: agents cannot create wallets.
 
         The human separately approves creation in the protected custody approval
-        terminal, then confirms backup there. Refresh list_wallets afterward to
+        screen, then confirms backup there. Refresh list_wallets afterward to
         select the public address. Installation grants no wallet or spending consent.
         """
         if not _require(api_key):
@@ -246,7 +246,7 @@ def _register_wallet(server: FastMCP) -> None:
         name="create_wallet",
         description=(
             "Retired compatibility tool. The human creates a wallet in the protected "
-            "custody approval terminal, separately confirms backup, then refreshes list_wallets. "
+            "custody approval screen, separately confirms backup, then refreshes list_wallets. "
             "Agent calls cannot create keys or approve spending."
         ),
         access="auth",
@@ -619,7 +619,7 @@ def _register_x402_spend(server: FastMCP) -> None:
         return _err(
             "INDEPENDENT_APPROVAL_REQUIRED",
             "Chat cannot approve or reset wallet spending.",
-            "Use x402_spending_limit_request, then review in the protected human approval terminal.",
+            "Use x402_spending_limit_request, then review in the protected human approval screen.",
             status=410,
         )
 
@@ -646,7 +646,7 @@ def _register_x402_spend(server: FastMCP) -> None:
         """Propose a total lifetime USDC allowance; this does not approve it.
 
         Reuse the UUID after an uncertain response. Show spending history first.
-        Human review happens in the protected terminal, independently of chat.
+        Human review happens in the protected screen, independently of chat.
         Existing usage remains counted; wallet setup and escrow deposits are separate.
         """
         if not _require(api_key):
