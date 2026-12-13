@@ -25,8 +25,8 @@ def test_wrong_key_ack_never_activates_spending(approvals, monkeypatch):  # noqa
     assert a.store.status(a.wallet, 84532)['total_limit_micro_usd'] == 10_000_000
 
 
-@pytest.mark.parametrize('operation', ['guided_setup_status', 'guided_setup_report', 'guided_accounting_report',
-                                       'propose_escrow_review', 'escrow_review_status', 'approve', 'refresh_accounting'])
+@pytest.mark.parametrize('operation', ['approve', 'reject', 'enrollment_approve', 'guided_approve',
+                                       'authority_approve', 'approve_escrow_request', 'refresh_accounting', 'verification_sign'])
 def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation):  # noqa: F811 -- fixture injection
     broker = object.__new__(Broker)
     broker.policy = approvals.policy
@@ -34,11 +34,35 @@ def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation
         broker.dispatch({'operation': operation, 'arguments': {}})
 
 
-@pytest.mark.parametrize('operation', ['guided_approve', 'verification_sign', 'authority_approve',
-                                       'approve_escrow_request'])
+@pytest.mark.parametrize('operation', ['verification_sign', 'verification_prepare', 'verification_record'])
 def test_human_core_does_not_register_future_operations(monkeypatch, operation):
     monkeypatch.setattr(human_channel, 'HumanApprovals', Mock())
     monkeypatch.setattr(human_channel, 'SpendingApprovals', Mock())
     broker = human_channel.HumanBroker(SimpleNamespace(policy=Mock(), settings={}))
     with pytest.raises(ValueError, match='not available'):
         broker.dispatch({'operation': operation, 'arguments': {}})
+
+
+@pytest.mark.parametrize('operation,method,arguments', [
+    ('guided_setup_status', 'status', {'agent': True}),
+    ('guided_setup_report', 'report', {}),
+    ('guided_accounting_report', 'report_accounting', {}),
+    ('propose_escrow_review', 'propose_escrow', {}),
+    ('escrow_review_status', 'get_escrow', {}),
+])
+def test_agent_guided_routes_preserve_implementation_guards(approvals, monkeypatch, operation, method, arguments):  # noqa: F811
+    from src.custody import action_requests, guided_setup
+    guarded = Mock()
+    getattr(guarded, method).side_effect = ValueError('Exact request refused by guarded implementation')
+    factory = Mock(return_value=guarded)
+    target, name = ((action_requests, 'ActionRequests') if operation in {'propose_escrow_review', 'escrow_review_status'}
+                    else (guided_setup, 'GuidedSetup'))
+    monkeypatch.setattr(target, name, factory)
+    broker = object.__new__(Broker)
+    broker.policy = approvals.policy
+    before = list(broker.policy.db.iterdump())
+    with pytest.raises(ValueError, match='Exact request refused'):
+        broker.dispatch({'operation': operation, 'arguments': {}})
+    factory.assert_called_once_with(broker.policy)
+    getattr(guarded, method).assert_called_once_with(**arguments)
+    assert list(broker.policy.db.iterdump()) == before

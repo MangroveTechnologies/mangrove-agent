@@ -2680,8 +2680,10 @@ def test_normal_setup_prepares_exact_amount_or_resumes_pending(monkeypatch, tmp_
         return '5'
     monkeypatch.setattr('builtins.input', answer)
     calls = []
-    def request(cfg, path, body):
+    def request(cfg, path, body=None):
         calls.append((path, body))
+        if path.endswith('/approval'):
+            return {'state': 'rejected'}
         return {'depositId': '00000000-0000-0000-0000-000000000001',
                 'approvalRequest': {'arguments': {'message': {'value': 5000000}}}}
     monkeypatch.setattr(setup, 'request', request)
@@ -2689,7 +2691,8 @@ def test_normal_setup_prepares_exact_amount_or_resumes_pending(monkeypatch, tmp_
                        'X402_PAYER_WALLET': ADDR, 'X402_NETWORK': 'eip155:84532'})
     assert len(prompts) == (0 if pending else 1)
     assert calls == [('/api/v1/agent/x402/channel/deposit/prepare',
-                      {'top_up': False} if pending else {'top_up': False, 'amount_usdc': '5'})]
+                      {'top_up': False} if pending else {'top_up': False, 'amount_usdc': '5'}),
+                     ('/api/v1/agent/x402/channel/deposit/00000000-0000-0000-0000-000000000001/approval', None)]
 
 
 def test_setup_escrow_failure_does_not_become_empty_balance(monkeypatch):
@@ -2746,3 +2749,28 @@ def test_shell_preserves_live_setup_owner_without_writing_config(checkout):
     assert result.returncode != 0
     assert (lock / 'pid').read_text() == str(os.getpid())
     assert not (repo / 'server/src/config/local-config.json').exists()
+
+
+@pytest.mark.parametrize('decision', ['approved', 'rejected', 'expired'])
+def test_guided_deposit_resumes_only_exact_human_approved_id(monkeypatch, tmp_path, decision):
+    identifier = '00000000-0000-0000-0000-000000000001'
+    monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(setup, 'CONFIG', tmp_path / 'config.json')
+    monkeypatch.setattr(setup, 'escrow_status', lambda _: {'channels': [], 'pendingDeposits': []})
+    monkeypatch.setattr('builtins.input', lambda _: '5')
+    monkeypatch.setattr(setup.time, 'sleep', lambda _: None)
+    states = iter(['pending', decision])
+    calls = []
+    def request(_cfg, path, body=None):
+        calls.append((path, body))
+        if path.endswith('/prepare'):
+            return {'depositId': identifier, 'approvalRequest': {'arguments': {'message': {'value': 5000000}}}}
+        if path.endswith('/approval'):
+            assert identifier in path
+            return {'state': next(states)}
+        assert path.endswith('/' + identifier + '/submit') and decision == 'approved'
+        return {'state': 'submitted'}
+    monkeypatch.setattr(setup, 'request', request)
+    setup.escrow_command({'MANGROVE_ACCESS_MODE': 'x402', 'X402_BATCH_ENABLED': True}, 'prepare', auto_submit=True)
+    assert sum(path.endswith('/prepare') for path, _ in calls) == 1
+    assert sum(path.endswith('/submit') for path, _ in calls) == (1 if decision == 'approved' else 0)

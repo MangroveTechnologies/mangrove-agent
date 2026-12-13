@@ -14,6 +14,7 @@ from pathlib import Path
 from src.custody.bootstrap import initialize, validate_human_channel
 from src.custody.policy import Policy
 from src.custody.reconciliation import Reconciliation
+from src.custody.review_errors import ReviewRefused, public_review_code
 from src.custody.transport import peer_uid, receive, send
 
 
@@ -41,6 +42,24 @@ class Broker:
         if operation == 'wallet_selection_check':
             from src.custody.wallet_selection import require_ready
             return require_ready(self.policy, **arguments)
+        if operation == 'propose_escrow_review':
+            from src.custody.action_requests import ActionRequests
+            return ActionRequests(self.policy).propose_escrow(**arguments)
+        if operation == 'escrow_review_status':
+            from src.custody.action_requests import ActionRequests
+            return ActionRequests(self.policy).get_escrow(**arguments)
+        if operation in {'guided_setup_status', 'guided_setup_report', 'guided_accounting_report'}:
+            from src.custody.guided_setup import GuidedSetup
+            guide = GuidedSetup(self.policy)
+            if operation == 'guided_setup_status' and not arguments:
+                return guide.status(agent=True)
+            if operation == 'guided_setup_report':
+                return guide.report(**arguments)
+            if operation == 'guided_accounting_report':
+                result = guide.report_accounting(**arguments)
+                self.notify_selection()
+                return result
+            raise ValueError('Invalid guided setup inspection')
         if operation in {"propose_spending_limit", "spending_limit_status", "spending_request_status"}:
             from src.custody.spending_approvals import SpendingApprovals
             approvals = SpendingApprovals(self.policy)
@@ -156,6 +175,16 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                     except (ValueError, TypeError):
                         pass
 
+                if (isinstance(error, ReviewRefused) and isinstance(request, dict)
+                        and request.get('operation') in {'guided_setup_report', 'propose_escrow_review', 'escrow_review_status'}
+                        and public_review_code(error.code)):
+                    response['code'] = error.code
+                from src.custody.human_channel import HumanBroker
+                from src.custody.plan_errors import PlanRefused, details
+                if (isinstance(broker, HumanBroker) and isinstance(error, PlanRefused)
+                        and isinstance(request, dict) and request.get('operation') in {'guided_plan', 'guided_budget_plan'}):
+                    response['plan_code'] = error.code
+                    response['amounts'] = details(error.amounts)
                 try:
                     send(connection, response)
                 except (OSError, ValueError):

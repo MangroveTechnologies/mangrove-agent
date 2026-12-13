@@ -1,6 +1,6 @@
 """Read-only identity of the configured default x402 payer.
 
-Use the payment path's resolver, never wallet ordering, labels or balances.
+Use the payment path's address resolver (without payment authorization), never wallet ordering, labels or balances.
 Only authenticated surfaces expose this wallet metadata. No signing, secret
 retrieval, balance calls or budget changes are performed here.
 """
@@ -13,10 +13,10 @@ from src.shared.x402.config import get_network, get_payer_wallet
 def configured_payer_address() -> str | None:
     if not get_payer_wallet().strip():
         return None
-    from src.services.x402_payer import resolve_payer_wallet
+    from src.services.x402_payer import resolve_payer_address
 
     try:
-        return resolve_payer_wallet()
+        return resolve_payer_address()
     except ValidationError:
         # Never echo an invalid raw config value (it could contain a secret).
         return None

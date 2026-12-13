@@ -1014,6 +1014,48 @@ def wait_for_backup(cfg, addr):
             return False
 
 
+def guided_status(cfg):
+    """Capability discovery only; legacy custody keeps its existing workflow."""
+    if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or not cfg.get('CUSTODY_SOCKET'):
+        return None
+    try:
+        result = request(cfg, '/api/v1/agent/wallet/guided-setup')
+    except SetupError as error:
+        if 'HTTP 404' in str(error):
+            return None
+        raise
+    return result if isinstance(result, dict) and result.get('supported') is True else None
+
+
+def guided_onboard(cfg, snapshot):
+    flow_text('Continue in the independent human custody terminal.', tone='1;36')
+    flow_text('Choose or import your wallet, confirm its backup, and review spending and funding there. '
+              'The restricted agent resumes approved work. This terminal only observes its status.')
+    if choose('Set up your payment wallet:', {'1': 'Observe wallet setup', '4': 'Finish later'}, '1') == '4':
+        flow_text('Wallet configuration is incomplete. Resume in the independent human custody terminal when ready.')
+        return
+    previous = None
+    deadline = time.monotonic() + 1800
+    while time.monotonic() < deadline:
+        plan = snapshot.get('plan') or {}
+        state = plan.get('state', 'wallet_and_backup')
+        if state != previous:
+            flow_text('Wallet setup: ' + state.replace('_', ' '))
+            previous = state
+        if state in {'ready', 'funding_queued'} and snapshot.get('settings_synced') is True:
+            cfg.update(read_config())
+            flow_success('Human-approved wallet settings connected.')
+            if state == 'funding_queued':
+                flow_text('The exact deposit is approved for the first paid tool call. Approval alone does not move funds. '
+                          'An expired approval requires a fresh human review before funding.')
+            return
+        time.sleep(2)
+        snapshot = request(cfg, '/api/v1/agent/wallet/guided-setup', timeout=15)
+        if not isinstance(snapshot, dict) or snapshot.get('supported') is not True:
+            raise SetupError('Guided custody became unavailable. Setup is paused; no approvals were replaced.')
+    raise SetupError('Wallet setup paused after waiting for human approval. Rerun setup to resume the same plan.')
+
+
 def onboard(cfg, *, yes=False):
     # Return to the menu without recursive stack growth on invalid confirmation.
     while _onboard(cfg, yes=yes) == 'menu':
@@ -1029,6 +1071,9 @@ def _onboard(cfg, *, yes=False):
         return
     if not sys.stdin.isatty():
         raise SetupError('Wallet setup requires an interactive terminal; use --yes to defer it.')
+    guided = guided_status(cfg)
+    if guided is not None:
+        return guided_onboard(cfg, guided)
     if not custody_step(cfg, service_only=True):
         return
     print()
@@ -1185,6 +1230,8 @@ def _onboard(cfg, *, yes=False):
 
 
 def finish_onboarding(cfg):
+    if guided_status(cfg) is not None:
+        return
     path = onboarding_path()
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or not path.exists():
         return
@@ -1232,6 +1279,8 @@ def setup_escrow(cfg, *, yes=False):
     """Offer funding during setup without signing or submitting a deposit."""
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or cfg.get('X402_BATCH_ENABLED') is not True:
         return
+    if guided_status(cfg) is not None:
+        return  # The independent guided plan already owns funding and recovery.
     if not cfg.get('X402_PAYER_WALLET'):
         print('Escrow setup deferred: select a payment wallet first.')
         return
@@ -1254,10 +1303,10 @@ def setup_escrow(cfg, *, yes=False):
         '1': 'Resume the existing deposit request' if pending else 'Choose an escrow deposit amount',
         '2': 'Finish funding later'}, '2')
     if choice == '1':
-        escrow_command(cfg, 'prepare', inventory=inventory)
+        escrow_command(cfg, 'prepare', inventory=inventory, auto_submit=True)
 
 
-def escrow_command(cfg, action, deposit_id=None, channel_id=None, withdraw_action="initiate", *, inventory=None):
+def escrow_command(cfg, action, deposit_id=None, channel_id=None, withdraw_action="initiate", *, inventory=None, auto_submit=False):
     if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or (action not in {'escape-prepare', 'expire'} and cfg.get('X402_BATCH_ENABLED') is not True):
         raise SetupError('Escrow setup requires explicitly enabled batch payments in x402 mode.')
     if action == 'status':
@@ -1324,8 +1373,22 @@ def escrow_command(cfg, action, deposit_id=None, channel_id=None, withdraw_actio
         displayed = f'{whole}.{fraction:06d}'.rstrip('0').rstrip('.')
         print(f'Prepared {displayed} USDC escrow funding; no payment has been signed or sent.')
         print('Review the exact wallet, network, receiver and withdrawal terms in: ' + str(path))
-        print('The independent custody administrator must run approve-escrow-deposit with this file.')
+        print('Review this prepared deposit in the independent human custody terminal. No approval is granted here.')
         print('After approval, submit this same deposit ID: ' + identifier)
+        if auto_submit:
+            print('This setup will resume this exact deposit after you approve in the independent human custody terminal. Ctrl+C pauses safely.')
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                reviewed = request(cfg, '/api/v1/agent/x402/channel/deposit/' + identifier + '/approval')
+                if reviewed.get('state') == 'approved':
+                    submitted = request(cfg, '/api/v1/agent/x402/channel/deposit/' + identifier + '/submit', {})
+                    print('Escrow deposit state: ' + str(submitted.get('state')))
+                    return
+                if reviewed.get('state') in {'rejected', 'expired'}:
+                    print('Deposit ' + reviewed['state'] + '; no submission was requested.')
+                    return
+                time.sleep(2)
+            print('Approval is still pending. Setup progress is saved; resume this same deposit later.')
     elif action in {'submit', 'expire'}:
         import uuid
         if not deposit_id:

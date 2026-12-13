@@ -42,6 +42,9 @@ class HumanClient:
             send(connection, {'operation': operation, 'arguments': arguments})
             response = receive(connection, timeout_seconds=25)
         if response.get('ok') is not True:
+            if operation in {'guided_plan', 'guided_budget_plan'}:
+                from src.custody.plan_errors import PlanRefused
+                raise PlanRefused(response.get('plan_code'), response.get('amounts'))
             raise ValueError('The protected custody service refused this human action')
         return response['result']
 
@@ -99,6 +102,54 @@ class RemoteApprovals:
         self.client.require_role()
 
 
+    def guided_status(self):
+        return self.client.call('guided_status', {})
+
+    def guided_select(self, wallet_address):
+        return self.client.call('guided_select', {'wallet_address': wallet_address})
+
+    def guided_select_checked(self, wallet_address, expected_token):
+        return self.client.call('guided_select_checked', {'wallet_address': wallet_address, 'expected_token': expected_token})
+
+    def guided_balance(self):
+        return self.client.call('guided_balance', {})
+
+    def guided_selection_retry(self, token):
+        return self.client.call('guided_selection_retry', {'token': token})
+
+    def guided_select_channel(self, identifier, channel_id, expected_token):
+        return self.client.call('guided_select_channel', {'identifier': identifier,
+            'channel_id': channel_id, 'expected_token': expected_token})
+
+    def guided_new_channel(self, identifier, expected_wallet, expected_channel_salt, expected_service_origin):
+        return self.client.call('guided_new_channel', {'identifier': identifier,
+            'expected_wallet': expected_wallet, 'expected_channel_salt': expected_channel_salt,
+            'expected_service_origin': expected_service_origin})
+
+    def guided_plan(self, total_limit_micro_usd, funding_micro_usd):
+        from src.custody.plan_errors import PlanRefused
+        try:
+            return self.client.call('guided_plan', {'total_limit_micro_usd': total_limit_micro_usd, 'funding_micro_usd': funding_micro_usd})
+        except OSError:
+            raise PlanRefused('PLAN_CONNECTION_UNAVAILABLE') from None
+
+    def guided_budget_plan(self, remaining_budget_micro_usd, funding_micro_usd):
+        from src.custody.plan_errors import PlanRefused
+        try:
+            return self.client.call('guided_budget_plan', {'remaining_budget_micro_usd': remaining_budget_micro_usd,
+                                                          'funding_micro_usd': funding_micro_usd})
+        except OSError:
+            raise PlanRefused('PLAN_CONNECTION_UNAVAILABLE') from None
+
+    def guided_approve(self, plan_id, review_digest):
+        return self.client.call('guided_approve', {'plan_id': plan_id, 'review_digest': review_digest})
+
+    def guided_retry(self, plan_id):
+        return self.client.call('guided_retry', {'plan_id': plan_id})
+
+    def guided_cancel(self, plan_id, review_digest):
+        return self.client.call('guided_cancel', {'plan_id': plan_id, 'review_digest': review_digest})
+
     def list_wallets(self):
         return [SimpleNamespace(**item) for item in self.client.call('list_wallets', {})]
 
@@ -130,6 +181,20 @@ class RemoteApprovals:
     def audit_retry(self):
         return self.client.call('audit_retry', {})
 
+    def escrow_history_page(self, wallet_address, chain_id, before=None):
+        return self.client.call('escrow_history_page', dict(wallet_address=wallet_address, chain_id=chain_id, before=before))
+
+    def get_escrow_request(self, identifier):
+        return self.client.call('get_escrow_request', {'identifier': identifier})
+
+    def list_escrow_requests(self):
+        return self.client.call('list_escrow_requests', {})
+
+    def approve_escrow_request(self, identifier, expected_digest):
+        return self.client.call('approve_escrow_request', {'identifier': identifier, 'expected_digest': expected_digest})
+
+    def reject_escrow_request(self, identifier, expected_digest):
+        return self.client.call('reject_escrow_request', {'identifier': identifier, 'expected_digest': expected_digest})
 
     def load_escrow(self, path):
         from src.custody.human_approvals import ReviewedEscrow

@@ -46,7 +46,7 @@ def test_first_remote_deposit_uses_real_encryption_and_survives_restart(store, m
     channel = compute_channel_id(ChannelConfig.from_dict(config), network).lower()
     monkeypatch.setattr(batch, '_identity', lambda: (config['payer'], network))
     monkeypatch.setattr(batch, 'status', lambda: {'channels': []})
-    monkeypatch.setattr(batch, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, config, channel))
+    monkeypatch.setattr(batch, '_deposit_terms', lambda *_, **kwargs: ({'amount': '1', 'extra': {'fundingCharge': '1', 'fundingMode': 'standalone_funding'}}, config, channel))
     monkeypatch.setattr(batch, 'channel_chain_state', lambda *_: {'balance': '0', 'totalClaimed': '0', 'withdrawRequestedAt': 0})
     first = batch.prepare_deposit(top_up=True, amount_usdc='10')
     stored = sqlite.get_connection().execute('SELECT request FROM x402_batch_deposits').fetchone()[0]

@@ -21,6 +21,33 @@ def confirm(summary, phrase):
 
 def execute(controller, args):
     controller.require_role()
+    if args.action == 'guided-status':
+        return controller.guided_status()
+    if args.action == 'guided-balance':
+        return controller.guided_balance()
+    if args.action == 'guided-select':
+        current = controller.guided_status()
+        confirm({'wallet': args.address, 'chain_id': current['chain_id'],
+                 'service_origin': current['service_origin'],
+                 'selection': current['wallet_selection']}, 'SELECT WALLET')
+        return controller.guided_select_checked(args.address, current['wallet_selection']['token'])
+    if args.action == 'guided-plan':
+        return controller.guided_plan(args.total, args.funding)
+    if args.action in {'guided-approve', 'guided-cancel', 'guided-retry'}:
+        plan = controller.guided_status().get('plan')
+        if not plan or plan['id'] != args.identifier:
+            raise ValueError('Inspect the current original plan before acting')
+        confirm(plan, args.action.upper())
+        if args.action == 'guided-retry':
+            return controller.guided_retry(plan['id'])
+        method = controller.guided_approve if args.action == 'guided-approve' else controller.guided_cancel
+        return method(plan['id'], plan['review_digest'])
+    if args.action in {'escrow-approve', 'escrow-reject'}:
+        record = controller.get_escrow_request(args.identifier)
+        confirm(record, args.action.upper())
+        method = (controller.approve_escrow_request if args.action == 'escrow-approve'
+                  else controller.reject_escrow_request)
+        return method(args.identifier, record['revision'])
     if args.action == 'create':
         network = 'Base Mainnet (real funds)' if args.mainnet else 'Base Sepolia (test funds)'
         confirm({'action': 'Create wallet', 'network': network,
@@ -69,6 +96,14 @@ def argument_parser():
     refresh = commands.add_parser('refresh')
     refresh.add_argument('address')
     refresh.add_argument('--chain-id', type=int, choices=(84532, 8453), required=True)
+    for name in ('guided-status', 'guided-balance'):
+        commands.add_parser(name)
+    commands.add_parser('guided-select').add_argument('address')
+    plan = commands.add_parser('guided-plan')
+    plan.add_argument('--total', type=int, required=True, help='Exact lifetime allowance in micro-USDC')
+    plan.add_argument('--funding', type=int, required=True, help='Exact proposed deposit in micro-USDC; zero for no deposit')
+    for name in ('guided-approve', 'guided-cancel', 'guided-retry', 'escrow-approve', 'escrow-reject'):
+        commands.add_parser(name).add_argument('identifier')
     return parser
 
 
