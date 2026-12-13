@@ -30,6 +30,14 @@ def guide(monkeypatch, tmp_path):
     return module
 
 
+def test_guided_build_enables_human_prerequisite_approval(guide, monkeypatch, tmp_path):
+    release = SimpleNamespace(build_archive=Mock())
+    monkeypatch.setattr(guide, 'module', lambda name, path: release)
+    output = tmp_path / 'source.tar'
+    guide.build_release_archive('a' * 40, output)
+    release.build_archive.assert_called_once_with(guide.ROOT, 'a' * 40, output, install_tools=True)
+
+
 def test_public_routing_excludes_secrets_wallets_budgets_and_batch(guide):
     cfg = {'API_KEYS': 'secret', 'MANGROVE_API_KEY': 'secret', 'X402_PAYER_WALLET': 'wallet',
            'X402_NETWORK': 'eip155:8453', 'X402_BATCH_ENABLED': True, 'X402_SPEND_CAP_USD': 999,
