@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallet-action"
+description = "Enables the wallet_action command without any pre-configured scope."
+commands.allow = ["wallet_action"]
+
+[[permission]]
+identifier = "deny-wallet-action"
+description = "Denies the wallet_action command without any pre-configured scope."
+commands.deny = ["wallet_action"]

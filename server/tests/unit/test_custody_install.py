@@ -112,3 +112,15 @@ def test_human_enrollment_refuses_shared_or_root_identity_before_writes(installe
     with pytest.raises(ValueError, match='distinct non-root'):
         installer.install(args)
     create.assert_not_called()
+
+
+def test_linux_service_permits_receipt_delivery_without_relaxing_privilege_guards(installer, tmp_path):
+    _name, raw = installer.service_definition(['/protected/python', '-I', '/protected/service.py'],
+                                             'custody', 501, tmp_path / 'state', tmp_path / 'run', 'linux')
+    service = raw.decode()
+    assert 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n' in service
+    assert 'NoNewPrivileges=yes\n' in service
+    assert 'CapabilityBoundingSet=\n' in service
+    assert 'ProtectSystem=strict\n' in service
+    assert 'ProtectHome=yes\n' in service
+    assert 'ExecStart=/protected/python -I /protected/service.py\n' in service

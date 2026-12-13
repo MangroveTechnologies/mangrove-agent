@@ -6,6 +6,7 @@ client configuration is never overwritten. No server is started or restarted.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shlex
@@ -93,11 +94,42 @@ def prepare_config(client: str, root: Path, url: str) -> Path:
     return path
 
 
-def launch(client: str) -> int:
+def require_restricted_custody(cfg: dict, policy: Path | None = None) -> None:
+    """Verify the actual x402 client identity before exporting any credential.
+
+    This is a launch preflight, not a replacement for custody's independent
+    socket/policy enforcement or the administrator's full privilege review.
+    """
+    if cfg.get('MANGROVE_ACCESS_MODE') != 'x402' or not cfg.get('CUSTODY_SOCKET'):
+        return
+    if policy is None:
+        if sys.platform == 'darwin':
+            policy = Path('/Library/MangroveCustody/configuration/policy.json')
+        elif sys.platform == 'linux':
+            policy = Path('/etc/mangrove-custody/policy.json')
+        else:
+            raise SetupError('This platform has no supported custody client identity check.')
+    spec = importlib.util.spec_from_file_location('client_custody_connector', ROOT / 'scripts/connect-custody.py')
+    connector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(connector)
+    try:
+        settings = connector.inspect_policy(policy)
+        if (cfg.get('CUSTODY_SOCKET') != settings['socket_path']
+                or type(cfg.get('CUSTODY_UID')) is not int
+                or cfg['CUSTODY_UID'] != settings['custody_uid']):
+            raise ValueError('Different custody connection')
+        connector.verify_socket(settings)
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SetupError("Client launch refused: use the installed custody policy's restricted account "
+                         'and matching custody connection. No client was started or credential exported.') from None
+
+
+def launch(client: str, *, custody_policy: Path | None = None) -> int:
     executable = shutil.which(client)
     if executable is None:
         raise SetupError(f'Install {client} before starting its agent session.')
     cfg = read_config()
+    require_restricted_custody(cfg, custody_policy)
     require_auth(cfg)
     try:
         render_context(ROOT)
@@ -115,9 +147,10 @@ def launch(client: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('client', choices=['codex', 'grok'])
+    parser.add_argument('--custody-policy', type=Path, help='Existing root-owned policy for a custom custody installation')
     args = parser.parse_args()
     try:
-        return launch(args.client)
+        return launch(args.client, custody_policy=args.custody_policy)
     except SetupError as exc:
         print(str(exc), file=sys.stderr)
     except (OSError, ValueError, TypeError, AttributeError):
