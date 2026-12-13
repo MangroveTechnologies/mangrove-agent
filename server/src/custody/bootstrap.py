@@ -11,27 +11,7 @@ from pathlib import Path
 from src.custody.transport import check_ancestors, check_owned_path
 
 
-def initialize(config_path: str) -> dict:
-    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
-        raise ValueError("Isolated custody supports Linux and macOS only")
-    if not sys.flags.isolated:
-        raise ValueError("Custody must start with Python -I and the protected custody-service.py launcher")
-    path = Path(config_path)
-    if not path.is_absolute():
-        raise ValueError("Use an absolute custody policy path")
-    check_owned_path(path, owner=0)
-    check_ancestors(path.parent, allowed_owners={0})
-    settings = json.loads(path.read_text())
-    custody_uid, agent_uid = settings["custody_uid"], settings["agent_uid"]
-    if (type(custody_uid) is not int or type(agent_uid) is not int
-            or custody_uid <= 0 or agent_uid <= 0 or custody_uid == agent_uid
-            or os.geteuid() != custody_uid):
-        raise ValueError("Run custody as its dedicated non-root UID, distinct from the agent UID")
-    if sys.platform == "linux":
-        status = Path("/proc/self/status").read_text().splitlines()
-        capabilities = next(line.split()[1] for line in status if line.startswith("CapEff:"))
-        if int(capabilities, 16):
-            raise ValueError("Custody must run without Linux capabilities")
+def verify_immutable_runtime():
     # Root-owned files alone are insufficient when a writable parent can
     # replace their directory entry. Check every import tree and symlink target.
     scanned = set()
@@ -55,6 +35,48 @@ def initialize(config_path: str) -> dict:
             candidate = Path(raw).resolve()
             if candidate.exists():
                 immutable_tree(candidate)
+
+
+def validate_human_channel(settings):
+    """Optional human endpoint cannot share agent/custody/root authority."""
+    fields = ('human_uid', 'human_socket_path')
+    if not any(key in settings for key in fields):
+        return None
+    uid = settings.get('human_uid')
+    if type(uid) is not int or uid <= 0 or uid in {settings['agent_uid'], settings['custody_uid']}:
+        raise ValueError('The enrolled human must have a separate non-root identity')
+    raw = settings.get('human_socket_path')
+    if not isinstance(raw, str):
+        raise ValueError('A protected human socket path is required')
+    path, agent = Path(raw), Path(settings['socket_path'])
+    if not path.is_absolute() or path.parent != agent.parent or path == agent or '..' in path.parts:
+        raise ValueError('The human socket must be a distinct protected sibling of the agent socket')
+    return path
+
+
+def initialize(config_path: str) -> dict:
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Isolated custody supports Linux and macOS only")
+    if not sys.flags.isolated:
+        raise ValueError("Custody must start with Python -I and the protected custody-service.py launcher")
+    path = Path(config_path)
+    if not path.is_absolute():
+        raise ValueError("Use an absolute custody policy path")
+    check_owned_path(path, owner=0)
+    check_ancestors(path.parent, allowed_owners={0})
+    settings = json.loads(path.read_text())
+    custody_uid, agent_uid = settings["custody_uid"], settings["agent_uid"]
+    if (type(custody_uid) is not int or type(agent_uid) is not int
+            or custody_uid <= 0 or agent_uid <= 0 or custody_uid == agent_uid
+            or os.geteuid() != custody_uid):
+        raise ValueError("Run custody as its dedicated non-root UID, distinct from the agent UID")
+    if sys.platform == "linux":
+        status = Path("/proc/self/status").read_text().splitlines()
+        capabilities = next(line.split()[1] for line in status if line.startswith("CapEff:"))
+        if int(capabilities, 16):
+            raise ValueError("Custody must run without Linux capabilities")
+    verify_immutable_runtime()
+    validate_human_channel(settings)
     state = Path(settings["state_dir"])
     socket_path = Path(settings["socket_path"])
     if not state.is_absolute() or not socket_path.is_absolute():

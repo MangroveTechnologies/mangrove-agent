@@ -36,8 +36,8 @@ or are `/health`.
 | Auth | `X-API-Key` header holding one of the keys in the `API_KEYS` config value (comma-separated) |
 | x402 | An x402 payment, or a valid `X-API-Key` for free access |
 
-The key is the agent's own local key, not a MangroveAI key. When `AUTH_ENABLED` is false,
-every route accepts requests without a key. The two placeholder values shipped in the example
+The key is the agent's own local key, not a MangroveAI key. Authenticated local routes
+refuse privileged access when `AUTH_ENABLED` is false. The two placeholder values shipped in the example
 config (`dev-key-1` and `GENERATED_BY_SETUP`) never authenticate; `scripts/setup.sh` replaces
 them with a generated key.
 

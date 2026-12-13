@@ -252,8 +252,10 @@ the repository's script with an ordinary Python interpreter does not install cus
 For custom installation paths or account names, use the administrator's actual
 installed values. `POLICY` in older setup output was a placeholder, not a filename.
 
-Setup checks the running agent's custody status before offering wallet creation
-or recovery. If custody is unconfigured, it preserves existing wallets and setup
+Setup checks the running agent's custody status before wallet selection or
+recovery. Agent wallet creation now refuses: use the separately enrolled human
+approval terminal documented in [human approvals](human-wallet-approvals.md),
+then return to setup to select the public address. If custody is unconfigured, it preserves existing wallets and setup
 checkpoints and defers wallet setup without a mutation. A saved wallet marked
 `migration_required` must complete migration and legacy retirement before backup
 or payer selection; an old backup flag alone does not make it signable. An EVM
@@ -466,9 +468,9 @@ signature, spending approval, deposit, or payment.
 
 ## Bounded receipt and accounting transport
 
-`src.custody.receipt_transport` provides a shared transport for subsequent
-approval, audit, and accounting integration. This foundation alone does not
-register an agent route or enable approval delivery or accounting refresh.
+`src.custody.receipt_transport` supplies the approval, audit, and accounting
+callers. The transport itself grants no authority; the callers enforce independent
+human approval, signed acknowledgments, and wallet/channel accounting scope.
 Callers remain responsible for protected destination selection, signing, and
 verification of receipt signatures and scope before using any response.
 
@@ -523,7 +525,20 @@ when the envelope has a valid device signature.
 
 A device signature identifies the enrolled device key; it does not prove human
 approval or OS-user identity and does not authorize spending. This contract
-module alone creates no identity key, writes no audit records, enables no RPC,
-and sends no events. Durable outbox delivery and human-action integration are
-separate changes. Receipt acknowledgments and enrollment use distinct signing
+module alone creates no identity key or authority. `audit_sync` now captures
+public human-action events in a durable outbox and the daemon reconciliation
+worker delivers them when the protected policy enables audit. Receipt acknowledgments and enrollment use distinct signing
 domains so those signatures cannot stand in for audit events.
+
+## Human authority and scoped accounting
+
+See [human approvals](human-wallet-approvals.md) for the installed human terminal,
+separate UID/socket enrollment, signed approval activation and preserved spending
+history. Agent create/reset interfaces refuse; the independently authenticated
+human reviews exact terms. Existing backup/import administration remains usable.
+
+Allocation accounting retains gross signature history and wallet/channel-scoped
+commitments. Pending deposits, uncertain signatures and unknown external escrow
+remain held. Verified accounting cannot itself release signing exposure or grant
+permission. The daemon retries previously approved receipts and public audit
+events without requiring a desktop app or repeating the human action.

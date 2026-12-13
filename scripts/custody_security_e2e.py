@@ -13,7 +13,6 @@ import os
 import pty
 import re
 import select
-import shlex
 import signal
 import sqlite3
 import subprocess
@@ -25,7 +24,8 @@ from pathlib import Path
 ROOT = Path('/opt/mangrove')
 POLICY = Path('/etc/mangrove-custody/policy.json')
 SOCKET = '/run/mangrove-custody/agent.sock'
-CUSTODY, AGENT, OUTSIDER = 22001, 22002, 22003
+HUMAN_SOCKET = '/run/mangrove-custody/human.sock'
+CUSTODY, AGENT, OUTSIDER, HUMAN = 22001, 22002, 22003, 22004
 PYTHON = sys.executable
 LAUNCHER = str(ROOT / 'scripts/custody-service.py')
 RESULTS: list[dict] = []
@@ -73,6 +73,16 @@ def rpc(operation, arguments, uid=AGENT, socket_path=SOCKET):
     if result.returncode:
         return {'ok': False, 'error': 'transport refused'}
     return json.loads(result.stdout)
+
+
+def create_test_wallet(network_name):
+    """Only the disposable enrolled human UID may create synthetic test wallets."""
+    result = rpc('create_wallet', {'network_name': network_name}, uid=HUMAN, socket_path=HUMAN_SOCKET)
+    address = result.get('result')
+    check('enrolled human creates an unfunded wallet with public address only',
+          set(result) == {'ok', 'result'} and result.get('ok') is True and isinstance(address, str)
+          and re.fullmatch(r'0x[0-9a-fA-F]{40}', address) is not None)
+    return address
 
 
 def admin(action, answer, uid=CUSTODY):
@@ -181,6 +191,9 @@ def provision():
         time.sleep(.05)
     check('real installer produces runnable protected environment',
           rpc('list_wallets', {}, socket_path=installed_socket).get('ok') is True)
+    inspected = rpc('readiness', {}, socket_path=installed_socket)
+    check('installed runtime supports unsigned custody preflight', inspected.get('ok') is True
+          and inspected['result']['service'] == 'ready' and inspected['result']['signed'] is False)
     installed.terminate()
     installed.wait(timeout=15)
     check('installed service shuts down cleanly', not Path(installed_socket).exists())
@@ -207,6 +220,7 @@ def provision():
     }
     settings = {
         'custody_uid': CUSTODY, 'agent_uid': AGENT,
+        'human_uid': HUMAN, 'human_socket_path': HUMAN_SOCKET,
         'state_dir': '/var/lib/mangrove-custody', 'socket_path': SOCKET,
         'policy': {'swap_rules': [rule], 'x402': {
             'chain_id': 84532, 'payees': ['0x' + '34' * 20],
@@ -257,11 +271,22 @@ def exercise(settings):
 
     with httpx.Client(base_url='http://127.0.0.1:19080', headers={'X-API-Key': TOKEN}, timeout=20) as http:
         created = http.post('/api/v1/agent/wallet/create', json={'chain': 'evm', 'network': 'mainnet', 'chain_id': 8453})
-        check('HTTP creates an unfunded custody wallet', created.status_code == 201)
-        item = created.json()
-        WALLET = item['address']
-        check('creation returns neither secret nor redeemable token',
-              not any(item.get(k) for k in ('secret', 'private_key', 'seed_phrase', 'vault_token')))
+        check('HTTP cannot create a wallet on behalf of the human', created.status_code == 500
+              and created.json().get('code') == 'SIGNING_ERROR')
+        check('agent RPC cannot create a wallet', rpc('create_wallet', {
+            'chain': 'evm', 'network': 'mainnet', 'chain_id': 8453}).get('ok') is False)
+        for uid in (0, CUSTODY, AGENT, OUTSIDER):
+            check('unauthorized UID cannot create through human socket: ' + str(uid),
+                  rpc('create_wallet', {'network_name': 'Base Mainnet (real funds)'},
+                      uid=uid, socket_path=HUMAN_SOCKET).get('ok') is False)
+        check('refused creation leaves wallet inventory empty', rpc('list_wallets', {}).get('result') == [])
+        WALLET = create_test_wallet('Base Mainnet (real funds)')
+        inspected = http.get('/api/v1/agent/wallet/setup-status', params={'address': WALLET})
+        check('HTTP preflight reports backup without signing or checking funds', inspected.status_code == 200
+              and inspected.json()['wallet'] == 'backup_required'
+              and inspected.json()['signed'] is False and inspected.json()['funds_checked'] is False)
+        check('HTTP preflight requires local authentication',
+              http.get('/api/v1/agent/wallet/setup-status', headers={'X-API-Key': ''}).status_code in (401, 403))
         for suffix in (WALLET + '/reveal', 'reveal-secret/synthetic-token'):
             result = http.get('/api/v1/agent/wallet/' + suffix)
             check('local API cannot export ' + suffix.split('/')[0], result.status_code in (403, 404, 410))
@@ -279,6 +304,7 @@ def exercise(settings):
     for op in ('reveal_wallet_secret', 'reveal', 'import_wallet', 'confirm_backup', '__import__'):
         check('custody RPC refuses ' + op, rpc(op, {'address': WALLET}).get('ok') is False)
     check('different OS UID cannot use custody RPC', rpc('list_wallets', {}, OUTSIDER).get('ok') is False)
+    check('different OS UID cannot inspect custody readiness', rpc('readiness', {}, OUTSIDER).get('ok') is False)
     for path in ('/var/lib/mangrove-custody/master.key', '/var/lib/mangrove-custody/wallets.db', str(POLICY)):
         access = 'open(__import__("sys").argv[1],"rb").read()' if path != str(POLICY) else 'open(__import__("sys").argv[1],"w")'
         result = run_as(AGENT, [PYTHON, '-I', '-c', access, path])
@@ -371,11 +397,7 @@ def exercise_x402(settings):
     from eth_account import Account
     from eth_account.messages import encode_typed_data
 
-    created = rpc('create_wallet', {'chain': 'evm', 'network': 'testnet', 'chain_id': 84532})['result']
-    wallet = created['address']
-    check('custody names the protected administrator backup command',
-          shlex.split(created['reveal_cmd']) == ['sudo', '-u', 'custody', PYTHON, '-I', LAUNCHER,
-                                                 'admin', '--config', str(POLICY), 'backup', wallet])
+    wallet = create_test_wallet('Base Sepolia (test funds)')
     settings['policy']['x402']['wallet_address'] = wallet
     settings['policy'].update(siwx_origins=['https://custody-test.invalid'],
                               identity_chains=['eip155:84532'], identity_wallets=[wallet])

@@ -730,6 +730,51 @@
         },
         "type": "object"
       }
+    },
+    "x402_spending_limit_request": {
+      "access": "auth",
+      "inputSchema": {
+        "properties": {
+          "api_key": {
+            "default": "",
+            "type": "string"
+          },
+          "approval_id": {
+            "type": "string"
+          },
+          "total_limit_usdc": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_id",
+          "total_limit_usdc"
+        ],
+        "type": "object"
+      }
+    },
+    "x402_spending_limit_status": {
+      "access": "auth",
+      "inputSchema": {
+        "properties": {
+          "api_key": {
+            "default": "",
+            "type": "string"
+          },
+          "approval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object"
+      }
     }
   },
   "version": 1

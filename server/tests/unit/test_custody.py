@@ -139,6 +139,7 @@ def test_created_wallet_has_no_export_capability(custody):
         "confirm_backup",
         "import_wallet",
         "reset_budget",
+        "guided_reconcile_funding",
     ],
 )
 def test_agent_rpc_never_exposes_administration(custody, operation):
@@ -469,7 +470,7 @@ def test_no_configurable_local_secret_fallback(custody, monkeypatch):
     ]:
         with pytest.raises(Exception, match="isolated custody service"):
             operation()
-    with pytest.raises(Exception, match="not configured"):
+    with pytest.raises(Exception, match="separate human approval"):
         wm.create_wallet("evm", "testnet", 84532)
     assert wm.list_wallets()[0].custody_status == "migration_required"
 
