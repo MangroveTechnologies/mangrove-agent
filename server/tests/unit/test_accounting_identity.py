@@ -105,6 +105,7 @@ def test_internal_accounting_signer_is_not_an_agent_rpc(identity):
     from src.custody.daemon import Broker
     a, _, args, _ = identity
     broker = object.__new__(Broker)
+    broker.settings = {}
     broker.policy = a.policy
     with pytest.raises(ValueError, match='not available'):
         broker.dispatch({'operation': 'sign_accounting_identity', 'arguments': args})

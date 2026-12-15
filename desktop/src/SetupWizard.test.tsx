@@ -84,3 +84,40 @@ it("disables approval when refreshed evidence expires or connection fails", asyn
   ).toBeDisabled();
   expect((await api.read()).limits.total).toBe("10000000");
 });
+
+it("refreshes once on entry without polling or losing budget edits", async () => {
+  const api = demoAPI(),
+    snapshot = await api.read(),
+    refresh = vi.fn(async () => {});
+  const props = {
+    api,
+    snapshot,
+    now: Date.now(),
+    disconnected: false,
+    onDone: () => {},
+    onRefresh: refresh,
+  };
+  const view = render(<SetupWizard {...props} />);
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  fireEvent.change(screen.getByLabelText("Remaining spending budget (USDC)"), {
+    target: { value: "12.5" },
+  });
+  view.rerender(
+    <SetupWizard
+      {...props}
+      snapshot={structuredClone(snapshot)}
+      now={props.now + 1000}
+    />,
+  );
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(screen.getByLabelText("Remaining spending budget (USDC)")).toHaveValue(
+    "12.5",
+  );
+  view.rerender(<SetupWizard {...props} now={props.now + 400000} />);
+  fireEvent.click(screen.getByRole("button", { name: "Check existing funds" }));
+  expect(refresh).toHaveBeenCalledTimes(2);
+});

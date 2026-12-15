@@ -38,6 +38,23 @@ describe("funds-backed remaining budgets", () => {
       maximum: 16500000n,
     });
   });
+  it("retains a verified other-channel restriction in the budget without blocking review", () => {
+    const s = fixture();
+    s.accounting.restricted = "1000000";
+    s.channels.push({
+      id: "0x" + "bb".repeat(32),
+      state: "review",
+      available: "0",
+      eligible: false,
+      selected: false,
+    });
+    // Total commitments still include this channel; permission cannot discard it.
+    s.limits.committed = (BigInt(s.limits.committed!) + 1000000n).toString();
+    expect(budgetBounds(s).minimum).toBe(5500000n);
+    expect(() => validateBudget(s, "5", "0")).toThrow("already reserved");
+    s.limits.unknownHolds = "1000000";
+    expect(() => budgetBounds(s)).toThrow("Existing funds stay reserved");
+  });
   it("simulates separate acknowledgements and exact deposits without double spending", async () => {
     const api = demoAPI();
     let setup = SetupSchema.parse(
@@ -84,4 +101,60 @@ describe("funds-backed remaining budgets", () => {
     await api.setup!({ operation: "cancel", id: p!.id, digest: p!.digest });
     expect(await api.read()).toEqual(before);
   });
+});
+
+it("allows fresh permission backed by recovered escrow with no deposit", () => {
+  const s = fixture();
+  s.limits.total = "0";
+  s.limits.remaining = "0";
+  s.limits.committed = "5000000";
+  s.limits.spent = "170000";
+  s.limits.fees = "1";
+  s.limits.escrow = "4829999";
+  s.balance.wallet = "1157482";
+  s.selectionState = "setup_required";
+  s.accounting.available = "4829999";
+  s.blockingReasons = [
+    "commitments_exceed_allowance",
+    "spending_permission_exhausted",
+    "wallet_acknowledgement_required",
+  ];
+  expect(validateBudget(s, "4.829999", "0")).toMatchObject({
+    remaining: 4829999n,
+    funding: 0n,
+    total: 5000000n,
+    minimum: 4829999n,
+  });
+  expect(() => validateBudget(s, "4", "0")).toThrow("already reserved");
+  s.limits.escrow = null;
+  expect(() => budgetBounds(s)).toThrow(
+    "funding history is not fully verified",
+  );
+});
+
+it("labels missing fresh-install permission separately from an overspent budget", async () => {
+  const { readiness } = await import("./model");
+  const s = fixture();
+  s.limits.total = "0";
+  s.limits.remaining = "0";
+  s.selectionState = "setup_required";
+  s.blockingReasons = [
+    "commitments_exceed_allowance",
+    "spending_permission_exhausted",
+  ];
+  s.recovery = {
+    state: "verified",
+    checkedAt: Math.floor(Date.now() / 1000),
+    expiresAt: Math.floor(Date.now() / 1000) + 60,
+    permissionRequired: true,
+    channels: [],
+    errorCode: null,
+  };
+  expect(readiness(s)).toMatchObject({
+    title: "Approve spending permission for this installation",
+    route: "setup",
+  });
+  expect(readiness(s).detail).toContain("no new deposit is required");
+  s.recovery.state = "unavailable";
+  expect(readiness(s).route).toBe("refresh");
 });

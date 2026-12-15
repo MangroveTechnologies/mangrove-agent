@@ -1,5 +1,6 @@
 """Synthetic selection races, handoff and signing enforcement; no real wallet I/O."""
 import threading
+import time
 import socket
 from unittest.mock import Mock
 
@@ -92,6 +93,7 @@ def test_watch_releases_signing_lock_and_wakes_on_selection(selected, monkeypatc
     g, a = selected
     broker = daemon.Broker.__new__(daemon.Broker)
     broker.policy = a.policy
+    broker.settings = {}
     broker.selection_changed = threading.Condition()
     broker.selection_generation = 0
     token = selection.current(a.policy)['token']
@@ -194,3 +196,75 @@ def test_selection_diagnostics_distinguish_wrong_wallet_from_waiting(selected):
     with pytest.raises(PolicyRefused) as wrong:
         selection.require_ready(a.policy, wallet_address='0x' + 'ef' * 20)
     assert wrong.value.code == 'CUSTODY_WALLET_MISMATCH'
+
+
+def test_human_launch_during_missing_ack_does_not_unlock_payments(guide):
+    g, a = guide
+    current = selection.current(a.policy)
+    with pytest.raises(ValueError):
+        selection.require_launch_context(a.policy, token=current['token'], wallet_address=a.wallet)
+    with pytest.raises(ValueError):
+        selection.require_launch_context(a.policy, token='stale', wallet_address=a.wallet)
+    with pytest.raises(ValueError):
+        selection.require_launch_context(a.policy, token=current['token'], wallet_address='0x'+'ff'*20)
+    with pytest.raises(ValueError):
+        selection.require_new_payment(a.policy, a.wallet)
+
+
+@pytest.mark.parametrize('expires_during_check', [False, True])
+def test_authoritative_launch_checks_finances_before_and_after_chain_io(selected, monkeypatch, expires_during_check):
+    from src.custody import launch_eligibility
+    from src.custody.guided_setup import GuidedSetup
+    from tests.unit.test_launch_eligibility import ready
+    g, a = selected
+    current = selection.current(a.policy)
+    selection.acknowledge(a.policy, token=current['token'], wallet_address=a.wallet)
+    snapshot = ready()
+    snapshot.update(selected_wallet=a.wallet, chain_id=84532)
+    snapshot['financial_summary'].update(wallet_address=a.wallet, chain_id=84532)
+    monkeypatch.setattr(GuidedSetup, 'status', lambda _: snapshot)
+    def verify(*_):
+        if expires_during_check:
+            snapshot['financial_summary']['accounting_expires_at'] = 0
+    check = Mock(side_effect=verify)
+    monkeypatch.setattr(launch_eligibility, 'verify_provisional_credit', check)
+    if expires_during_check:
+        with pytest.raises(ValueError):
+            selection.require_launch_context(a.policy, token=current['token'], wallet_address=a.wallet)
+    else:
+        result = selection.require_launch_context(a.policy, token=current['token'], wallet_address=a.wallet)
+        assert result['wallet'] == a.wallet
+    check.assert_called_once()
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('outcome', ['refreshed', 'unavailable', 'empty', 'inclusion_failure'])
+def test_launch_refreshes_then_uses_authoritative_finances(selected, monkeypatch, outcome):
+    from src.custody import launch_eligibility
+    from src.custody.guided_setup import GuidedSetup
+    from tests.unit.test_launch_eligibility import ready
+    g, a = selected
+    current = selection.current(a.policy)
+    selection.acknowledge(a.policy, token=current['token'], wallet_address=a.wallet)
+    snapshot = ready()
+    snapshot.update(selected_wallet=a.wallet, chain_id=84532)
+    snapshot['financial_summary'].update(wallet_address=a.wallet, chain_id=84532, accounting_expires_at=0)
+    monkeypatch.setattr(GuidedSetup, 'status', lambda _: snapshot)
+    def refresh(*_):
+        if outcome == 'unavailable':
+            raise OSError('private provider diagnostic')
+        snapshot['financial_summary']['accounting_expires_at'] = int(time.time()) + 60
+        if outcome == 'empty':
+            snapshot['financial_summary']['selected_channel_credit_micro_usd'] = 0
+    monkeypatch.setattr(launch_eligibility, 'refresh_for_launch', refresh)
+    verify = Mock(side_effect=ValueError('private rpc error') if outcome == 'inclusion_failure' else None)
+    monkeypatch.setattr(launch_eligibility, 'verify_provisional_credit', verify)
+    if outcome == 'refreshed':
+        assert selection.require_launch_context(a.policy, token=current['token'], wallet_address=a.wallet)['wallet'] == a.wallet
+    else:
+        with pytest.raises(launch_eligibility.LaunchRefused) as error:
+            selection.require_launch_context(a.policy, token=current['token'], wallet_address=a.wallet)
+        assert error.value.code == {'unavailable':'LAUNCH_ACCOUNTING_UNAVAILABLE', 'empty':'LAUNCH_FINANCIAL_NOT_READY',
+                                    'inclusion_failure':'LAUNCH_INCLUSION_UNAVAILABLE'}[outcome]
+        assert 'private' not in str(error.value)
+    assert a.policy.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0

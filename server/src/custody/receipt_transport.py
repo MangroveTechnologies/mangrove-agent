@@ -48,7 +48,7 @@ def _validate_accounting(url, identity, timeout_seconds):
     parsed = urlsplit(url)
     _validate(parsed._replace(query='').geturl(), {}, timeout_seconds)
     if (parsed.path != '/api/v1/x402/channel-status'
-            or not re.fullmatch(r'challenge=[0-9a-f]{64}', parsed.query)
+            or not re.fullmatch(r'challenge=[0-9a-f]{64}(?:&recovery=1)?', parsed.query)
             or not isinstance(identity, str) or not 1 <= len(identity) <= 8192
             or not re.fullmatch(r'[A-Za-z0-9+/=_-]+', identity)):
         raise ValueError('Invalid custody accounting request')

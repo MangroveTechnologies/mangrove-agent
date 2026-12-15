@@ -4,6 +4,7 @@ Only a short-lived policy-checked SIWX identity leaves custody. The server recei
 must still pass the existing pinned-key, challenge, scope and watermark checks.
 No payment, deposit preparation, collection or hold release is requested here.
 """
+import json
 from contextlib import contextmanager
 
 import httpx
@@ -28,7 +29,7 @@ _CODES = frozenset(_VALIDATION_CODES.values()) | {
     'ACCOUNTING_AUTHENTICATION_REFUSED', 'ACCOUNTING_SERVICE_UNAVAILABLE',
     'ACCOUNTING_HTTP_REFUSED', 'ACCOUNTING_RESPONSE_INVALID',
     'ACCOUNTING_RECEIPT_REJECTED', 'ACCOUNTING_SIGNATURE_INVALID',
-    'ACCOUNTING_REFRESH_UNAVAILABLE',
+    'ACCOUNTING_REFRESH_UNAVAILABLE', 'ACCOUNTING_RECOVERY_UNSUPPORTED',
 }
 
 
@@ -48,6 +49,8 @@ def _stage(default):
     try:
         yield
     except Exception as error:
+        if isinstance(error, AccountingRefreshFailed):
+            raise
         from cryptography.exceptions import InvalidSignature
         code = default
         if isinstance(error, httpx.TimeoutException):
@@ -65,7 +68,7 @@ def _stage(default):
         raise AccountingRefreshFailed(code) from None
 
 
-def refresh_accounting(policy, wallet, chain):
+def refresh_accounting(policy, wallet, chain, *, force=False):
     runtime.require()
     from src.services import wallet_manager
     from src.shared.x402.siwx import build_siwx_header_for_wallet
@@ -75,11 +78,17 @@ def refresh_accounting(policy, wallet, chain):
         origin, _ = spending._destination()
         spending._receipt_key()
         allocation = Allocation(policy)
+        needs_recovery = allocation.total(wallet, chain) == 0
+        previous = policy.db.execute('SELECT body FROM allowance_accounting WHERE id=1').fetchone()
+        old_body = json.loads(previous[0]) if previous and previous[0] else {}
+        force = force or (needs_recovery and old_body.get('version') != 2)
         with policy.db:
-            challenge = allocation.challenge(wallet=wallet, chain=chain, origin=origin)
+            challenge = allocation.challenge(wallet=wallet, chain=chain, origin=origin, **({'force': True} if force else {}))
     if challenge is None:
+        from src.custody.wallet_recovery import reconcile
+        reconcile(policy, wallet, chain)
         return 'current'
-    endpoint = origin + '/api/v1/x402/channel-status?challenge=' + challenge
+    endpoint = origin + '/api/v1/x402/channel-status?challenge=' + challenge + '&recovery=1'
 
     def sign_identity(**arguments):
         return policy.sign('sign_accounting_identity', arguments,
@@ -92,9 +101,14 @@ def refresh_accounting(policy, wallet, chain):
         response.raise_for_status()
     with _stage('ACCOUNTING_RESPONSE_INVALID'):
         payload = response.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get('accounting_receipt'), dict):
+        receipt = (payload.get('recovery_receipt') if 'recovery_receipt' in payload else payload.get('accounting_receipt')) if isinstance(payload, dict) else None
+        if not isinstance(receipt, dict):
             raise ValueError('Signed accounting receipt unavailable')
+        if needs_recovery and (receipt.get('body') or {}).get('version') != 2:
+            raise AccountingRefreshFailed('ACCOUNTING_RECOVERY_UNSUPPORTED')
     with _stage('ACCOUNTING_RECEIPT_REJECTED'):
         with policy.db:
-            allocation.accept_accounting(payload['accounting_receipt'], wallet, chain, origin)
+            allocation.accept_accounting(receipt, wallet, chain, origin)
+    from src.custody.wallet_recovery import reconcile
+    reconcile(policy, wallet, chain)
     return 'refreshed'

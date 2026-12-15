@@ -2,15 +2,25 @@
   "productName": "Mangrove Wallet",
   "identifier": "io.mangrove.wallet",
   "app": {
-    "windows": [{
-      "label": "main",
-      "title": "Mangrove Wallet",
-      "width": 1180,
-      "height": 850,
-      "minWidth": 720,
-      "minHeight": 560,
-      "resizable": true
-    }]
+    "windows": [
+      {
+        "label": "main",
+        "title": "Mangrove Wallet",
+        "width": 1180,
+        "height": 850,
+        "minWidth": 720,
+        "minHeight": 560,
+        "resizable": true,
+        "contentProtected": true,
+        "devtools": false
+      }
+    ]
   },
-  "bundle": {"active": true, "targets": ["app"], "category": "Finance"}
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app"
+    ],
+    "category": "Finance"
+  }
 }

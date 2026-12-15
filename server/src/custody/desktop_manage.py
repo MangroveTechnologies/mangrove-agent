@@ -3,7 +3,6 @@
 All decisions retain the existing custody methods and original request identity.
 No signatures, secrets, arbitrary RPC, or raw service records leave this adapter.
 """
-import time
 
 from src.custody.desktop_setup import _identifier
 from src.custody.desktop_view import address, amount, channel, selection_token, state
@@ -133,28 +132,23 @@ def review(controller, current, kind, identifier):
 
 def dispatch(controller, request):
     fields = {'history': {'kind', 'before'}, 'audit_retry': set(), 'read': set(), 'claude': set(), 'review': {'kind', 'id'}, 'decide': {'kind', 'id', 'digest', 'decision'},
-              'channel': {'id', 'channel'}}
+              'channel': {'id', 'channel'}, 'refund': {'action', 'channel', 'id', 'digest'}}
     if (not isinstance(request, dict) or request.get('operation') not in fields
             or set(request) != fields[request['operation']] | {'operation', 'wallet', 'chainId', 'token'}):
         raise ValueError('Unsupported management request')
     current = context(controller, request)
     op = request['operation']
+    if op == 'refund':
+        result = controller.refund_action(request['action'], request['channel'], request['token'],
+                                          request['id'], request['digest'])
+        return {'records': [], 'review': None, 'refund': result}
     if op == 'history' and request['kind'] not in {'spending', 'deposit'}:
         raise ValueError('Unsupported history kind')
     if op == 'audit_retry':
         controller.audit_retry()
     if op == 'claude':
-        financial = current.get('financial_summary') or {}
-        credit = financial.get('selected_channel_credit_micro_usd')
-        expires = financial.get('accounting_expires_at')
-        if ((current.get('wallet_selection') or {}).get('state') != 'ready'
-                or financial.get('accounting_state') != 'current'
-                or type(expires) is not int or expires <= time.time()
-                or type(credit) is not int or credit <= 0
-                or financial.get('blocking_reasons') != []):
-            raise ValueError('Wallet is not currently eligible for paid tools')
-        # Existing human client rechecks custody acknowledgement and launches only
-        # the immutable restricted-user Terminal entry point, never a caller path.
+        # The protected human socket refreshes and verifies authoritative state.
+        # A cached desktop snapshot must not preempt that refresh.
         controller.open_claude(request['token'], request['wallet'])
         return {'records': [], 'review': None}
     if op == 'review':

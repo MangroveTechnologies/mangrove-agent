@@ -130,6 +130,27 @@ Python environment stays in place; a changed custody dependency lock refuses
 this update and requires a separately reviewed runtime upgrade. A public
 readiness check must pass before the update is recorded as complete.
 
+For a reviewed local candidate whose custody lock differs, the local installer
+reports the dependency changes before requesting administrator access. Use its
+`install --candidate PATH --sha256 DIGEST --upgrade-dependencies` option only
+after reviewing that exact candidate. It requires both `INSTALL` and the separate
+`UPGRADE RUNTIME` confirmation in the enrolled human Terminal. It builds a new
+environment from hash-pinned wheels with the existing protected Python framework,
+runs dependency and synthetic identity checks, and only then stops custody and
+switches the code and environment together. It does not replace the system Python
+framework, reset accounts, change networks, or touch wallet state. Build failures
+leave the running service in place. Interrupted switches and failed readiness
+restore both the old code and environment while retaining durable wallet events.
+No manual `sudo pip install`, lockfile downgrade, or custody deletion is needed.
+
+Startup publishes a small `startup-status.json` in the custody-owned socket
+directory. It contains only the process ID, timestamp and allowlisted stage/error
+codes, never exception messages, configuration, wallet records or keys. Failed
+update readiness prints the current startup codes before rollback, together with
+a bounded socket failure category. This record is diagnostic only: a successful
+authenticated socket request remains required for readiness. Stale, linked or
+invalid diagnostic files are ignored.
+
 A durable journal allows interrupted code swaps to recover. Failed readiness
 restores the previous code and installation record, never an older wallet
 state snapshot. Replaced code and configuration are retained in root-private
@@ -238,7 +259,7 @@ step. Wallet onboarding checks service readiness before offering mutations;
 legacy wallets are directed to human migration. Escrow onboarding checks backup,
 identity permission and payment-policy limits before requesting an identity
 signature. Reruns preserve the network, payer, budgets and pending-operation
-identities. Fresh wallet-mode configuration defaults to Base Sepolia. An older
+identities. Fresh production wallet-mode configuration selects Base Mainnet; local/development configuration selects its explicit network. An older
 custody daemon without the inspection operation needs an administrator upgrade;
 setup does not fall back to assuming it is ready.
 
@@ -319,7 +340,7 @@ selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
    The agent processes independently approved setup requests in the background,
    so the installer Terminal is not needed for allowance or funding completion.
 
-Fresh guided installation defaults to Base Sepolia and keeps payments disabled
+Fresh production guided installation selects Base Mainnet and keeps payments disabled
 until the human reviews initial permissions in the separate approval window.
 Validated public MangroveAI service metadata is carried into the protected
 application. Setup mirrors the approved payment mode only after custody verifies
@@ -478,8 +499,8 @@ original checkout's credentials, database, master key, or wallet checkpoint.
 The source checkout must be committed and published. The new directory is owned
 by the restricted user. An existing unrelated directory is refused.
 
-Fresh installations default to Base Sepolia. Add `--network mainnet` only when
-real Base USDC payments are intended. Reruns preserve the existing network, port,
+Production installations use Base Mainnet only. Sepolia requires explicit
+local/development routing. Reruns preserve the existing network, port,
 credentials, payer, and budget; a conflicting network argument is refused.
 Use `--directory` to name a different new directory directly inside that user's
 home. Rerun the same launcher to resume an interrupted setup. It does not
@@ -1013,7 +1034,7 @@ funding is requested. **Approve deposit** remains a separate exact confirmation.
 **Cancel** appears only when custody reports the saved request can be cancelled;
 its original identity is preserved and custody makes the final cancellation check.
 
-Private backup windows start masked. **Show/Hide** changes visibility, and an
+Legacy administrator backup windows start masked. **Show/Hide** changes visibility, and an
 explicit **Copy** action copies only in the enrolled human desktop process.
 The window closes after 60 seconds. Copied content is cleared after 30 seconds
 or on close only if the clipboard still contains that value. Clipboard managers
@@ -1029,9 +1050,13 @@ history and recovery presentation. The old Python dashboard, theme, picker and
 layout-patch command are removed. Its display-only tests were retired; controller,
 accounting and financial-hold tests remain, importing their current modules.
 
-Private create/import/backup actions still use authenticated Python dialogs.
-They mask secrets, require explicit human actions, clear owned clipboard content
-on close, and prevent duplicate actions. No secret is returned to the WebView.
+The protected Tauri app now handles create/import/backup/confirmation in its own
+window. A separate typed private IPC command and bounded local pipe reuse the
+authenticated human custody channel; no secret enters public snapshots or agent
+APIs. Import is masked and clears after submission or focus loss; recovery starts
+masked and clears after one minute or focus loss. The protected WebView is part
+of the trusted secret-handling boundary. See `desktop/README.md` for limitations.
+The following Tk tests cover retained administrator fallback helpers only.
 
 Run the desktop tests with `npm test` from `desktop/`. Run the remaining synthetic
 private-dialog checks on macOS with a supported Tk-enabled Python:
@@ -1183,7 +1208,7 @@ shows unavailable credit and asks for Refresh balance, never a guessed zero.
 Readiness messages distinguish exhausted permission, empty escrow, reserved payments,
 restricted channels and unverified accounting. They are guidance, not authorization.
 
-### Read-only Tauri desktop shell (local batch 3)
+### Historical read-only Tauri desktop shell (local batch 3)
 
 `desktop/` contains the React/TypeScript interface and Tauri native boundary.
 The approved top navigation exposes Overview, Wallet & limits, Escrow, Wallets,
@@ -1217,7 +1242,7 @@ keys, signatures, generic RPC, or unchecked authorization. Live use remains
 behind the immutable installed-release boundary; local acceptance is synthetic.
 
 
-### Local desktop batch 5: wallet management
+### Historical local desktop batch 5: wallet management
 
 Wallet creation/import, recovery display and backup confirmation now have focused
 private human dialogs launched from the Tauri Wallets page. Secrets never cross
@@ -1334,6 +1359,158 @@ opens the root-owned `scripts/desktop/Mangrove Wallet.app` bundle through macOS
 LaunchServices. It authenticates the human role and validates bundle ownership
 before launch. Repeated setup brings the existing app forward; Quit ends the
 launcher successfully. A missing or unsafe bundle does not fall back to the
-legacy Python dashboard. The separate Python private dialogs remain available
-through the authenticated desktop bridge. The local-candidate updater reopens
+legacy Python dashboard. Wallet creation, import, recovery display and backup
+confirmation now run in the same protected Tauri window through a dedicated
+human-only local pipe. The ordinary desktop projection never includes keys.
+See `desktop/README.md` for the current trust boundary and installed acceptance. The local-candidate updater reopens
 this desktop entry after installation and restricted-agent synchronization.
+
+### Installed agent lifecycle
+
+Installed setup/resume and Open Claude serialize startup across the restricted
+account's three supported workspaces. They gracefully stop verified older
+workspace workers (same OS account, exact app directory, unchanged process start
+identity), then reuse the active workspace's matching healthy worker or let setup
+restart it when its source/configuration fingerprint changes. Missing PID files do
+not hide old workers. A shutdown timeout stops startup without force-killing a
+worker. Unrelated processes are not stopped.
+
+Each current installed worker also holds an account-wide lifetime lock before
+starting database recovery or background jobs. Custody checks the published
+installation revision, workspace and network on agent requests; a process pins
+its scope for its lifetime. Legacy metadata connection probes remain available,
+but unscoped or stale processes cannot change custody state. This public scope is
+coordination, not a spending credential: peer UID verification and protected
+payment policy still provide authorization. Human approval uses its independent
+channel. No lifecycle step deletes, resets or copies wallet databases, keys,
+approvals or pending deposit records. A previously failed funding request still
+requires normal recovery; reopening does not create a replacement deposit.
+
+Cancelled funding is reconciled with authenticated custody before the agent
+selects a retained deposit for recovery. Only an exact matching protected
+cancellation can retire the local request; its encrypted terms and history stay
+in place. Expired requests that were never approved and have no signing journal
+or reservation are permanently cancelled by custody when their status is
+reconciled. Approved or possibly signed requests retain their holds until the
+existing finalized-chain expiry checks establish that the nonce was unused.
+A cancelled request accidentally attached to a guided plan is detached only after
+custody independently rechecks cancellation safety. No reconciliation step
+approves or submits a replacement deposit; fresh funding requires fresh review.
+
+Claude launch uses the protected `wallet_launch_check` for both the desktop
+handoff and Terminal preflight. The desktop adapter does not reject a cached
+financial snapshot before custody can refresh it. Custody refreshes signed
+accounting when it is stale or within 15 seconds of expiry, and requests fresh
+accounting when included-deposit observations are nearing their validity limit.
+The refresh changes no spending limits and submits no payment. Current positive
+selected-channel credit, allowance, backup and agent acknowledgement remain
+required. Included deposits still undergo exact canonical inclusion verification;
+accounting and selection are checked again after chain I/O. Terminal refusals
+carry fixed `LAUNCH_*` codes, never raw provider errors or request contents.
+
+Before a different paid request reuses a channel, an explicitly missing prior
+voucher can be retired through MangroveAI's `operation-retire` endpoint. A status
+404 alone never releases admission. The server verifies the saved voucher and
+atomically fences its original operation ID against late execution, returning an
+exact zero-charge receipt. Only that matching terminal receipt releases the
+client's pending-operation pointer. Signed high-water authority and encrypted
+history remain retained. Running, review, unavailable, mismatched and deposit
+operations cannot use this path. A retry of the original operation retains the
+existing exact-proof replay path. Deploy the backend endpoint before installing
+the updated agent; an older backend safely refuses retirement and retains the
+pending operation. This recovery does not make a new deposit or run the old tool.
+
+
+### Recovering an existing wallet on a new installation
+
+Import the same key only through the protected human wallet window, confirm its
+backup, then select it. Refresh performs read-only discovery of the wallet's
+server-known channels on the protected network. Signed recovery receipts bind
+the wallet, network, receiver, escrow contract, challenge, expiry, billed charges,
+reservations and known cumulative signing ceiling. Custody independently checks
+finalized channel balances before attributing externally funded escrow. Recovery
+does not create deposit approvals, replace operations, or restore old spending
+permission. The human must approve the new installation's exact remaining budget.
+Historical billed amounts remain part of its lifetime limit. A persistent
+installation nonce keeps fresh approvals distinct across reinstallations while
+retries retain their identity. A signed server revision read establishes ordering
+only; it never grants the previous installation's allowance.
+
+An unavailable channel remains visible with unknown balances, not zero. Its known
+obligations and retained local evidence remain held. A verified healthy channel
+can continue under existing permission; a fresh allowance cannot be approved
+while the complete wallet exposure is unknown. Fully known reviewed channels
+remain allocated without blocking selection of another verified usable channel.
+
+This is recovery of server-known history, not an exhaustive blockchain event
+scan. Keep the old installation and its backup: signatures released locally but
+never delivered to the backend cannot be reconstructed from a key import.
+Refunding recovered escrow does not prove that such historical vouchers are
+revoked. If a later refund changes an external allocation and its retained
+evidence no longer explains the balance, custody keeps an explicit review hold;
+it does not silently clear the hold or promise safe reuse of that old channel.
+Retirement or recovery of that authority requires the original evidence and a
+separately reviewed flow. Do not remove the old wallet database or master keys
+as a way to repair this state.
+
+Deploy the backend recovery-receipt support first, then update the agent and
+protected custody/desktop together. Existing version-one receipts remain
+accepted, but cannot establish the new automatic recovery provenance. Verify
+recovery and the first separately approved small payment with a test wallet
+before a clean-install mainnet acceptance run. No migration deletes wallet,
+signature, allowance, or operation history.
+
+### Fresh local installation through setup.sh
+
+A fresh local/development installation can use the normal `scripts/setup.sh`
+entry point even when its source contains uncommitted changes. The independent
+human Terminal asks for `BUILD LOCAL` before capturing public source and building
+its protected desktop bundle in a temporary directory. It excludes ignored and
+private state, rejects links and unsafe files, and checks for changes during
+capture. It does not reuse an old desktop binary. The final archive hash becomes
+its installation revision and is independently checked by root staging. `INSTALL`
+and administrator approval are still required; building grants no wallet or
+spending permission. Production routing retains the committed-release requirement.
+
+After a deliberate local uninstall, stale managed socket metadata may enter fresh
+setup when the installation and service definition are absent. A prior attempt
+that created only the expected accounts may resume after identity and home checks;
+root independently verifies groups, sudo authority and ownership before reuse.
+Existing installed private state remains refused by fresh setup. No account
+password, UID or wallet state is reset. Existing installed versions retain the
+existing update/recovery flow.
+
+macOS may assign a different UID from the role-account UID requested by setup.
+The installer validates the actual unique, non-root custody identity, its
+separation from the agent, staff group, non-login shell, /var/empty home, absence
+of privileged supplementary groups and lack of sudo authority. Policy and file
+ownership use that validated actual UID; no numeric UID is silently rewritten.
+
+For an existing local/development installation, `setup.sh` also offers
+`BUILD LOCAL` when the checkout has edits. After building the frozen public
+snapshot, it requires a separate `UPDATE` approval and uses the same transactional
+code updater and rollback checks. `CONTINUE` retains installed code. Network and
+spending-policy changes remain separate; dependency-lock changes still require
+the explicitly reviewed runtime-upgrade workflow.
+
+Recovery accounting uses the fixed channel-status endpoint with the current
+challenge and optional exact `recovery=1` parameter. Both parent and isolated
+HTTP helper validate that same request shape. Other parameters, redirects,
+credential forwarding and unbounded responses remain refused. Failed native
+recovery checks show the sanitized accounting reference without reporting
+unverified escrow as empty.
+
+Fresh-install recovery requires version 2 accounting. A legacy version 1 receipt
+can describe channel credit, but cannot complete imported-funding reconciliation.
+When the installation has no approved allowance, native refresh replaces a cached
+v1 challenge with a fresh recovery request. An older backend returning v1 produces
+`ACCOUNTING_RECOVERY_UNSUPPORTED`; it does not silently report successful recovery
+or discard the retained allocation. Deploy/restart the recovery-capable backend
+before the updated client. Recovery retains past charges and the complete escrow
+commitment; a new budget can cover that existing commitment with zero new deposit.
+
+The budget screen performs one read-only refresh on entry or wallet/network
+change, preserves edited input across status updates and exposes a manual refresh
+for expired evidence. It distinguishes missing permission from excess commitments,
+missing funding evidence, unknown obligations and restricted channels. Approval
+still rechecks exact reviewed amounts and requires explicit human consent.

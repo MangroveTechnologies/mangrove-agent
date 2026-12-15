@@ -36,6 +36,11 @@ def multi(guide, monkeypatch):  # noqa: F811
     a.policy._base_settings = {'approval_receipt_public_key': metadata['public_key']}
 
     def post(url, json, timeout_seconds):
+        if url.endswith('/head'):
+            import time
+            body = dict(version=1, **json, revision=None, checked_at=int(time.time()))
+            body['signature'] = key.sign(('Mangrove approval head v1\n' + canonical(body)).encode()).hex()
+            return httpx.Response(200, json=body, request=httpx.Request('POST', url))
         request = json['approval']
         assert Account.recover_message(encode_defunct(text=DOMAIN + canonical(request)),
                                        signature=json['signature']).lower() == request['wallet_address']
@@ -155,7 +160,12 @@ def test_pending_receipt_prevents_switch_without_losing_terms(multi, monkeypatch
     g, a, second = multi
     start(g)
     g.select(second)
-    monkeypatch.setattr(receipt_transport, 'post_json', lambda *a, **k: (_ for _ in ()).throw(httpx.ConnectError('offline')))
+    original_post = receipt_transport.post_json
+    def unavailable_receipt(url, payload, timeout_seconds):
+        if url.endswith('/head'):
+            return original_post(url, payload, timeout_seconds)
+        raise httpx.ConnectError('offline')
+    monkeypatch.setattr(receipt_transport, 'post_json', unavailable_receipt)
     assert start(g)['state'] == 'permissions_pending'
     before = ledger(a.policy)
     with pytest.raises(ValueError, match='Finish the existing setup'):

@@ -125,3 +125,33 @@ def test_recovery_never_erases_committed_usage(conflict):
     with pytest.raises(ValueError, match='already authorized'):
         a.store.propose(str(uuid.uuid4()), a.wallet, 84532, 1)
     assert a.store._used() == 7_000_000
+
+
+@pytest.mark.parametrize('head', [None, 'b' * 64])
+def test_first_enrollment_recovers_signed_ordering_without_prior_conflict(approvals, monkeypatch, head):
+    a = approvals
+    key = a.accounting_key
+    before = a.policy.settings
+    def post(url, envelope, timeout_seconds):
+        assert url.endswith('/head')
+        body = dict(version=1, **envelope, revision=head, checked_at=int(time.time()))
+        body['signature'] = key.sign((recovery.DOMAIN + canonical(body)).encode()).hex()
+        return httpx.Response(200, json=body)
+    monkeypatch.setattr(receipt_transport, 'post_json', post)
+    result = recovery.recover_for_enrollment(a.store, a.wallet, 84532)
+    assert result['revision'] == head
+    assert a.policy.settings == before
+    assert a.policy.db.execute('SELECT count(*) FROM spending_requests').fetchone()[0] == 0
+    request = propose(a)
+    assert request['request']['previous_revision'] == (head or digest(a.policy.approval_base_settings))
+    assert request['state'] == 'pending'
+
+
+def test_enrollment_head_failure_never_creates_permission_or_new_request(approvals, monkeypatch):
+    a = approvals
+    monkeypatch.setattr(receipt_transport, 'post_json', lambda *a, **kw: httpx.Response(503))
+    before = a.policy.settings
+    with pytest.raises(ValueError, match='history could not be verified'):
+        recovery.recover_for_enrollment(a.store, a.wallet, 84532)
+    assert a.policy.settings == before
+    assert a.policy.db.execute('SELECT count(*) FROM spending_requests').fetchone()[0] == 0

@@ -1,7 +1,7 @@
 """One-entry-point macOS custody setup. Privilege belongs to the human Terminal.
 
-The offer path never elevates. The human window reviews a clean committed source
-snapshot, installs a pinned runtime and invokes the existing protected installer.
+The offer path never elevates. The human window reviews a committed release or
+explicit local build, installs a pinned runtime and invokes the protected installer.
 Only public routing crosses into a fresh restricted workspace. Wallet operations
 and spending-policy changes are deliberately absent.
 """
@@ -27,14 +27,19 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_network_spec = importlib.util.spec_from_file_location('bootstrap_network_policy', ROOT / 'server/src/custody/network_policy.py')
+_network_policy = importlib.util.module_from_spec(_network_spec)
+_network_spec.loader.exec_module(_network_policy)
 INSTALL = Path('/Library/MangroveCustody')
 POLICY = INSTALL / 'configuration/policy.json'
 RECORD = INSTALL / 'setup.json'
+CUSTODY_PLIST = Path('/Library/LaunchDaemons/io.mangrove.custody.plist')
 INSTALL_LOG_DIR = Path('/var/log')
 TEMPLATE = INSTALL / 'client-template'
 AGENT = 'mangrove-agent'
 AGENT_HOME = Path('/Users') / AGENT
 PYTHON = Path('/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13')
+LOCAL_SOURCE_REVISION = 'reviewed-local-source'
 PACKAGE_URL = 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-macos11.pkg'
 PACKAGE_SHA256 = '3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3'
 PUBLIC_KEYS = ('X402_MANGROVE_ENVIRONMENT', 'X402_MANGROVE_BASE_URL', 'X402_MANGROVE_KB_BASE_URL',
@@ -114,7 +119,7 @@ def owned(path, owner, *, private=False):
 
 
 def routing(cfg):
-    """Fresh setup is testnet-only; never copy credentials, payer or budgets."""
+    """Mainnet-only production; explicit developer configuration selects its chain."""
     import re
     from urllib.parse import urlsplit
     result = {k: cfg[k] for k in PUBLIC_KEYS if k in cfg and cfg[k] is not None and cfg[k] != ''}
@@ -141,8 +146,8 @@ def routing(cfg):
         delay = result['X402_BATCH_WITHDRAW_DELAY']
         if type(delay) is not int or not 900 <= delay <= 2592000:
             raise ValueError('Invalid public service withdrawal delay')
-    result.update(X402_NETWORK='eip155:84532', X402_USDC_CONTRACT='0x036CbD53842c5426634e7929541eC2318f3dCF7e',
-                  X402_BATCH_ENABLED=False)
+    network, token, _ = _network_policy.resolve(cfg.get('X402_MANGROVE_ENVIRONMENT'), cfg.get('X402_NETWORK'))
+    result.update(X402_NETWORK=network, X402_USDC_CONTRACT=token, X402_BATCH_ENABLED=False)
     if 'CUSTODY_SERVICE_METADATA' in result:
         metadata = result['CUSTODY_SERVICE_METADATA']
         fields = {'version', 'algorithm', 'public_key', 'service_origin', 'chain_id',
@@ -153,7 +158,7 @@ def routing(cfg):
                 or not isinstance(metadata['challenge'], str) or not re.fullmatch('[0-9a-f]{64}', metadata['challenge'])
                 or not isinstance(metadata['public_key'], str) or not re.fullmatch('[0-9a-f]{64}', metadata['public_key'])
                 or not isinstance(metadata['signature'], str) or not re.fullmatch('[0-9a-f]{128}', metadata['signature'])
-                or type(metadata['chain_id']) is not int or metadata['chain_id'] != 84532
+                or type(metadata['chain_id']) is not int or metadata['chain_id'] != int(network.split(':')[1])
                 or type(metadata['withdraw_delay_seconds']) is not int):
             raise ValueError('Invalid signed custody service metadata')
         destination = urlsplit(result.get('X402_MANGROVE_BASE_URL', ''))
@@ -166,6 +171,48 @@ def routing(cfg):
         # dependency and checks the signature against its pin before permissions.
         result['CUSTODY_SERVICE_METADATA'] = dict(metadata)
     return result
+
+
+def fresh_local_install(cfg):
+    """Allow account-only local retries; never adopt installed private state."""
+    plist = CUSTODY_PLIST
+    if (cfg.get('X402_MANGROVE_ENVIRONMENT') not in {'local', 'dev'}
+            or INSTALL.exists() or INSTALL.is_symlink() or plist.exists() or plist.is_symlink()):
+        return False
+    agent, custody = account(AGENT), account('_mangrove_custody')
+    if agent is None:
+        return custody is None and not AGENT_HOME.exists() and not AGENT_HOME.is_symlink()
+    if (agent.pw_name != AGENT or agent.pw_uid <= 0 or agent.pw_uid == os.getuid()
+            or agent.pw_dir != str(AGENT_HOME) or agent.pw_shell != '/bin/zsh'):
+        return False
+    if custody and (custody.pw_name != '_mangrove_custody' or custody.pw_uid <= 0
+            or custody.pw_uid in {agent.pw_uid, os.getuid()} or custody.pw_gid != 20
+            or custody.pw_dir != '/var/empty' or custody.pw_shell not in {'/usr/bin/false', '/sbin/nologin'}):
+        return False
+    # This only opens the human setup window. Root preflight independently
+    # checks groups, sudo authority, ownership and existing state before reuse.
+    if AGENT_HOME.is_symlink():
+        return False
+    if AGENT_HOME.exists():
+        info = AGENT_HOME.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != agent.pw_uid or info.st_mode & 0o022:
+            return False
+    return True
+
+
+def review_fresh_source(public):
+    try:
+        return clean_revision()
+    except UncommittedSourceError:
+        if public.get('X402_MANGROVE_ENVIRONMENT') not in {'local', 'dev'}:
+            raise
+        print('This development checkout contains local changes.')
+        print('Setup can build those public source files into a verified local package.')
+        print('This is not a published release. Wallet data and credentials are excluded.')
+        print('Building does not approve installation or spending.')
+        if input('Type BUILD LOCAL to build these changes, or press Return to cancel: ').strip() != 'BUILD LOCAL':
+            raise KeyboardInterrupt
+        return None
 
 
 def offer():
@@ -181,7 +228,7 @@ def offer():
     if configured_socket and configured_socket != managed_socket:
         # Never inspect, replace or redirect a custom custody connection.
         return 0
-    if configured_socket and not POLICY.exists():
+    if configured_socket and not POLICY.exists() and not fresh_local_install(cfg):
         raise ValueError('The configured managed custody installation is missing. Existing configuration was preserved; administrator inspection is required.')
     installed_revision = None
     if POLICY.exists():
@@ -208,6 +255,11 @@ def offer():
     if input('Continue? [y/N] ').strip().lower() not in {'y', 'yes'}:
         return 0
     expected = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
+    if cfg.get('X402_MANGROVE_ENVIRONMENT') in {'local', 'dev'}:
+        try:
+            clean_revision()
+        except UncommittedSourceError:
+            expected = LOCAL_SOURCE_REVISION
     if installed_revision:
         # The human may explicitly keep the installed version during review.
         # Both outcomes still require all protected installation checks below.
@@ -221,6 +273,15 @@ def offer():
 def verify_installation(expected_revision=None):
     """Read-only installation check, never wallet readiness or human consent."""
     record = protected_record()
+    revisions = (expected_revision,) if isinstance(expected_revision, str) else expected_revision
+    if revisions and LOCAL_SOURCE_REVISION in revisions and record.get('revision') not in revisions:
+        digest = record.get('source_sha256', '')
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(char not in '0123456789abcdef' for char in digest)
+                or record.get('revision') != digest
+                or record.get('routing', {}).get('X402_MANGROVE_ENVIRONMENT') not in {'local', 'dev'}):
+            raise ValueError('The reviewed local source installation is not ready.')
+        expected_revision = None
     revisions = (expected_revision,) if isinstance(expected_revision, str) else expected_revision
     if revisions and record.get('revision') not in revisions:
         raise ValueError('The requested software revision is not installed yet.')
@@ -316,6 +377,8 @@ def approve_installation(details=None):
 
 
 def protected_record(*, allow_pending=False):
+    if (INSTALL / '.network-migration.json').exists() or (INSTALL / '.network-migration.json').is_symlink():
+        raise ValueError('Resume the approved network migration before starting the desktop or agent')
     pending = INSTALL / '.code-upgrade'
     for path in (INSTALL, RECORD, POLICY):
         owned(path, 0)
@@ -339,8 +402,8 @@ ROOT_STAGE = r"""set -eu
 umask 077
 snapshot=$1; expected=$2; package=$3; package_hash=$4; revision=$5; public=$6
 extractor=$7; verifier=$8; receipt_key=$9; operation=${10}
-case "$operation" in provision|upgrade) ;; *) echo 'Unknown reviewed setup action.' >&2; exit 1;; esac
-[ "$operation" != upgrade ] || [ "$package" = '-' ] || { echo 'Code update cannot replace its runtime.' >&2; exit 1; }
+case "$operation" in provision|upgrade|upgrade-runtime) ;; *) echo 'Unknown reviewed setup action.' >&2; exit 1;; esac
+[ "$operation" = provision ] || [ "$package" = '-' ] || { echo 'Update cannot replace the Python framework.' >&2; exit 1; }
 python=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13
 runtime=/Library/Frameworks/Python.framework/Versions/3.13
 stage=$(/usr/bin/mktemp -d /private/tmp/mangrove-stage.XXXXXXXX)
@@ -468,7 +531,8 @@ def receipt_public_key(public):
             or parsed.query or parsed.fragment or not parsed.hostname
             or (parsed.scheme != 'https' and not (parsed.scheme == 'http' and parsed.hostname in {'localhost', '127.0.0.1'}))):
         raise ValueError('Expected the reviewed HTTPS or loopback MangroveAI /api/v1 destination')
-    network = public.get('X402_NETWORK', 'eip155:84532')
+    network, token, _ = _network_policy.resolve(public.get('X402_MANGROVE_ENVIRONMENT'), public.get('X402_NETWORK'))
+    public.update(X402_NETWORK=network, X402_USDC_CONTRACT=token)
     if network not in {'eip155:84532', 'eip155:8453'}:
         raise ValueError('Unsupported reviewed payment network')
     # Pin the resolved public route as well as its key; mutable catalog defaults
@@ -527,7 +591,8 @@ def receipt_public_key(public):
                  'X402_BATCH_WITHDRAW_DELAY': metadata.get('withdraw_delay_seconds')}
     if any(value is None for value in receivers.values()):
         raise ValueError('Approval service payment receiver metadata is unavailable; no installation was started')
-    validated = routing(receivers)
+    validated = routing({**receivers, 'X402_MANGROVE_ENVIRONMENT': public.get('X402_MANGROVE_ENVIRONMENT'),
+                         'X402_NETWORK': network})
     public.update({key: validated[key] for key in receivers})
     public['CUSTODY_SERVICE_METADATA'] = metadata
     routing(public)  # Validate the signed envelope shape and every copied term.
@@ -639,7 +704,8 @@ def launch_human_approval(record):
 def review_code_update(record):
     """Normal setup offers a reviewed code update without changing wallet policy."""
     current = run('/usr/bin/git', '-C', ROOT, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
-    if current == record['revision'] and not (INSTALL / '.code-upgrade').exists():
+    local = record.get('routing', {}).get('X402_MANGROVE_ENVIRONMENT') in {'local', 'dev'}
+    if current == record['revision'] and not local and not (INSTALL / '.code-upgrade').exists():
         return record
     try:
         source_revision = clean_revision()
@@ -647,22 +713,33 @@ def review_code_update(record):
         if (INSTALL / '.code-upgrade').exists() or (INSTALL / '.code-upgrade').is_symlink():
             raise ValueError('An interrupted update needs recovery. This checkout has uncommitted changes; '
                              'use the original reviewed update source to recover before continuing. Wallet state is preserved.') from None
-        print('\nThis checkout has uncommitted development changes; setup will not install them.')
-        print('You can continue with the verified installed version: ' + record['revision'])
-        print('No software update or spending approval will be performed by this choice.')
-        print('To install local changes, use the reviewed local-candidate update workflow separately.')
+        print('\nWallet software is already installed on this Mac.')
+        print('This checkout contains local development edits. That does not mean a newer release is available.')
+        print('Continue setup using the installed software. This choice does not install the local edits or approve spending.')
+        print('If your configured network differs, setup will ask you to review that switch separately.')
+        print('Developers: to install local edits, use scripts/wallet-local-update.py as described in docs/custody.md.')
+        if local:
+            print('Or choose BUILD LOCAL here to build the changes, then review UPDATE before installation.')
         while True:
-            answer = input('[CONTINUE] with installed version / [CANCEL] (default: cancel): ').strip().upper()
+            answer = input(('[BUILD LOCAL] / ' if local else '') + '[CONTINUE] setup using installed software / [CANCEL] (default: cancel): ').strip().upper()
+            if answer == 'BUILD LOCAL' and local:
+                source_revision = None
+                break
             if answer == 'CONTINUE':
                 return record
             if answer in {'', 'CANCEL'}:
                 raise KeyboardInterrupt
-            print('Enter CONTINUE or CANCEL.')
+            print('Enter BUILD LOCAL, CONTINUE or CANCEL.' if local else 'Enter CONTINUE or CANCEL.')
     with tempfile.TemporaryDirectory(prefix='mangrove-custody-update-') as temporary:
         snapshot = Path(temporary) / 'source.tar'
-        build_release_archive(source_revision, snapshot)
+        if source_revision is None:
+            module('wallet_release', ROOT / 'scripts/wallet_release.py').build_archive(
+                ROOT, None, snapshot, install_tools=True, local_source=True)
+        else:
+            build_release_archive(source_revision, snapshot)
         with snapshot.open('rb') as stream:
             expected = hashlib.file_digest(stream, 'sha256').hexdigest()
+        source_revision = source_revision or expected
         print('1/3 Update wallet software')
         print('Version:', record['revision'][:12], '->', source_revision[:12])
         print('Source SHA-256:', expected)
@@ -684,6 +761,33 @@ def review_code_update(record):
     return protected_record()
 
 
+def review_network_update(record):
+    """A changed local config proposes a switch in the independent human Terminal."""
+    support = module('network_setup', ROOT / 'scripts/setup_support.py')
+    cfg = support.read_config(ROOT / 'server/src/config/local-config.json')
+    desired, _, label = _network_policy.resolve(cfg.get('X402_MANGROVE_ENVIRONMENT'), cfg.get('X402_NETWORK'))
+    current = record['routing']
+    if cfg.get('X402_MANGROVE_BASE_URL', current.get('X402_MANGROVE_BASE_URL')) != current.get('X402_MANGROVE_BASE_URL'):
+        raise ValueError('Network migration cannot change the protected backend destination')
+    if cfg.get('X402_MANGROVE_ENVIRONMENT', current.get('X402_MANGROVE_ENVIRONMENT')) != current.get('X402_MANGROVE_ENVIRONMENT'):
+        raise ValueError('Network migration cannot change the protected service environment')
+    if desired == current.get('X402_NETWORK'):
+        return record
+    launcher = INSTALL / 'app/scripts/custody-network.py'
+    owned(launcher, 0)
+    print('Your local configuration requests ' + label + '.')
+    print('The installed migration will verify the backend and ask for a separate network approval.')
+    print('This switches the protected wallet profile; it does not install software, transfer funds or approve spending.')
+    print('At the next prompt, enter your Mac administrator login password, not your mangrove-agent account password or a wallet key.', flush=True)
+    print('Typing stays hidden (no dots). Press Return when finished, or Ctrl+C to cancel.', flush=True)
+    run('/usr/bin/sudo', '-p', 'Mac administrator password for %p: ', INSTALL / 'app/.venv/bin/python', '-I', launcher,
+        '--network', 'mainnet' if desired == 'eip155:8453' else 'sepolia')
+    updated = protected_record()
+    if updated['routing'].get('X402_NETWORK') != desired:
+        raise ValueError('The requested protected network switch did not complete')
+    return updated
+
+
 def human():
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Open guided setup in the independent human macOS Terminal, without sudo.')
@@ -691,21 +795,27 @@ def human():
     print('Administrator approval - use your own Terminal.')
     if INSTALL.exists() or INSTALL.is_symlink():
         record = review_code_update(protected_record(allow_pending=True))
+        record = review_network_update(record)
         print('Protected wallet service ready.')
     else:
-        revision = clean_revision()
         support = module('bootstrap_setup', ROOT / 'scripts/setup_support.py')
         public = choose_routing(support.read_config(ROOT / 'server/src/config/local-config.json'))
+        revision = review_fresh_source(public)
         receipt_key = receipt_public_key(public)
         with tempfile.TemporaryDirectory(prefix='mangrove-custody-') as temporary:
             temporary = Path(temporary)
             snapshot = temporary / 'source.tar'
-            build_release_archive(revision, snapshot)
+            if revision is None:
+                module('wallet_release', ROOT / 'scripts/wallet_release.py').build_archive(
+                    ROOT, None, snapshot, install_tools=True, local_source=True)
+            else:
+                build_release_archive(revision, snapshot)
             with snapshot.open('rb') as stream:
                 expected = hashlib.file_digest(stream, 'sha256').hexdigest()
+            revision = revision or expected
             package = prepare_runtime(temporary)
             print('\nInstall wallet protection\n')
-            print('Network   Base Sepolia - test funds')
+            print('Network   ' + _network_policy.NETWORKS[public['X402_NETWORK']][1])
             print('Server    ' + public['X402_MANGROVE_BASE_URL'])
             print('\nSetup will guide you through these steps:')
             print('1. Authorize installation with your Mac administrator password.')
@@ -852,7 +962,7 @@ def provision(snapshot, revision, public, snapshot_sha256=None, approval_receipt
         RECORD.chmod(0o644)
 
 
-def upgrade(snapshot, source_revision, snapshot_sha256):
+def upgrade(snapshot, source_revision, snapshot_sha256, *, upgrade_dependencies=False):
     """Execute only from a hash-verified root-private staged source tree."""
     if sys.platform != 'darwin' or os.geteuid() != 0 or not sys.stdin.isatty():
         raise ValueError('Code update requires the independent human administrator terminal')
@@ -873,7 +983,8 @@ def upgrade(snapshot, source_revision, snapshot_sha256):
     validate_release(ROOT)
     ensure_agent_home(agent)
     helper = module('custody_code_upgrade', ROOT / 'scripts/custody_upgrade.py')
-    helper.ProtectedUpgrade(INSTALL, ROOT, owned, run).apply(source_revision, snapshot_sha256)
+    helper.ProtectedUpgrade(INSTALL, ROOT, owned, run,
+                            upgrade_dependencies=upgrade_dependencies).apply(source_revision, snapshot_sha256)
 
 
 def agent_password_prompt(purpose):
@@ -897,11 +1008,14 @@ def resume():
     record = protected_record()
     print('Preparing your restricted workspace…', flush=True)
     launcher = module('payment_wallet_setup', TEMPLATE / 'scripts/setup-payment-wallet.py')
-    workspace = launcher.prepare_installed(POLICY, TEMPLATE, record, owned=owned, history=INSTALL / 'source-history')
-    print('Starting the local agent… First startup may take a few minutes.', flush=True)
-    code = launcher.start(workspace, python=PYTHON, quiet=True)
-    if code:
-        raise ValueError('Restricted agent startup failed. Resume setup after resolving the displayed error; existing state was preserved.')
+    lifecycle = module('agent_lifecycle', TEMPLATE / 'scripts/agent_lifecycle.py')
+    target = AGENT_HOME / record.get('workspace_name', 'MangroveAgent')
+    with lifecycle.coordinate(AGENT_HOME, target):
+        workspace = launcher.prepare_installed(POLICY, TEMPLATE, record, owned=owned, history=INSTALL / 'source-history')
+        print('Starting the local agent… First startup may take a few minutes.', flush=True)
+        code = launcher.start(workspace, python=PYTHON, quiet=True)
+        if code:
+            raise ValueError('Restricted agent startup failed. Resume setup after resolving the displayed error; existing state was preserved.')
     print('Restricted agent ready.', flush=True)
 
 
@@ -925,7 +1039,7 @@ def claude_terminal():
 
 def claude_session():
     """Start existing constrained chat with only the restricted user's environment."""
-    protected_record()
+    record = protected_record()
     settings = json.loads(POLICY.read_text())
     agent = account(AGENT)
     if (agent is None or os.geteuid() != agent.pw_uid
@@ -933,7 +1047,10 @@ def claude_session():
             or Path.home() != AGENT_HOME or agent.pw_dir != str(AGENT_HOME)):
         raise ValueError('Claude must run in the installed restricted account')
     resume()
-    workspace = AGENT_HOME / 'MangroveAgent'
+    workspace_name = record.get('workspace_name', 'MangroveAgent')
+    if workspace_name not in {'MangroveAgent', 'MangroveAgent-mainnet', 'MangroveAgent-sepolia'}:
+        raise ValueError('Invalid protected network workspace')
+    workspace = AGENT_HOME / workspace_name
     env = {'HOME': str(AGENT_HOME), 'USER': AGENT, 'LOGNAME': AGENT,
            'SHELL': '/bin/zsh', 'TERM': 'xterm-256color',
            'PATH': ':'.join([str(PYTHON.parent), str(AGENT_HOME / '.local/bin'),
@@ -945,7 +1062,7 @@ def claude_session():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'resume', 'claude', 'claude-session'])
+    parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'upgrade-runtime', 'resume', 'claude', 'claude-session'])
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--snapshot-sha256')
@@ -964,8 +1081,9 @@ def main():
         elif args.action == 'provision':
             provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key,
                       protect_python_framework=args.protect_python_framework)
-        elif args.action == 'upgrade':
-            upgrade(args.snapshot, args.revision, args.snapshot_sha256)
+        elif args.action in {'upgrade', 'upgrade-runtime'}:
+            upgrade(args.snapshot, args.revision, args.snapshot_sha256,
+                    upgrade_dependencies=args.action == 'upgrade-runtime')
         elif args.action == 'claude':
             claude_terminal()
         elif args.action == 'claude-session':

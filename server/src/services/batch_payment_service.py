@@ -100,12 +100,13 @@ def _endpoint(path):
     return str(url)
 
 
-def request(method, path, *, headers=None, params=None):
+def request(method, path, *, headers=None, params=None, json_body=None):
     """Bounded request; no redirects, environment credentials or response logging."""
     url = str(httpx.URL(_endpoint(path)).copy_merge_params(params or {}))
     identity = {SIWX_HEADER: build_siwx_header(url)}
     with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
-        with client.stream(method, url, headers={**identity, **(headers or {})}) as response:
+        with client.stream(method, url, headers={**identity, **(headers or {})},
+                           **({'json': json_body} if json_body is not None else {})) as response:
             data = bytearray()
             deadline = time.monotonic() + 15
             for chunk in response.iter_bytes():
@@ -216,14 +217,19 @@ def status(*, accounting=False):
     wallet, network = _identity()
     from src.custody import client
     challenge = None
+    recovery = False
     if accounting and client.configured():
         protected = client.call('guided_setup_status', {})
         if (protected.get('selected_wallet', '').lower() != wallet.lower()
                 or f"eip155:{protected.get('chain_id')}" != network):
             raise ChannelUnavailable('Wallet changed before payment accounting verification.')
         challenge = protected.get('accounting_challenge')
+        recovery = protected.get('recovery_receipt_version') == 2
     if challenge:
-        code, body = request('GET', 'channel-status', params={'challenge': challenge})
+        params = {'challenge': challenge}
+        if recovery:
+            params['recovery'] = '1'
+        code, body = request('GET', 'channel-status', params=params)
     else:
         code, body = request('GET', 'channel-status')
     if code != 200 or body.get('network') != network or body.get('escrow', '').lower() != BATCH_SETTLEMENT_ADDRESS.lower():
@@ -231,13 +237,17 @@ def status(*, accounting=False):
     channels = body.get('channels')
     if not isinstance(channels, list) or len(channels) > 100:
         raise ChannelUnavailable('Invalid channel inventory.')
+    verified_channels = {}
     if challenge:
-        receipt = body.get('accounting_receipt')
+        receipt = body.get('recovery_receipt' if recovery else 'accounting_receipt')
         if not isinstance(receipt, dict):
             raise ChannelUnavailable('Fresh signed payment accounting is unavailable.')
         # Custody validates identity, challenge, expiry, signature and holds.
         # No local balance or cached UI state can replace this verification.
         client.call('guided_accounting_report', {'receipt': receipt})
+        if recovery and receipt.get('body', {}).get('version') == 2:
+            verified_channels = {item['channelId'].lower(): item
+                                 for item in receipt['body']['channels']}
     for item in channels:
         config = item['channelConfig']
         chain_id = int(network.split(':')[1])
@@ -249,7 +259,13 @@ def status(*, accounting=False):
                 or config['token'].lower() != body['asset'].lower()):
             raise ChannelUnavailable('Channel inventory identity mismatch.')
         if item.get('state') in {'ready', 'withdrawing'}:
-            ClientChannelStorage().reconcile(network, config, {**item, 'network': network})
+            snapshot = {**item, 'network': network}
+            verified = verified_channels.get(key.lower())
+            if verified and verified.get('state') != 'unavailable':
+                # Only custody-accepted signed evidence can seed a missing
+                # client's issued ceiling. No signature is recreated here.
+                snapshot['recoveredSignedMaxClaimable'] = verified['signedMaxClaimable']
+            ClientChannelStorage().reconcile(network, config, snapshot)
     with spend_service._budget_transaction() as conn:
         pending = conn.execute("SELECT d.id,d.state,d.channel_id,c.config_json,c.network FROM x402_batch_deposits d "
                                "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired','cancelled')").fetchall()
@@ -367,7 +383,7 @@ def deposit_approval_status(identifier):
     return {'depositId': identifier, 'state': reviewed['state'], 'signing_started': reviewed.get('signing_started')}
 
 
-def reconcile_cancelled_deposits():
+def reconcile_cancelled_deposits(*, channel_id=None):
     """Retire only exact unsigned requests tombstoned by authenticated custody.
 
     Custody rejects cancellation after approval/signing and blocks the old terms
@@ -378,7 +394,9 @@ def reconcile_cancelled_deposits():
     if not client.configured() or runtime.active():
         return
     with spend_service._budget_transaction() as conn:
-        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' AND payload IS NULL LIMIT 100").fetchall()
+        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' "
+                            "AND payload IS NULL AND (? IS NULL OR channel_id=?) LIMIT 100",
+                            (channel_id, channel_id)).fetchall()
     for row in rows:
         try:
             reviewed = client.call('escrow_review_status', {'identifier': row['id']})
@@ -392,6 +410,41 @@ def reconcile_cancelled_deposits():
             conn.execute("UPDATE x402_batch_deposits SET state='cancelled',updated_at=? "
                          "WHERE id=? AND request=? AND state='approval_required' AND payload IS NULL",
                          (spend_service._now(), row['id'], row['request']))
+
+
+def recover_prepared_deposit(*, wallet, network, channel_id, amount_micro_usdc, funding_mode):
+    """Recover an exact deposit after synchronizing protected cancellation.
+
+    Never infer cancellation from a client clock or missing signature. Custody
+    must tombstone unused terms; approved/uncertain expiry retains its identity.
+    """
+    if channel_id is None:  # Older plans have no explicit channel binding.
+        return None
+    key = bytes32(channel_id)
+    reconcile_cancelled_deposits(channel_id=key)
+    from src.shared.db.sqlite import get_connection
+    rows = get_connection().execute(
+        "SELECT id,state,request FROM x402_batch_deposits WHERE channel_id=? "
+        "AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ChannelUnavailable('Conflicting retained deposits require review.')
+    row = rows[0]
+    saved = payment_operations.unseal(row['request'])
+    approval = saved['approval']
+    args = approval['arguments']
+    actual_channel = compute_channel_id(ChannelConfig.from_dict(args['channel_config']), int(network.split(':')[1]))
+    if (args['wallet_address'].lower() != wallet.lower()
+            or args['domain']['chainId'] != int(network.split(':')[1])
+            or actual_channel.lower() != key
+            or args['message']['value'] != amount_micro_usdc
+            or saved.get('fundingMode') != funding_mode):
+        raise ChannelUnavailable('Retained deposit differs from the saved setup; no replacement was prepared.')
+    from src.custody import client
+    # Exact redelivery is idempotent, including an expired existing review.
+    reviewed = client.call('propose_escrow_review', {'identifier': row['id'], 'request': approval})
+    return {'depositId': row['id'], 'state': row['state'], 'approval_delivery': reviewed['state']}
 
 
 def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):
@@ -449,7 +502,7 @@ def _prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_
         channel = conn.execute('SELECT pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if channel and channel['pending_operation']:
             raise ChannelUnavailable('Recover the outstanding tool operation before preparing a deposit.')
-        if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
+        if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state NOT IN ('confirmed','cancelled')", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending refund before depositing.')
         existing = conn.execute("SELECT id,state,request,payload FROM x402_batch_deposits WHERE channel_id=? AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchone()
         if existing:
@@ -884,18 +937,27 @@ def prepare_withdrawal(channel_id, action, requested_amount=None):
             'withdrawDelay': config['withdrawDelay'], 'state': 'human_signature_required'}
 
 
-def prepare_refund(channel_id):
+def prepare_refund(channel_id, *, expected_amount=None, expected_charged=None, requested_refund_id=None):
     """Reserve a cooperative refund of unused funds, preserving signed history."""
     wallet, network = _identity()
     key = bytes32(channel_id)
+    if requested_refund_id is not None and str(uuid.UUID(requested_refund_id)) != requested_refund_id:
+        raise ChannelUnavailable('Invalid protected return identity.')
     # Recover the original refund before querying mutable terms or balances.
     with spend_service._budget_transaction() as conn:
-        saved = conn.execute("SELECT r.id,r.state,c.config_json,c.network FROM x402_batch_refunds r JOIN x402_batch_channels c "
-                             "ON c.channel_id=r.channel_id WHERE r.channel_id=? AND r.state!='confirmed'", (key,)).fetchone()
+        if requested_refund_id and conn.execute('SELECT 1 FROM x402_native_refund_cancellations WHERE id=?', (requested_refund_id,)).fetchone():
+            raise ChannelUnavailable('The original native return was cancelled.')
+        saved = conn.execute("SELECT r.id,r.state,r.request,c.config_json,c.network FROM x402_batch_refunds r JOIN x402_batch_channels c "
+                             "ON c.channel_id=r.channel_id WHERE r.channel_id=? AND r.state NOT IN ('confirmed','cancelled')", (key,)).fetchone()
     if saved:
+        if requested_refund_id and saved['id'] != requested_refund_id:
+            raise ChannelUnavailable('Recover the pre-existing original refund separately; no replacement created.')
         if saved['network'] != network or json.loads(saved['config_json'])['payer'].lower() != wallet.lower():
             raise ChannelUnavailable('Select the original refund wallet and network.')
-        return {'refundId': saved['id'], 'state': saved['state'], 'channelId': key}
+        original = payment_operations.unseal(saved['request'])
+        return {'refundId': saved['id'], 'state': saved['state'], 'channelId': key,
+                'amount': str(original['amount']),
+                'charged': str(original['arguments']['message']['maxClaimableAmount'])}
     inventory = status()
     current = next((c for c in inventory['channels'] if c['channelId'].lower() == key), None)
     if not current or current['state'] != 'ready' or amount(current.get('reservedAmount', '0')):
@@ -908,12 +970,17 @@ def prepare_refund(channel_id):
     if expected_key != key:
         raise ChannelUnavailable('Refund terms do not match the existing channel.')
     cumulative = amount(current['chargedCumulativeAmount'])
+    if ((expected_amount is not None and str(unused) != expected_amount)
+            or (expected_charged is not None and str(cumulative) != expected_charged)):
+        raise ChannelUnavailable('Refund amounts changed since human review.')
     args = dict(wallet_address=wallet, channel_config=config, deposit_salt=None,
         domain=get_batch_settlement_eip712_domain(int(network.split(':')[1])), types=VOUCHER_TYPES,
         primary_type='Voucher', message={'channelId': key, 'maxClaimableAmount': cumulative})
-    identifier = str(uuid.uuid4())
+    identifier = requested_refund_id or str(uuid.uuid4())
     record = {'arguments': args, 'terms': terms, 'amount': str(unused), 'recoveryToken': secrets.token_urlsafe(32)}
     with spend_service._budget_transaction() as conn:
+        if requested_refund_id and conn.execute('SELECT 1 FROM x402_native_refund_cancellations WHERE id=?', (identifier,)).fetchone():
+            raise ChannelUnavailable('The original native return was cancelled.')
         row = conn.execute('SELECT pending_operation,context FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
         if not row or row['pending_operation'] or payment_operations.unseal(row['context'])['chargedCumulativeAmount'] != str(cumulative):
             raise ChannelUnavailable('Channel changed while preparing refund; recover or refresh first.')
@@ -921,7 +988,36 @@ def prepare_refund(channel_id):
             raise ChannelUnavailable('Resolve the pending deposit before requesting unused funds.')
         conn.execute('INSERT INTO x402_batch_refunds(id,channel_id,request,state,updated_at) VALUES(?,?,?,?,?)',
                      (identifier, key, payment_operations.seal(record), 'prepared', spend_service._now()))
-    return {'refundId': identifier, 'state': 'prepared', 'channelId': key, 'amount': str(unused)}
+    return {'refundId': identifier, 'state': 'prepared', 'channelId': key, 'amount': str(unused), 'charged': str(cumulative)}
+
+
+def cancel_native_refund(refund_id, channel_id):
+    """Fence late preparation and retain any unsigned original row as a tombstone.
+
+    Custody must already have fenced prepared acknowledgement for this intent.
+    This local evidence never authorizes cancellation after that acknowledgement.
+    """
+    wallet, network = _identity()
+    identifier, key = str(uuid.UUID(refund_id)), bytes32(channel_id)
+    with spend_service._budget_transaction() as conn:
+        old = conn.execute('SELECT wallet,network,channel_id FROM x402_native_refund_cancellations WHERE id=?', (identifier,)).fetchone()
+        if old:
+            if tuple(old) != (wallet.lower(), network, key):
+                raise ChannelUnavailable('Cancellation identity differs from the original return.')
+            return {'state': 'cancelled', 'refundId': identifier}
+        row = conn.execute('SELECT * FROM x402_batch_refunds WHERE id=?', (identifier,)).fetchone()
+        if row:
+            original = payment_operations.unseal(row['request'])
+            if (row['channel_id'] != key or original['arguments']['wallet_address'].lower() != wallet.lower()
+                    or original['arguments']['domain']['chainId'] != int(network.split(':')[1])):
+                raise ChannelUnavailable('Cancellation scope differs from the original return.')
+            if row['payload'] is not None or row['state'] != 'prepared':
+                return {'state': 'review', 'refundId': identifier}
+            conn.execute("UPDATE x402_batch_refunds SET state='cancelled',updated_at=? WHERE id=?",
+                         (spend_service._now(), identifier))
+        conn.execute('INSERT INTO x402_native_refund_cancellations VALUES(?,?,?,?,?)',
+                     (identifier, wallet.lower(), network, key, spend_service._now()))
+    return {'state': 'cancelled', 'refundId': identifier}
 
 
 def confirm_refund_transaction(transaction, record, channel_id, network):
@@ -973,15 +1069,24 @@ def submit_refund(refund_id):
                            'ON c.channel_id=r.channel_id WHERE r.id=?', (refund_id,)).fetchone()
     if row is None:
         raise ChannelUnavailable('Unknown refund operation.')
+    if row['state'] == 'cancelled':
+        raise ChannelUnavailable('The original native return was cancelled.')
     record = payment_operations.unseal(row['request'])
     args = record['arguments']
     if row['network'] != network or args['wallet_address'].lower() != wallet.lower():
         raise ChannelUnavailable('Select the original refund wallet and network.')
-    if row['state'] == 'confirmed':
-        return {'refundId': refund_id, 'state': 'confirmed'}
+    if row['state'] == 'confirmed' and record.get('confirmed_transaction'):
+        return {'refundId': refund_id, 'state': 'confirmed', 'transaction': record['confirmed_transaction']}
     if row['payload']:
         payload = payment_operations.unseal(row['payload'])
     else:
+        # Fence cancellation before signing, including direct HTTP callers. A
+        # signing failure retains this original state for explicit recovery.
+        with spend_service._budget_transaction() as conn:
+            checked = conn.execute("UPDATE x402_batch_refunds SET state='submitted',updated_at=? "
+                "WHERE id=? AND state!='cancelled' RETURNING id", (spend_service._now(), refund_id)).fetchone()
+            if checked is None:
+                raise ChannelUnavailable('The original native return was cancelled.')
         signature = wallet_manager.sign_batch_payment(**args)
         payload = {'x402Version': 2, 'accepted': record['terms'], 'payload': {'type': 'refund',
             'channelConfig': args['channel_config'], 'amount': record['amount'], 'voucher': {
@@ -1000,8 +1105,10 @@ def submit_refund(refund_id):
     if code != 200 or body.get('state') != 'complete':
         return {'refundId': refund_id, 'state': 'pending' if code == 202 else 'review', 'channelId': row['channel_id']}
     transaction = confirm_refund_transaction(body.get('transaction'), record, row['channel_id'], network)
+    record['confirmed_transaction'] = transaction
     with spend_service._budget_transaction() as conn:
-        conn.execute("UPDATE x402_batch_refunds SET state='confirmed',updated_at=? WHERE id=?", (spend_service._now(), refund_id))
+        conn.execute("UPDATE x402_batch_refunds SET state='confirmed',request=?,updated_at=? WHERE id=?",
+                     (payment_operations.seal(record), spend_service._now(), refund_id))
     return {'refundId': refund_id, 'state': 'confirmed', 'transaction': transaction}
 
 

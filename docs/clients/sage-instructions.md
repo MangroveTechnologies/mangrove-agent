@@ -245,7 +245,7 @@ a new paid launch; preserve its original operation identity for recovery.
 
 ## SOURCE: .claude/rules/wallet-presentation.md
 
-<!-- sha256: dba7401b1f7f938a8fdf29db295c720b43b1e1640e230c8001993d50a6600737 -->
+<!-- sha256: 4733d38c90e3a8a73b47ad6e8f0e57ffb0d65a391fa2a83230127ae990835ccb -->
 
 # Wallet custody and presentation
 
@@ -280,10 +280,13 @@ coverage; they do not erase earlier transcripts or telemetry.
 
 ## Defaults
 
-For new wallets default to `chain="evm"`, `network="testnet"`, `chain_id=84532`
-(Base Sepolia). Mainnet, real funds and live trading require the user's explicit
-request. An XRPL wallet defaults to testnet, with no EVM chain ID. Show the network
-before creation and explain that funds must use that exact network.
+Production payments use Base Mainnet only (`chain="evm"`, `network="mainnet"`,
+`chain_id=8453`). Explicit local/development configurations may select Base Sepolia
+(`network="testnet"`, `chain_id=84532`) or Base Mainnet. Wallet creation follows
+the protected active network, never an agent-supplied override. Show the network
+and real/test fund distinction before independent human approval. A local config
+change proposes a reviewed migration; it never silently changes custody or moves
+funds. An XRPL wallet defaults to testnet, with no EVM chain ID.
 
 Base Sepolia wallet creation, USDC x402 payments and identity proofs are supported.
 Router transaction signing is refused on chains without a reviewed canonical
@@ -306,8 +309,10 @@ read a handoff secret file, or request a recovery secret in chat. No agent RPC
 creates/imports wallets or confirms backup. On supported installed native desktop
 sessions the installed desktop launcher opens the approval window automatically
 in the enrolled human session using its separate authenticated custody channel;
-the Tauri wallet is the desktop entry point and Python supplies only private
-dialogs. Missing desktop/private-dialog support fails closed. Native installation
+the installed Tauri wallet handles creation, import, recovery display and backup
+confirmation in its own protected window. A dedicated local pipe carries private
+input to the human custody channel, never to the agent or remote backend.
+Missing protected desktop support fails closed. Native installation
 acceptance is still required, and Windows custody remains unsupported; never
 weaken isolation to work around this. Human terminal administration remains a separate fallback.
 

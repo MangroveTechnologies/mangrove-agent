@@ -14,6 +14,21 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
+it.each([
+  [84532, "Base Sepolia · Test USDC"],
+  [8453, "Base Mainnet · Real USDC"],
+])("labels balances with the protected network %s", async (chainId, label) => {
+  const api = demoAPI();
+  const snapshot = { ...(await api.read()), chainId: Number(chainId) };
+  vi.spyOn(api, "read").mockResolvedValue(snapshot);
+  vi.spyOn(api, "refresh").mockResolvedValue(snapshot);
+  render(<App factory={async () => api} />);
+  await waitFor(() =>
+    expect(screen.getByLabelText("Wallet network")).toHaveTextContent(
+      String(label),
+    ),
+  );
+});
 it("dismisses a notice without changing wallet eligibility; new warnings reappear", async () => {
   vi.stubEnv("VITE_PREVIEW_CONTROLS", "1");
   const api = demoAPI();
@@ -142,11 +157,90 @@ it("shows escrow credit and unspent allowance without suggesting blocked funds a
   vi.spyOn(api, "refresh").mockResolvedValue(snapshot);
   render(<App factory={async () => api} />);
   await screen.findByText("Payments blocked: commitments exceed the limit");
-  expect(screen.getByText(/11 USDC committed \/ 8 USDC approved/)).toBeVisible();
+  expect(
+    screen.getByText(/11 USDC committed \/ 8 USDC approved/),
+  ).toBeVisible();
   expect(screen.getByText("In selected escrow")).toBeVisible();
   expect(screen.getByText("Unspent allowance")).toBeVisible();
-  expect(screen.getByText("Payments blocked · funds remain in escrow")).toBeVisible();
-  expect(screen.getByText("Payments blocked · approved limit minus charges")).toBeVisible();
+  expect(
+    screen.getByText("Payments blocked · funds remain in escrow"),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Payments blocked · approved limit minus charges"),
+  ).toBeVisible();
   expect(screen.queryByText("Available for tools")).toBeNull();
   expect(screen.getByRole("button", { name: "Open Claude" })).toBeDisabled();
 });
+
+it.each(["needs_review", "funding_finalizing"] as const)(
+  "shows %s on Escrow and does not unlock Claude without verified credit",
+  async (planState) => {
+    const api = demoAPI();
+    const snapshot = await api.read();
+    snapshot.planState = planState;
+    snapshot.selectionState = "sync_failed";
+    snapshot.accounting.state = "stale";
+    snapshot.accounting.available = null;
+    snapshot.channels = [];
+    snapshot.blockingReasons = [
+      "accounting_not_current",
+      "wallet_acknowledgement_required",
+    ];
+    vi.spyOn(api, "read").mockResolvedValue(snapshot);
+    vi.spyOn(api, "refresh").mockResolvedValue(snapshot);
+    render(<App factory={async () => api} />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Open Claude" }),
+      ).toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Escrow$/ }));
+    expect(
+      screen.getByText(
+        planState === "needs_review"
+          ? "Deposit setup needs review"
+          : "Deposit finalizing",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "View original deposit" }),
+    ).toBeEnabled();
+    expect(snapshot.blockingReasons).toEqual([
+      "accounting_not_current",
+      "wallet_acknowledgement_required",
+    ]);
+  },
+);
+
+it("allows verified finalizing escrow with zero wallet cash", async () => {
+  const api = demoAPI();
+  const s = await api.read();
+  s.planState = "funding_finalizing";
+  s.balance.wallet = "0";
+  vi.spyOn(api, "read").mockResolvedValue(s);
+  vi.spyOn(api, "refresh").mockResolvedValue(s);
+  render(<App factory={async () => api} />);
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open Claude" })).toBeEnabled(),
+  );
+});
+
+it.each(["zero_allowance", "exhausted", "submitted_only", "no_backup"])(
+  "refuses Claude for %s",
+  async (fault) => {
+    const api = demoAPI();
+    const s = await api.read();
+    if (fault === "zero_allowance") s.limits.total = "0";
+    if (fault === "exhausted") s.limits.remaining = "0";
+    if (fault === "submitted_only") {
+      s.planState = "funding_submitting";
+      s.accounting.available = "0";
+    }
+    if (fault === "no_backup") s.wallets[0].backupConfirmed = false;
+    vi.spyOn(api, "read").mockResolvedValue(s);
+    vi.spyOn(api, "refresh").mockResolvedValue(s);
+    render(<App factory={async () => api} />);
+    await screen.findByText("How your limit is used");
+    expect(screen.getByRole("button", { name: "Open Claude" })).toBeDisabled();
+  },
+);

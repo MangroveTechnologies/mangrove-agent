@@ -5,17 +5,19 @@
     BlinkMacSystemFont,
     "Segoe UI",
     sans-serif;
-  color-scheme: dark light;
-  --bg: light-dark(#f5f8f8, #10191d);
-  --surface: light-dark(#ffffff, #19252b);
-  --text: light-dark(#173039, #e8f0f2);
-  --muted: light-dark(#536c74, #a7bdc4);
-  --line: light-dark(#d6e2e5, #30434c);
-  --accent: light-dark(#087b70, #86d9cc);
-  --onaccent: light-dark(#fff, #0c2925);
-  --soft: light-dark(#e6f3ef, #203b38);
-  --warning: light-dark(#8f5719, #f3c883);
-  --warnbg: light-dark(#fff1dd, #372c1e);
+  color-scheme: dark;
+  /* Mangrove dashboard palette; independent of the OS appearance setting. */
+  --bg: #0a0a0a;
+  --surface: #171717;
+  --text: #f5f5f5;
+  --muted: #a3a3a3;
+  --line: #303030;
+  --accent: #f5f5f5;
+  --onaccent: #0a0a0a;
+  --soft: #262626;
+  --focus: #56bfd4;
+  --warning: #f3c883;
+  --warnbg: #2b2418;
   background: var(--bg);
   color: var(--text);
   font-size: 14px;
@@ -49,7 +51,12 @@ button {
   min-height: 40px;
 }
 button:hover:not(:disabled) {
-  border-color: var(--accent);
+  border-color: #737373;
+  background: var(--soft);
+}
+button.primary:hover:not(:disabled) {
+  background: #d4d4d4;
+  border-color: #d4d4d4;
 }
 button:disabled {
   opacity: 0.45;
@@ -57,8 +64,10 @@ button:disabled {
 }
 button:focus-visible,
 select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
 summary:focus-visible {
-  outline: 3px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
 .primary {
@@ -131,7 +140,7 @@ small {
   position: sticky;
   top: 0;
   z-index: 10;
-  background: var(--bg);
+  background: var(--surface);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -573,9 +582,18 @@ td {
   }
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 16px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+}
 .navigation .brand-logo {
-  width: 44px;
-  height: 44px;
+  width: 32px;
+  height: 32px;
   object-fit: contain;
   flex-shrink: 0;
 }
@@ -602,16 +620,16 @@ td {
   font-size: 24px;
   padding: 14px;
   color: inherit;
-  background: var(--surface);
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 10px;
   width: 100%;
   box-sizing: border-box;
 }
 .inline-warning {
-  border-left: 4px solid #dda64e;
+  border-left: 4px solid var(--warning);
   padding: 16px;
-  background: #c88b2020;
+  background: var(--warnbg);
   border-radius: 6px;
 }
 .funding-options {

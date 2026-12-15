@@ -6,9 +6,10 @@ walkthrough, start with the [user guide](user-guide.md).
 
 On interactive setup runs, choose API-key, x402, or browser sign-in access.
 API-key input is hidden. Fresh protected macOS wallet setup and the restricted
-payment launcher default to Base Sepolia test USDC. The older generic setup
-configuration still defaults to Base Mainnet when used outside that protected
-flow; always review the displayed network. Reruns preserve the saved network.
+payment launcher use Base Mainnet for production. Explicit local/development
+configuration can use Base Mainnet or Base Sepolia. Normal setup detects a changed
+local chain and proposes a separate human-approved custody migration; it never
+silently switches networks. Production refuses a Sepolia override.
 The script always creates or preserves a separate local credential for the AI client's
 access to the agent. Omitting an upstream key never disables local authentication.
 Select either mode from this menu, or use `--auth api-key` / `--auth x402` to
@@ -127,11 +128,10 @@ Paper trading can still incur paid data or backtest charges.
 
 ## Network and funding
 
-Fresh protected wallet setup defaults to Base Sepolia (`eip155:84532`). The
-standalone restricted launcher requires `--network mainnet` to choose real Base
-USDC on a fresh installation. The generic setup configuration outside this flow
-retains its older mainnet default; do not infer the network from the service's
-production/development label. Existing installations keep their saved network.
+Fresh production wallet setup selects Base Mainnet (`eip155:8453`) and shows no
+Sepolia wallet choice. Local/development setup follows its configured
+`X402_NETWORK`, deriving the matching USDC contract. Existing installations require
+the independent network review before activating a different chain.
 
 Check the selected wallet, token and network before funding. Test USDC cannot pay
 a mainnet service. A mismatch between the protected network and signed service
@@ -142,7 +142,8 @@ For a fresh developer installation, use `./scripts/setup.sh --auth x402
 --local-backend` to select the explicit localhost backend. Existing protected
 connections and receipt-key pins are not silently replaced by editing the ordinary
 client configuration. Service/network changes require the documented independent
-human review. The network/token pairs are:
+human review. See [installed network migration](wallet-network-migration.md) for
+the administrator switch command and recovery requirements. The network/token pairs are:
 
 | Agent setting | Base mainnet | Base Sepolia |
 | --- | --- | --- |

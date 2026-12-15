@@ -1,6 +1,7 @@
 """Narrow human-desktop setup adapter; no general RPC or secret projection."""
 import re
 
+from src.custody.review_errors import REVIEW_FAILURES
 from src.custody.desktop_view import address, amount, channel, stamp, state
 
 
@@ -43,7 +44,22 @@ def project(current):
                       contract=address(message['to']), token=address(args['domain']['verifyingContract']), recipient=address(config['receiver']),
                       expiresAt=stamp(message['validBefore']), withdrawDelay=config['withdrawDelay'])
     return {'plan': dict(id=_identifier(plan['id']), digest=_identifier(plan['review_digest']),
-                        state=state(plan['state']), wallet=address(summary['wallet_address']),
+                        state=state(plan['state']),
+                        errorCode=plan.get('error_code') if plan.get('error_code') in REVIEW_FAILURES or plan.get('error_code') in {
+                            'AGENT_UNAVAILABLE', 'PREPARATION_UNAVAILABLE', 'SUBMISSION_UNCERTAIN', 'CHAIN_UNAVAILABLE',
+                            'PERMISSION_REVIEW_REQUIRED', 'FUNDING_REVIEW_REQUIRED', 'SETUP_POLICY_UNAVAILABLE', 'DEPOSIT_REVIEW_UNAVAILABLE'} else None,
+                        errorMessage=REVIEW_FAILURES.get(plan.get('error_code')) or {
+                            'AGENT_UNAVAILABLE': 'The restricted agent is unavailable. The original request is retained.',
+                            'PREPARATION_UNAVAILABLE': 'The original deposit could not be prepared or recovered. No replacement was created.',
+                            'SUBMISSION_UNCERTAIN': 'Submission is uncertain. Recover the original transaction before doing anything else.',
+                            'CHAIN_UNAVAILABLE': 'Blockchain verification is unavailable. Existing holds remain reserved.',
+                            'PERMISSION_REVIEW_REQUIRED': 'The original spending permission needs review.',
+                            'FUNDING_REVIEW_REQUIRED': 'The original deposit approval expired, was rejected, or needs review. It is not confirmed escrow credit.',
+                            'SETUP_POLICY_UNAVAILABLE': 'The saved setup does not currently match the protected wallet policy.',
+                            'DEPOSIT_REVIEW_UNAVAILABLE': 'The original deposit review could not be linked to this setup.',
+                        }.get(plan.get('error_code')),
+                        fundingState=state(funding['state']) if funding else None,
+                        wallet=address(summary['wallet_address']),
                         chainId=summary['chain_id'], budget=amount(budget['remaining_budget_micro_usd']),
                         spent=amount(budget['actual_spent_micro_usd']), total=amount(summary['total_limit_micro_usd']),
                         deposit=amount(summary['funding_micro_usd']), fee=amount(summary['funding_charge_micro_usdc']),

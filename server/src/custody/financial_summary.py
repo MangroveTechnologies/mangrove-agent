@@ -21,7 +21,12 @@ def summarize(policy, snapshot):
     eligible_ids = {c['channel_id'] for c in snapshot['channel_inventory'].get('channels', []) if c.get('can_select')}
     if current:
         available = pending = restricted = billed = funding_fees = tool_charges = 0
+        partial = any(c.get('state') == 'unavailable' for c in body['channels'])
         for channel in body['channels']:
+            if channel.get('state') == 'unavailable':
+                if channel['channelId'].lower() == snapshot['channel_id']:
+                    selected = channel
+                continue
             charged, reserved, funded = (int(channel[k]) for k in ('chargedCumulativeAmount', 'reservedAmount', 'balance'))
             credit = max(0, funded - charged - reserved)
             eligible = channel['channelId'].lower() in eligible_ids
@@ -37,15 +42,21 @@ def summarize(policy, snapshot):
                 selected_credit = credit if eligible else 0
         if selected is None:
             selected_credit = 0
+        if partial:
+            available = pending = restricted = billed = funding_fees = tool_charges = None
     reasons = []
+    from src.custody.refund_requests import payment_ceiling
+    if wallet and snapshot.get('channel_id') and payment_ceiling(policy, wallet, chain, snapshot['channel_id']) is not None:
+        reasons.append('escrow_restricted')
+
     if not wallet:
         reasons.append('wallet_required')
     if allocation['state'] == 'overallocated':
         reasons.append('commitments_exceed_allowance')
     if not current:
         reasons.append('accounting_not_current')
-    elif selected is None or selected_credit == 0:
-        reasons.append('escrow_restricted' if selected and selected.get('state') in {'review', 'withdrawing', 'pending'}
+    elif selected is None or selected_credit is None or selected_credit == 0:
+        reasons.append('escrow_restricted' if selected and selected.get('state') in {'review', 'withdrawing', 'pending', 'unavailable'}
                        else 'escrow_unavailable' if selected and selected.get('state') == 'ready'
                        and int(selected['balance']) > int(selected['chargedCumulativeAmount']) + int(selected['reservedAmount'])
                        else 'escrow_empty_or_reserved')

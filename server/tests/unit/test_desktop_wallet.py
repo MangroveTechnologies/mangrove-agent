@@ -110,3 +110,66 @@ def test_private_launcher_never_serializes_private_return(monkeypatch, capsys, c
     module.main()
     assert capsys.readouterr().out == ''
     private.assert_called_once()
+
+
+def test_native_import_returns_only_public_address(controller):
+    from src.custody.desktop_wallet import dispatch_private
+    controller.import_wallet.return_value = WALLET
+    result = dispatch_private(controller, dict(operation='import', chainId=84532, secret='synthetic-marker'))
+    assert result == {'state': 'completed', 'address': WALLET}
+    controller.import_wallet.assert_called_once_with('synthetic-marker', 'Base Sepolia (test funds)')
+
+
+@pytest.mark.parametrize('payload', [
+    dict(operation='import', chainId=8453, secret='synthetic-marker'),
+    dict(operation='import', chainId=84532),
+    dict(operation='import', chainId=84532, secret=''),
+    dict(operation='create', chainId=84532, secret='synthetic-marker'),
+    dict(operation='backup', chainId=84532, address='0x'+'22'*20),
+    dict(operation='sign', chainId=84532),
+    dict(operation='create', chainId=84532, path='/tmp/unused'),
+])
+def test_native_private_actions_fail_closed(controller, payload):
+    from src.custody.desktop_wallet import dispatch_private
+    with pytest.raises(ValueError):
+        dispatch_private(controller, payload)
+    controller.create_wallet.assert_not_called()
+    controller.import_wallet.assert_not_called()
+    controller.backup_secret.assert_not_called()
+
+
+def test_native_backup_is_separate_from_public_projection(controller):
+    from src.custody.desktop_wallet import dispatch_private
+    controller.backup_secret.return_value = 'synthetic-recovery-marker'
+    assert dispatch_private(controller, dict(operation='backup', chainId=84532, address=WALLET)) == {
+        'state': 'completed', 'secret': 'synthetic-recovery-marker'}
+    controller.require_role.side_effect = PermissionError('synthetic denial')
+    with pytest.raises(PermissionError):
+        dispatch_private(controller, dict(operation='create', chainId=84532))
+    controller.create_wallet.assert_not_called()
+
+
+def test_native_launcher_uses_headless_adapter_and_redacts_failures(monkeypatch, capsys, controller):
+    from contextlib import nullcontext
+    from src.custody import desktop_wallet, private_session
+    path = Path(__file__).resolve().parents[3] / 'scripts/custody-desktop.py'
+    spec = importlib.util.spec_from_file_location('native_desktop_launcher_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, 'initialize', lambda _: controller)
+    monkeypatch.setattr(private_session, 'private_dialog_lock', nullcontext)
+    legacy = Mock(side_effect=AssertionError('Legacy window must not open'))
+    monkeypatch.setattr(desktop_wallet, 'open_private', legacy)
+    monkeypatch.setattr(sys, 'argv', [str(path), '--config', '/synthetic/policy', '--action', 'native-wallet'])
+    payload = json.dumps(dict(operation='import', chainId=84532, secret='synthetic-secret-marker')).encode()
+    controller.import_wallet.return_value = WALLET
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(payload)))
+    module.main()
+    assert json.loads(capsys.readouterr().out) == {'state': 'completed', 'address': WALLET}
+    controller.import_wallet.side_effect = ValueError('synthetic-secret-marker')
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(payload)))
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert 'synthetic-secret-marker' not in str(error.value)
+    assert capsys.readouterr().out == ''
+    legacy.assert_not_called()

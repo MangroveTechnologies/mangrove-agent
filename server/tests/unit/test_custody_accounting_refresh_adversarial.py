@@ -180,7 +180,7 @@ def test_successful_refresh_uses_fixed_siwx_read_without_client_or_payment(alloc
     requests=[]
     def get(url,identity,timeout_seconds):
         requests.append(url)
-        assert url=='https://example.com/api/v1/x402/channel-status?challenge='+'c'*64
+        assert url=='https://example.com/api/v1/x402/channel-status?challenge='+'c'*64+'&recovery=1'
         assert timeout_seconds==4
         proof=json.loads(base64.b64decode(identity))
         assert proof['address']==ch[0].address
@@ -238,3 +238,36 @@ def test_fresh_cache_from_other_scope_requests_new_challenge(allocation,scope):
     requested={'wallet':ch[0].address,'chain':84532,'origin':'https://example.com',**scope}
     challenge=a.challenge(**requested)
     assert isinstance(challenge,str) and len(challenge)==64
+
+
+@pytest.mark.parametrize('modern', [False, True])
+def test_fresh_install_refresh_upgrades_cached_v1_or_reports_server_update(allocation, monkeypatch, modern):
+    from tests.unit.test_wallet_recovery import recovered, chain_rpc
+    from src.shared.x402 import siwx
+    a, ch, key = allocation
+    accept(a, ch, receipt(a, ch, key))
+    before = a.components()
+    for name in ('x402', 'x402_batch'):
+        a.policy._base_settings[name]['lifetime_micro_usd'] = 0
+    monkeypatch.setattr(runtime, '_active', True)
+    monkeypatch.setattr(accounting_refresh.SpendingApprovals, '_destination', lambda _: ('https://example.com', 'unused'))
+    monkeypatch.setattr(siwx, 'build_siwx_header_for_wallet', lambda *args: 'synthetic')
+    calls = []
+    def get(url, *args, **kwargs):
+        calls.append(url)
+        signed = recovered(a, ch, key) if modern else receipt(a, ch, key)
+        return httpx.Response(200, json={('recovery_receipt' if modern else 'accounting_receipt'): signed}, request=httpx.Request('GET', url))
+    monkeypatch.setattr(receipt_transport, 'get_accounting', get)
+    chain_rpc(monkeypatch)
+    if modern:
+        assert accounting_refresh.refresh_accounting(a.policy, ch[0].address, 84532) == 'refreshed'
+        assert a.snapshot()['escrow_allocation_micro_usd'] == 4_000_000
+        assert a.snapshot()['exposure_hold_micro_usd'] == 0
+    else:
+        with pytest.raises(accounting_refresh.AccountingRefreshFailed, match='ACCOUNTING_RECOVERY_UNSUPPORTED'):
+            accounting_refresh.refresh_accounting(a.policy, ch[0].address, 84532)
+        assert a.snapshot()['exposure_hold_micro_usd'] == 6_000_000
+    assert len(calls) == 1
+    assert calls[0].endswith('&recovery=1')
+    assert a.components() == before
+    assert a.total(ch[0].address, 84532) == 0

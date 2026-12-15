@@ -49,7 +49,10 @@ def execute(controller, args):
                   else controller.reject_escrow_request)
         return method(args.identifier, record['revision'])
     if args.action == 'create':
-        network = 'Base Mainnet (real funds)' if args.mainnet else 'Base Sepolia (test funds)'
+        chain = controller.guided_status()['chain_id']
+        if chain not in {8453, 84532} or (args.mainnet and chain != 8453):
+            raise ValueError('Switch the protected network before creating a wallet on another chain')
+        network = 'Base Mainnet (real funds)' if chain == 8453 else 'Base Sepolia (test funds)'
         confirm({'action': 'Create wallet', 'network': network,
                  'spending_authorized': False}, 'CREATE WALLET')
         return {'address': controller.create_wallet(network),

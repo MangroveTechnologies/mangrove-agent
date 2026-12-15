@@ -45,3 +45,48 @@ def test_launch_rechecks_selection_and_never_starts_terminal_on_refusal(monkeypa
     with pytest.raises(ValueError):
         controller.open_claude('old-token', 'old-wallet')
     launch.assert_not_called()
+
+
+def test_terminal_preflight_defers_to_authoritative_launch_gate(monkeypatch, capsys):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[3] / 'scripts/custody-claude-check.py'
+    spec = importlib.util.spec_from_file_location('claude_check_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.sys = SimpleNamespace(flags=SimpleNamespace(isolated=True), path=list(sys.path))
+    controller = Mock()
+    controller.guided_status.return_value = {'selected_wallet': 'synthetic-public-wallet',
+        'wallet_selection': {'token': 'current-token', 'state': 'sync_failed'},
+        'financial_summary': {'accounting_state': 'stale'}}
+    controller.client.call.return_value = {'wallet': 'synthetic-public-wallet'}
+    monkeypatch.setattr(human_client, 'initialize', lambda _: controller)
+    monkeypatch.setattr(sys, 'argv', [str(path), '--config', '/synthetic/policy'])
+    module.main()
+    controller.client.call.assert_called_once_with('wallet_launch_check',
+        {'token': 'current-token', 'wallet_address': 'synthetic-public-wallet'})
+    assert 'Paid requests still require verified funds' in capsys.readouterr().out
+    controller.client.call.side_effect = ValueError('eligibility refused')
+    with pytest.raises(SystemExit, match='Claude launch refused'):
+        module.main()
+    assert capsys.readouterr().out == ''
+
+
+def test_terminal_preflight_reports_only_allowlisted_launch_reason(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from src.custody.launch_eligibility import LaunchRefused
+    path = Path(__file__).resolve().parents[3] / 'scripts/custody-claude-check.py'
+    spec = importlib.util.spec_from_file_location('claude_check_reason', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.sys = SimpleNamespace(flags=SimpleNamespace(isolated=True), path=list(sys.path))
+    controller = Mock()
+    controller.guided_status.return_value = {'selected_wallet':'wallet', 'wallet_selection':{'token':'token'}}
+    controller.client.call.side_effect = LaunchRefused('LAUNCH_INCLUSION_UNAVAILABLE')
+    monkeypatch.setattr(human_client, 'initialize', lambda _: controller)
+    monkeypatch.setattr(sys, 'argv', [str(path), '--config', '/synthetic/policy'])
+    with pytest.raises(SystemExit, match='LAUNCH_INCLUSION_UNAVAILABLE'):
+        module.main()

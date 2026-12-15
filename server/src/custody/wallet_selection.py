@@ -97,3 +97,42 @@ def require_new_payment(policy, wallet, channel_config=None):
         if channel_config is not None and channel_config.get('salt', '').lower() != selected['channel_salt']:
             from src.custody.refusal_errors import PolicyRefused
             raise PolicyRefused('CUSTODY_CHANNEL_MISMATCH', 'Request channel differs from acknowledged selection')
+
+
+def require_launch_context(policy, *, token, wallet_address):
+    """Human launch gate; payment checks remain independently enforced."""
+    from src.custody.guided_setup import GuidedSetup
+    from src.custody.launch_eligibility import (
+        LaunchRefused, refresh_for_launch, require_financial_ready, verify_provisional_credit,
+    )
+    try:
+        selected = require_ready(policy, token=token, wallet_address=wallet_address)
+        if not token or not wallet_address:
+            raise ValueError('A current wallet context is required')
+    except Exception:
+        raise LaunchRefused('LAUNCH_SELECTION_NOT_READY') from None
+    guide = GuidedSetup(policy)
+    try:
+        guide._wallet(wallet_address, backup=True)
+    except Exception:
+        raise LaunchRefused('LAUNCH_BACKUP_REQUIRED') from None
+    try:
+        refresh_for_launch(policy, guide.status())
+        snapshot = guide.status()
+    except Exception:
+        raise LaunchRefused('LAUNCH_ACCOUNTING_UNAVAILABLE') from None
+    try:
+        require_financial_ready(snapshot)
+    except Exception:
+        raise LaunchRefused('LAUNCH_FINANCIAL_NOT_READY') from None
+    try:
+        verify_provisional_credit(policy, snapshot)
+    except Exception:
+        raise LaunchRefused('LAUNCH_INCLUSION_UNAVAILABLE') from None
+    # Chain I/O may outlast an accounting receipt or acknowledgement lease.
+    try:
+        require_ready(policy, token=token, wallet_address=wallet_address)
+        require_financial_ready(guide.status())
+    except Exception:
+        raise LaunchRefused('LAUNCH_VERIFICATION_EXPIRED') from None
+    return {'wallet': selected['wallet'], 'token': selected['token']}

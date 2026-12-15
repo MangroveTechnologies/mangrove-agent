@@ -235,7 +235,7 @@ class GuidedSetup:
         from src.custody.channel_recovery import inventory
         from src.custody.wallet_selection import describe
         channels = inventory(self, value)
-        result = {'protocol_version': 1, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
+        result = {'protocol_version': 1, 'recovery_receipt_version': 2, 'selected_wallet': value['selected_wallet'], 'chain_id': chain, 'service_origin': origin,
                 'wallet_selection': describe(self.policy, value, chain, origin),
                 'channel_salt': selected_salt, 'channel_id': channel_id,
                 'channel_selection_source': (selected_channel or {}).get('source'), 'channel_inventory': channels,
@@ -245,6 +245,10 @@ class GuidedSetup:
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 90}
         from src.custody.financial_summary import summarize
         result['financial_summary'] = summarize(self.policy, result)
+        from src.custody.refund_requests import has_work
+        result['return_work_pending'] = has_work(self.policy, result)
+        from src.custody.wallet_recovery import describe as describe_recovery
+        result['wallet_recovery'] = describe_recovery(self.policy, result)
         return result
 
     def select_checked(self, wallet_address, expected_token):
@@ -324,8 +328,7 @@ class GuidedSetup:
             raise ValueError('Refresh accounting and resolve existing holds before changing the budget')
         status = self.status()
         financial = status['financial_summary']
-        if (status['selected_wallet'] != wallet or financial['accounting_state'] != 'current'
-                or financial['restricted_escrow_micro_usd'] != 0):
+        if (status['selected_wallet'] != wallet or financial['accounting_state'] != 'current'):
             raise ValueError('Escrow needs review; existing funds remain reserved')
         if status['wallet_selection']['state'] not in {'ready', 'setup_required'}:
             raise ValueError('Wait for the wallet selection acknowledgement')
@@ -567,7 +570,7 @@ class GuidedSetup:
             self._save(value)
         return self.status()
 
-    def report(self, plan_id, phase, deposit_id=None, transaction=None, error_code=None):
+    def report(self, plan_id, phase, deposit_id=None, transaction=None, error_code=None, expected_state=None):
         value = self._load()
         self._advance(value)
         plan = value.get('plan')
@@ -576,9 +579,18 @@ class GuidedSetup:
                 raise ReviewRefused('DEPOSIT_REVIEW_STATE_CONFLICT', 'The human has not authorized this setup')
             raise ValueError('The human has not authorized this setup')
         if phase == 'error':
+            if expected_state is not None and plan['state'] != expected_state:
+                return self.status()  # A late failure cannot overwrite newer progress.
             if error_code not in ERRORS or plan['state'] == 'ready':
                 raise ValueError('Invalid recovery state')
             plan.update(state='needs_review', error_code=error_code)
+        elif phase == 'cancelled':
+            if deposit_id != plan.get('deposit_id') or not deposit_id:
+                raise ValueError('Recover the original deposit identity')
+            request = ActionRequests(self.policy).get_escrow(deposit_id)
+            if request['state'] != 'cancelled':
+                raise ValueError('Protected cancellation is required')
+            return self.cancel(plan_id, plan['review_digest'])
         elif phase == 'expired':
             if deposit_id != plan.get('deposit_id') or not deposit_id:
                 raise ValueError('Recover the original deposit identity')
@@ -612,6 +624,9 @@ class GuidedSetup:
             for field, actual, expected in comparisons:
                 if actual != expected:
                     raise ReviewRefused('DEPOSIT_REVIEW_' + field + '_MISMATCH', 'Prepared funding differs from human intent')
+            if (phase == 'prepared' and plan.get('deposit_id') == deposit_id
+                    and plan['state'] in {'funding_queued', 'funding_submitting', 'funding_finalizing', 'ready'}):
+                return self.status()  # Exact validated retry; no approval or state regression.
             if plan['state'] == 'ready':
                 if phase == 'confirmed' and transaction == plan.get('transaction'):
                     return self.status()

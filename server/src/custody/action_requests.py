@@ -67,6 +67,17 @@ class ActionRequests:
             result['cancellation_proven'] = True
         return result
 
+    def reconcile_status(self, identifier):
+        """Tombstone expired, never-approved terms before returning agent status.
+
+        Expiry alone cannot retire an approved or possibly signed request.
+        The daemon serializes this check with approval and signing.
+        """
+        record = self.get_escrow(identifier)
+        if record['state'] == 'expired' and self.can_cancel(identifier):
+            return self.cancel(identifier, record['revision'])
+        return record
+
     def list_escrow(self):
         return [self.get_escrow(row[0]) for row in self.db.execute(
             'SELECT identifier FROM escrow_review_requests GROUP BY identifier ORDER BY max(rowid) DESC LIMIT 100').fetchall()]

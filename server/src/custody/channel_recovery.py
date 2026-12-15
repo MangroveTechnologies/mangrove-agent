@@ -41,6 +41,10 @@ def inventory(guide, value):
                 or set(config) != set(expected)
                 or any((str(config[k]).lower() != str(expected[k]).lower()) for k in expected)):
             continue
+        if item.get('state') == 'unavailable':
+            channels.append({'channel_id': key.lower(), 'salt': salt, 'state': 'unavailable',
+                             'can_select': False, 'available_micro_usd': None})
+            continue
         available = int(item['balance']) - int(item['chargedCumulativeAmount']) - int(item['reservedAmount'])
         ready = (item.get('state') == 'ready' and item.get('canAuthorize') is True
                  and item.get('withdrawRequestedAt') == 0 and available > 0)

@@ -50,6 +50,34 @@ export const SnapshotSchema = z
       .nullable()
       .optional(),
     planState: state.nullable(),
+    recovery: z
+      .object({
+        state: z.enum(["not_checked", "verified", "partial", "unavailable"]),
+        checkedAt: stamp,
+        expiresAt: stamp,
+        permissionRequired: z.boolean(),
+        errorCode: z
+          .string()
+          .regex(/^[A-Z_]{1,80}$/)
+          .nullable(),
+        channels: z
+          .array(
+            z
+              .object({
+                id: z.string().regex(/^0x[0-9a-f]{64}$/),
+                state,
+                available: amount,
+                charged: amount,
+                reserved: amount,
+                signedCeiling: amount,
+                verified: z.boolean(),
+              })
+              .strict(),
+          )
+          .max(100),
+      })
+      .strict()
+      .optional(),
     wallets: z
       .array(z.object({ address, backupConfirmed: z.boolean() }).strict())
       .max(16),
@@ -74,6 +102,7 @@ export const SnapshotSchema = z
       .strict(),
     limits: z
       .object({
+        remaining: amount.optional(),
         total: amount,
         perPayment: amount,
         spent: amount,
@@ -164,11 +193,14 @@ export function timeLabel(value: number | null) {
     : new Date(value * 1000).toLocaleString();
 }
 export function currentCredit(s: Snapshot, now = Date.now()): string | null {
-  return s.accounting.state === "current" &&
+  return hasCurrentAccounting(s, now) ? s.accounting.available : null;
+}
+export function hasCurrentAccounting(s: Snapshot, now = Date.now()): boolean {
+  return (
+    s.accounting.state === "current" &&
     s.accounting.expiresAt !== null &&
     s.accounting.expiresAt * 1000 > now
-    ? s.accounting.available
-    : null;
+  );
 }
 export type Notice = {
   level: "ok" | "warning" | "info";
@@ -198,6 +230,17 @@ export function readiness(s: Snapshot, now = Date.now()): Notice {
       "The previous reading is labelled last checked. It cannot authorize a new deposit.",
       "Try again",
       "refresh",
+    );
+  if (s.recovery?.permissionRequired && s.limits.total === "0")
+    return warn(
+      "Approve spending permission for this installation",
+      s.recovery.state === "verified"
+        ? "Your existing funds and charges were recovered. Review a new budget using your existing escrow; no new deposit is required."
+        : "Verify existing funds, then review a new budget. Importing does not restore spending permission or require another deposit.",
+      s.recovery.state === "verified"
+        ? "Review spending permission"
+        : "Check existing funds",
+      s.recovery.state === "verified" ? "setup" : "refresh",
     );
   if (reasons.includes("commitments_exceed_allowance"))
     return warn(
@@ -280,4 +323,25 @@ export function readiness(s: Snapshot, now = Date.now()): Notice {
     action: "",
     route: "protected",
   };
+}
+
+// Visual gate only. Protected custody repeats these checks at both launch steps.
+export function canLaunchClaude(s: Snapshot, now = Date.now()): boolean {
+  const credit = currentCredit(s, now);
+  return !!(
+    s.selectedWallet &&
+    s.selectionToken &&
+    s.chainId &&
+    s.wallets.find((w) => w.address === s.selectedWallet)?.backupConfirmed &&
+    s.selectionState === "ready" &&
+    s.blockingReasons.length === 0 &&
+    credit !== null &&
+    BigInt(credit) > 0n &&
+    s.limits.total !== null &&
+    BigInt(s.limits.total) > 0n &&
+    s.limits.remaining != null &&
+    BigInt(s.limits.remaining) > 0n &&
+    s.limits.perPayment !== null &&
+    BigInt(s.limits.perPayment) > 0n
+  );
 }

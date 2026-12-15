@@ -182,3 +182,32 @@ def test_scoped_escrow_pages_and_direct_lookup_preserve_old_request(review_queue
     assert len({r['identifier'] for r in found}) == 131
     assert found[-1] == record
     assert queue.get_escrow(original) == record
+
+
+def test_expired_unsigned_status_tombstones_without_new_approval(review_queue, monkeypatch):
+    queue, identifier, request, clock = review_queue
+    original = queue.propose_escrow(identifier, request)
+    monkeypatch.setattr(runtime, '_active', True)
+    clock[0] += 301
+    retired = queue.reconcile_status(identifier)
+    assert retired['state'] == 'cancelled'
+    assert retired['revision'] == original['revision']
+    assert retired['request'] == request
+    assert queue.reconcile_status(identifier) == retired
+    assert queue.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+    renewed = copy.deepcopy(request)
+    renewed['arguments']['message']['validBefore'] = clock[0] + 300
+    with pytest.raises(ValueError, match='cancelled'):
+        queue.propose_escrow(identifier, renewed)
+
+
+@pytest.mark.parametrize('approved', [False, True])
+def test_live_or_approved_request_is_never_auto_cancelled(review_queue, monkeypatch, approved):
+    queue, identifier, request, clock = review_queue
+    original = queue.propose_escrow(identifier, request)
+    monkeypatch.setattr(runtime, '_active', True)
+    if approved:
+        queue.mark_escrow(identifier, original['revision'], 'approved')
+        clock[0] += 301
+    assert queue.reconcile_status(identifier)['state'] == ('expired' if approved else 'pending')
+    assert queue.db.execute('SELECT state FROM escrow_review_requests').fetchone()[0] == ('approved' if approved else 'pending')

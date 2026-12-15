@@ -151,3 +151,16 @@ def test_public_exact_deposit_uses_original_request_and_verified_terms(budget_gu
     current['plan']['funding_request']['request']['arguments']['message']['value'] += 1
     with pytest.raises(ValueError, match='do not match'):
         desktop_setup.project(current)
+
+
+def test_setup_projection_shows_only_allowlisted_failure_details(budget_guide):
+    g, _, _ = budget_guide
+    current = g.budget_plan(12_000_000, 0)
+    current['plan'].update(state='needs_review', error_code='DEPOSIT_REVIEW_STATE_CONFLICT')
+    shown = desktop_setup.project(current)['plan']
+    assert shown['errorCode'] == 'DEPOSIT_REVIEW_STATE_CONFLICT'
+    assert 'attach a prepared deposit review' in shown['errorMessage']
+    current['plan']['error_code'] = 'synthetic-private-error'
+    shown = desktop_setup.project(current)['plan']
+    assert shown['errorCode'] is None and shown['errorMessage'] is None
+    assert 'synthetic-private-error' not in str(shown)
