@@ -245,6 +245,8 @@ class GuidedSetup:
                 'pending_requests': pending, 'agent_connected': value['heartbeat'] > int(time.time()) - 90}
         from src.custody.financial_summary import summarize
         result['financial_summary'] = summarize(self.policy, result)
+        from src.custody.refund_requests import has_work
+        result['return_work_pending'] = has_work(self.policy, result)
         from src.custody.wallet_recovery import describe as describe_recovery
         result['wallet_recovery'] = describe_recovery(self.policy, result)
         return result

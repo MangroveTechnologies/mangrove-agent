@@ -162,7 +162,7 @@ class ClientChannelStorage:
                 raise ChannelUnavailable('Funding requires a positive real tool request.')
         elif funding is not None:
             raise ChannelUnavailable('Approved deposit is no longer pending.')
-        if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state!='confirmed'", (key,)).fetchone():
+        if conn.execute("SELECT 1 FROM x402_batch_refunds WHERE channel_id=? AND state NOT IN ('confirmed','cancelled')", (key,)).fetchone():
             raise ChannelUnavailable('Recover the pending escrow refund before another payment.')
         if row['pending_operation'] and row['pending_operation'] != operation_id:
             raise ChannelUnavailable('Recover the outstanding channel operation before another paid call.')

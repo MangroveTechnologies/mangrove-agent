@@ -280,3 +280,35 @@ no automatic renewal, cancellation or replacement is performed by this path.
 Duplicate prepared notifications cannot regress an already-linked operation,
 and late phase-bound errors cannot overwrite a newer phase. After installing,
 use the original setup’s recovery control and review its returned status.
+
+### Cooperative escrow returns
+
+The protected Escrow screen offers a separate exact review and human approval
+for returning unused USDC to the original payment wallet. Custody retains the
+original intent, channel, amount, approval digest, transition history and refund
+ID across restarts. The agent may progress that approved operation but cannot
+mark it complete: custody verifies the exact finalized refund and USDC transfer
+independently. New spending on that channel pauses immediately at approval;
+other channels retain their own policy checks.
+
+Normal pending finality is checked at most once per minute for a two-hour
+window. Five consecutive failures or expiry of that window moves the request to
+explicit review. Recover original return renews observation of the same request;
+it does not create another refund or erase holds. Unsigned draft reviews can be
+cancelled immediately. Before custody acknowledges a prepared refund, the human
+may request cancellation: custody first fences that acknowledgement, then the
+agent durably records a cancellation tombstone before the channel restriction
+is released. Original unsigned rows and ciphertext remain stored in a cancelled state; the
+separate cancellation fence retains its timestamp.
+After prepared acknowledgement, local agent assertions cannot cancel the return;
+its identity, evidence and holds remain until verified completion. SQLite migration
+029 atomically rebuilds the same refund columns to accept the cancelled state,
+adds the cancellation-fence table and updates the pending-refund index without
+removing original records. It is safe to repeat after interruption and runs through
+the normal agent migration workflow.
+
+Historical returns initiated through the terminal still use their original
+terminal recovery workflow. The independent on-chain escape withdrawal also
+remains an administrator workflow with gas and withdrawal-delay requirements;
+native escape signing is not implemented. These limitations are shown in the
+wallet rather than silently creating replacement operations.

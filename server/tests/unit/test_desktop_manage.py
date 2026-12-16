@@ -192,3 +192,14 @@ def test_audit_outage_does_not_hide_approval_history(controller):
     result = dispatch(controller, request(operation='read'))
     assert result['audit'] is None
     assert result['records'] == []
+
+
+def test_return_action_uses_human_channel_with_exact_context_and_identity(controller):
+    controller.refund_action.return_value = None
+    result = dispatch(controller, request(operation='refund', action='read', channel='0x'+'44'*32, id=None, digest=None))
+    assert result == {'records': [], 'review': None, 'refund': None}
+    controller.refund_action.assert_called_once_with('read', '0x'+'44'*32, TOKEN, None, None)
+    with pytest.raises(ValueError):
+        dispatch(controller, {**request(operation='refund', action='approve', channel='0x'+'44'*32,
+                                       id='original', digest=DIGEST), 'token': 'stale'})
+    assert controller.refund_action.call_count == 1

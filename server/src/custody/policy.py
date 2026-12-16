@@ -296,6 +296,11 @@ class Policy:
         from src.custody.batch import validate
 
         channel_id, config, amount, chain = validate(**args)
+        from src.custody.refund_requests import payment_ceiling
+        ceiling = payment_ceiling(self, config['payer'], chain, channel_id)
+        if ceiling is not None and (args['primary_type'] != 'Voucher' or (amount > ceiling and not replay)):
+            raise PolicyRefused('CUSTODY_RETURN_PENDING', 'Recover the original return before new payments on this channel')
+
         rule = self.settings.get("x402_batch", {})
         if (rule.get("wallet_address", "").lower() != config["payer"].lower()
                 or rule.get("chain_id") != chain

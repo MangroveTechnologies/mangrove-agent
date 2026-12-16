@@ -1,3 +1,4 @@
+import { EscrowReturn } from "./EscrowReturn";
 import { ManagementPanel, ChannelSelection } from "./Management";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -621,12 +622,23 @@ export function App({
                         </button>
                       )}
                   </div>
+                  {api && (
+                    <EscrowReturn
+                      api={api}
+                      snapshot={s}
+                      onReload={reloadStatus}
+                      disconnected={!!error}
+                    />
+                  )}
                   <details>
-                    <summary>Returning unused funds</summary>
+                    <summary>Independent on-chain withdrawal</summary>
                     <p>
-                      Cooperative refunds require service agreement. On-chain
-                      withdrawals have a waiting period. Pending payments and
-                      holds must be resolved; returns are not automatic.
+                      If the service cannot cooperate, the existing independent
+                      on-chain withdrawal remains available through the
+                      protected administrator workflow. Native signing for that
+                      exceptional path is not available yet. It requires gas and
+                      the channel waiting period; do not delete wallet data or
+                      existing holds.
                     </p>
                   </details>
                 </section>

@@ -650,3 +650,19 @@ def test_terminal_review_recovery_never_prepares_or_submits(guided, monkeypatch,
         reconcile.assert_not_called()
         expire.assert_not_called()
         report.assert_not_called()
+
+
+def test_old_funding_recovery_cannot_starve_independent_return(guided, monkeypatch):
+    from src.services import guided_refunds, deposit_expiry_recovery
+    snapshot, _, _, _, _, _ = guided
+    snapshot['return_work_pending'] = True
+    snapshot['wallet_selection'] = {'token': 'current-token'}
+    snapshot['plan'].update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED', deposit_id='original-deposit')
+    returned = Mock()
+    recovered = Mock()
+    monkeypatch.setattr(guided_refunds, 'progress', returned)
+    monkeypatch.setattr(deposit_expiry_recovery, 'recover', recovered)
+    monkeypatch.setattr(batch, 'deposit_approval_status', lambda _: {'state': 'expired'})
+    bridge.progress()
+    returned.assert_called_once()
+    recovered.assert_called_once()

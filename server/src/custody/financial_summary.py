@@ -45,6 +45,10 @@ def summarize(policy, snapshot):
         if partial:
             available = pending = restricted = billed = funding_fees = tool_charges = None
     reasons = []
+    from src.custody.refund_requests import payment_ceiling
+    if wallet and snapshot.get('channel_id') and payment_ceiling(policy, wallet, chain, snapshot['channel_id']) is not None:
+        reasons.append('escrow_restricted')
+
     if not wallet:
         reasons.append('wallet_required')
     if allocation['state'] == 'overallocated':

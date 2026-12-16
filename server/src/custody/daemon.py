@@ -62,6 +62,14 @@ class Broker:
         if operation == 'escrow_review_status':
             from src.custody.action_requests import ActionRequests
             return ActionRequests(self.policy).reconcile_status(**arguments)
+        if operation in {'refund_work', 'refund_report'}:
+            from src.custody.refund_requests import RefundRequests
+            returns = RefundRequests(self.policy)
+            if operation == 'refund_work' and not arguments:
+                return returns.work()
+            if operation == 'refund_report':
+                return returns.report(**arguments)
+            raise ValueError('Invalid return inspection')
         if operation in {'guided_setup_status', 'guided_setup_report', 'guided_accounting_report'}:
             from src.custody.guided_setup import GuidedSetup
             guide = GuidedSetup(self.policy)
