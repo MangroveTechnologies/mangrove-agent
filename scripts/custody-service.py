@@ -7,7 +7,8 @@ sys.path.insert(0, str(root / "server"))
 if len(sys.argv) < 2 or sys.argv[1] not in {"daemon", "admin"}:
     raise SystemExit("Use: python -I custody-service.py {daemon|admin} --config /etc/mangrove-custody/policy.json ...")
 mode = sys.argv.pop(1)
-from src.custody import startup_status
+from src.custody import startup_status  # noqa: E402
+
 if mode == 'daemon' and '--config' in sys.argv:
     index = sys.argv.index('--config') + 1
     if index < len(sys.argv):
