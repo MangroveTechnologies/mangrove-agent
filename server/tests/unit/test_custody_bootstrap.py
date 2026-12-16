@@ -360,7 +360,7 @@ def test_connection_defaults_to_production_without_prompt_and_preserves_explicit
     before = dict(cfg)
     result = guide.choose_routing(cfg)
     assert result['X402_MANGROVE_ENVIRONMENT'] == environment
-    assert result['X402_NETWORK'] == ('eip155:8453' if environment == 'prod' else 'eip155:84532')
+    assert result['X402_NETWORK'] == ('eip155:84532' if environment == 'local' else 'eip155:8453')
     assert cfg == before
     guide.run.assert_not_called()
 
@@ -456,7 +456,7 @@ def test_https_pin_is_resolved_without_proxy_redirect_or_agent_endpoint(guide, m
     monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("HTTPS must not request a manual key")))
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32, 'chain_id': 84532, 'service_origin': 'https://service.example', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
+    public = {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
     assert guide.receipt_public_key(public) == 'ab'*32
     args = guide.run.call_args.args
     assert args[-1] == 'https://service.example/api/v1/wallet-approvals/public-key?challenge=' + '01'*32
@@ -671,7 +671,7 @@ def test_service_network_or_origin_mismatch_refuses_without_mainnet_switch(guide
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
         'chain_id': chain, 'service_origin': origin})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1', 'X402_NETWORK': 'eip155:84532'}
+    public = {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1', 'X402_NETWORK': 'eip155:84532'}
     with pytest.raises(ValueError, match='network or origin'):
         guide.receipt_public_key(public)
     assert public['X402_NETWORK'] == 'eip155:84532'
@@ -695,7 +695,7 @@ def test_receivers_are_taken_from_service_metadata_not_example_defaults(guide):
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
         'chain_id': 84532, 'service_origin': 'https://service.example',
         'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 900, 'signature': 'aa'*64})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+    public = {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
               'X402_PAY_TO': '0x'+'33'*20, 'X402_BATCH_WITHDRAW_DELAY': 86400}
     guide.receipt_public_key(public)
     protected = guide.routing(public)
@@ -720,7 +720,7 @@ def signed_routing():
                 'chain_id': 84532, 'service_origin': 'https://service.example',
                 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20,
                 'withdraw_delay_seconds': 900, 'signature': 'aa'*64}
-    return {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+    return {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
             'X402_PAY_TO': metadata['pay_to'], 'X402_BATCH_RECEIVER_AUTHORIZER': metadata['receiver_authorizer'],
             'X402_BATCH_WITHDRAW_DELAY': 900, 'CUSTODY_SERVICE_METADATA': metadata}
 

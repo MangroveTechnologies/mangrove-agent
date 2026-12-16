@@ -150,6 +150,7 @@ def test_prepare_wires_only_verified_custody(launcher, source, tmp_path, monkeyp
     settings = {'agent_uid': os.geteuid(), 'custody_uid': 991, 'socket_path': '/protected/custody.sock'}
     monkeypatch.setattr(launcher.custody, 'inspect_policy', lambda _: settings)
     monkeypatch.setattr(launcher.custody, 'verify_socket', Mock())
+    monkeypatch.setattr(launcher, 'installed_routing', lambda: None)
     real_provision = launcher.provision
     monkeypatch.setattr(launcher, 'provision', lambda src, dst, rev: real_provision(src, dst, rev, repository=str(source)))
     home = tmp_path.resolve()
@@ -158,6 +159,50 @@ def test_prepare_wires_only_verified_custody(launcher, source, tmp_path, monkeyp
     cfg = json.loads((target / launcher.CONFIG).read_text())
     assert cfg['CUSTODY_SOCKET'] == settings['socket_path']
     assert cfg['CUSTODY_UID'] == 991
+
+
+def _prepare_with_installed_routing(launcher, source, tmp_path, monkeypatch, routing, selection=None):
+    settings = {'agent_uid': os.geteuid(), 'custody_uid': 991, 'socket_path': '/protected/custody.sock'}
+    monkeypatch.setattr(launcher.custody, 'inspect_policy', lambda _: settings)
+    monkeypatch.setattr(launcher.custody, 'verify_socket', Mock())
+    connect = Mock()
+    monkeypatch.setattr(launcher.custody, 'connect', connect)
+    monkeypatch.setattr(launcher, 'installed_routing', lambda: routing)
+    real_provision = launcher.provision
+    monkeypatch.setattr(launcher, 'provision', lambda src, dst, rev: real_provision(src, dst, rev, repository=str(source)))
+    home = tmp_path.resolve()
+    target = home / 'installed'
+    launcher.prepare(Path('/policy'), target, selection, source=source, home=home)
+    return json.loads((target / launcher.CONFIG).read_text()), connect
+
+
+def test_prepare_follows_installed_local_custody_network(launcher, source, tmp_path, monkeypatch):
+    routing = {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_NETWORK': 'eip155:84532'}
+    cfg, connect = _prepare_with_installed_routing(launcher, source, tmp_path, monkeypatch, routing)
+    assert cfg['X402_NETWORK'] == 'eip155:84532'
+    assert cfg['X402_MANGROVE_ENVIRONMENT'] == 'local'
+    connect.assert_called_once()
+
+
+def test_prepare_refuses_saved_network_that_differs_from_installed_custody(launcher, source, tmp_path, monkeypatch):
+    saved, _ = _prepare_with_installed_routing(launcher, source, tmp_path, monkeypatch, None, selection='mainnet')
+    assert saved['X402_NETWORK'] == 'eip155:8453'
+    target = tmp_path.resolve() / 'installed'
+    before = (target / launcher.CONFIG).read_bytes()
+    monkeypatch.setattr(launcher, 'installed_routing',
+                        lambda: {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_NETWORK': 'eip155:84532'})
+    monkeypatch.setattr(launcher, 'destination', lambda *_: None)  # Existing installation is resumed.
+    monkeypatch.setattr(launcher, 'provision', lambda *_: None)
+    with pytest.raises(launcher.SetupError, match='networks differ'):
+        launcher.prepare(Path('/policy'), target, None, source=source, home=tmp_path.resolve())
+    assert (target / launcher.CONFIG).read_bytes() == before
+
+
+@pytest.mark.parametrize('environment, expected', [('local', 'eip155:84532'), ('dev', 'eip155:8453'), ('prod', 'eip155:8453')])
+def test_fresh_config_network_follows_service_environment_not_example(launcher, source, environment, expected):
+    (source / launcher.CONFIG).unlink()
+    cfg = launcher.configure(source, None, public_routing={'X402_MANGROVE_ENVIRONMENT': environment})
+    assert cfg['X402_NETWORK'] == expected
 
 
 def test_noninteractive_wallet_setup_refuses_before_mutation(tmp_path):

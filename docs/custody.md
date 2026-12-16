@@ -259,7 +259,7 @@ step. Wallet onboarding checks service readiness before offering mutations;
 legacy wallets are directed to human migration. Escrow onboarding checks backup,
 identity permission and payment-policy limits before requesting an identity
 signature. Reruns preserve the network, payer, budgets and pending-operation
-identities. Fresh production wallet-mode configuration selects Base Mainnet; local/development configuration selects its explicit network. An older
+identities. Fresh wallet-mode configuration follows the MangroveAI service environment: production and dev select Base Mainnet only; a local backend starts on Base Sepolia and may explicitly select Base Mainnet for testing. An older
 custody daemon without the inspection operation needs an administrator upgrade;
 setup does not fall back to assuming it is ready.
 
@@ -499,8 +499,9 @@ original checkout's credentials, database, master key, or wallet checkpoint.
 The source checkout must be committed and published. The new directory is owned
 by the restricted user. An existing unrelated directory is refused.
 
-Production installations use Base Mainnet only. Sepolia requires explicit
-local/development routing. Reruns preserve the existing network, port,
+Production and dev installations use Base Mainnet only. A local backend starts
+on Base Sepolia. Developer setup follows an installed custody service's protected
+network and refuses a saved configuration on a different network. Reruns preserve the existing network, port,
 credentials, payer, and budget; a conflicting network argument is refused.
 Use `--directory` to name a different new directory directly inside that user's
 home. Rerun the same launcher to resume an interrupted setup. It does not

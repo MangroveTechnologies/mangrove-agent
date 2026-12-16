@@ -755,7 +755,10 @@ def configure(args):
     cfg['MANGROVE_ACCESS_MODE'] = mode
     if mode == 'x402':
         try:
-            chain, token, _ = resolve_payment_network(cfg)
+            # A fresh copy of the example file has not chosen a network; its
+            # service environment selects the default.
+            chain, token, _ = resolve_payment_network(
+                cfg if exists else {key: value for key, value in cfg.items() if key != 'X402_NETWORK'})
         except ValueError as error:
             raise SetupError(str(error)) from None
         cfg.update(X402_NETWORK=chain, X402_USDC_CONTRACT=token)

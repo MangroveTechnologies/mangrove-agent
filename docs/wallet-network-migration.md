@@ -26,11 +26,12 @@ existing protected URL and verifies the existing receipt pin and exact chain.
 It cannot rotate the pin, change the destination, or silently accept changed
 terms for an existing profile.
 
-Production (`X402_MANGROVE_ENVIRONMENT=prod`) permits only Base Mainnet. For local
-testing, use `local` and set `X402_NETWORK` to `eip155:8453` or `eip155:84532`;
+Production and dev (`X402_MANGROVE_ENVIRONMENT=prod` or `dev`) permit only Base
+Mainnet. A `local` service starts on Base Sepolia (`eip155:84532`); for local
+mainnet testing, set `X402_NETWORK` to `eip155:8453`;
 set the backend's `V402_NETWORK` to the same value. The protected service
 environment and destination cannot be changed by this migration. Production
-independently rejects testnet payments even if a client changes its configuration.
+and dev independently reject testnet payments even if a client changes its configuration.
 
 Switching from Sepolia to Mainnet pauses the complete Sepolia profile after the
 daemon stops and releases its state lock. Testnet balances, stale accounting,
@@ -42,7 +43,7 @@ must be separate, including for an existing saved mainnet profile.
 
 Leaving an active mainnet profile still requires resolving its pending approvals,
 audit delivery, funding plans and outstanding escrow first. Returning to Sepolia
-requires an explicit local/development installation and a matching Sepolia backend.
+requires an explicit local installation and a matching Sepolia backend.
 Recovery resumes from the original records; never clear usage, delete state or
 replace an uncertain deposit. The inactive profile's custody worker is paused.
 
@@ -59,7 +60,7 @@ Setup opens the independent administrator window and identifies which Mac
 password is required. Review the networks/backend and type `SWITCH TO MAINNET`
 to authorize the switch. Production users omit `--local-backend` and use mainnet.
 Mainnet uses real funds. Wallet creation, spending and deposits remain separately
-approved. For a local/development installation, to return, configure/start the
+approved. For a local installation, to return, configure/start the
 backend and agent on Sepolia, rerun setup, and confirm `SWITCH TO SEPOLIA`.
 
 Setup selects the matching protected profile's restricted workspace. New profiles

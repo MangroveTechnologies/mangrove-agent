@@ -2785,6 +2785,14 @@ def test_local_backend_is_explicit_and_survives_normal_rerun(config):
     assert json.loads(config.read_text())['X402_MANGROVE_BASE_URL'] == saved['X402_MANGROVE_BASE_URL']
 
 
+@pytest.mark.parametrize('local_backend, expected', [(True, 'eip155:84532'), (False, 'eip155:8453')])
+def test_fresh_wallet_network_follows_service_environment_not_example(config, local_backend, expected):
+    args = arguments(local_backend=local_backend)
+    args.auth = 'x402'
+    setup.configure(args)
+    assert json.loads(config.read_text())['X402_NETWORK'] == expected
+
+
 def test_local_backend_refuses_repointing_existing_custody(config):
     saved = setup.read_config(setup.EXAMPLE)
     saved['CUSTODY_SOCKET'] = '/existing/agent.sock'
