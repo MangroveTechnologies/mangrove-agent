@@ -338,7 +338,10 @@ export function App({
   return (
     <div className="app">
       <nav className="navigation" aria-label="Main navigation">
-        <img className="brand-logo" src={mangroveLogo} alt="Mangrove logo" />
+        <div className="brand">
+          <img className="brand-logo" src={mangroveLogo} alt="Mangrove logo" />
+          <span aria-hidden="true">Mangrove</span>
+        </div>
         {pages.map(([id, label, Icon]) => (
           <button
             key={id}
