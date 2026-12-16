@@ -31,6 +31,7 @@ def test_wrong_key_ack_never_activates_spending(approvals, monkeypatch):  # noqa
                                        'verification_cancel', 'verification_recover'])
 def test_agent_cannot_dispatch_deferred_or_human_operations(approvals, operation):  # noqa: F811 -- fixture injection
     broker = object.__new__(Broker)
+    broker.settings = {}
     broker.policy = approvals.policy
     with pytest.raises(ValueError, match='not available'):
         broker.dispatch({'operation': operation, 'arguments': {}})
@@ -63,6 +64,7 @@ def test_agent_guided_routes_preserve_implementation_guards(approvals, monkeypat
                     else (guided_setup, 'GuidedSetup'))
     monkeypatch.setattr(target, name, factory)
     broker = object.__new__(Broker)
+    broker.settings = {}
     broker.policy = approvals.policy
     before = list(broker.policy.db.iterdump())
     with pytest.raises(ValueError, match='Exact request refused'):

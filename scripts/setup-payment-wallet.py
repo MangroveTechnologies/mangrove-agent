@@ -1,8 +1,8 @@
 """Set up the restricted payment agent and open its wallet wizard without elevation.
 
 Run from a reviewed, published Git checkout as the installed custody policy's
-agent user. A fresh installation defaults to Base Sepolia; --network mainnet
-explicitly selects real USDC. No wallet or payment is automatic.
+agent user. Production and dev use Base Mainnet; a local service starts on Base
+Sepolia. No wallet or payment is automatic.
 """
 from __future__ import annotations
 
@@ -151,11 +151,13 @@ def free_port() -> int:
 
 
 def configure(target: Path, selected_network: str | None, *, public_routing=None) -> dict:
+    from setup_support import resolve_payment_network
     path = target / CONFIG
     if path.exists() or path.is_symlink():
         custody.check_owned_path(path, owner=os.geteuid(), private=True)
         cfg = read_config(path)
         require_auth(cfg)
+        resolve_payment_network(cfg)
         network(cfg)
         if selected_network and cfg.get('X402_NETWORK') != NETWORKS[selected_network][0]:
             raise SetupError('The saved payment network differs. Rerun without --network to resume it; no network was changed.')
@@ -163,7 +165,12 @@ def configure(target: Path, selected_network: str | None, *, public_routing=None
             raise SetupError('The saved access mode is not x402. Existing configuration was preserved.')
         return cfg
     cfg = read_config(target / 'server/src/config/local-example-config.json')
-    chain, asset = NETWORKS[selected_network or 'testnet']
+    public = public_routing or {}
+    # The example file's network is not a choice; the service environment
+    # selects the default unless the human or protected routing names one.
+    requested = NETWORKS[selected_network][0] if selected_network else public.get('X402_NETWORK')
+    unchosen = {key: value for key, value in cfg.items() if key != 'X402_NETWORK'}
+    chain, asset, _ = resolve_payment_network({**unchosen, **public}, requested)
     cfg.update(AUTH_ENABLED=True, API_KEYS=secrets.token_urlsafe(32), MANGROVE_API_KEY='',
                MANGROVE_ACCESS_MODE='x402', X402_NETWORK=chain, X402_USDC_CONTRACT=asset,
                X402_PAYER_WALLET='', LOCAL_AGENT_URL=f'http://127.0.0.1:{free_port()}')
@@ -171,6 +178,14 @@ def configure(target: Path, selected_network: str | None, *, public_routing=None
         cfg.update(public_routing)
     atomic_config(cfg, path)
     return cfg
+
+
+def installed_routing():
+    """Public routing of the protected installation, which owns its environment and network."""
+    from src.custody.agent_scope import INSTALL, installed_record
+    if not (INSTALL / 'setup.json').exists():
+        return None
+    return installed_record()['routing']
 
 
 def prepare(policy: Path, target: Path, selected_network: str | None, *, source=ROOT, home=None) -> Path:
@@ -181,7 +196,11 @@ def prepare(policy: Path, target: Path, selected_network: str | None, *, source=
     checked_step('Client home and installation-directory verification', destination, home, target)
     revision = checked_step('Reading the reviewed source checkout', source_revision, source)
     checked_step('Installing the exact published source commit', provision, source, target, revision)
-    cfg = checked_step('Preparing private local configuration', configure, target, selected_network)
+    routing = checked_step('Reading the protected installation network', installed_routing)
+    cfg = checked_step('Preparing private local configuration', configure, target, selected_network,
+                       public_routing=routing)
+    if routing is not None and cfg.get('X402_NETWORK') != routing.get('X402_NETWORK'):
+        raise SetupError('Agent and protected custody networks differ; no wallet was selected')
     checked_step('Connecting local configuration to custody', custody.connect, policy, target / CONFIG)
     print(f'Custody connected. Payment network: {network(cfg)[2]}.', flush=True)
     print(f'Agent installation: {target}', flush=True)
@@ -211,7 +230,10 @@ def prepare_installed(policy: Path, template: Path, record: dict, *, owned, hist
     spec.loader.exec_module(helper)
     helper.revision(record['revision'])
     helper.manifest(template, verify=owned)
-    target = home / 'MangroveAgent'
+    workspace_name = record.get('workspace_name', 'MangroveAgent')
+    if workspace_name not in {'MangroveAgent', 'MangroveAgent-mainnet', 'MangroveAgent-sepolia'}:
+        raise SetupError('Invalid protected network workspace')
+    target = home / workspace_name
     marker = target / '.custody-workspace.json'
     if target.exists() or target.is_symlink():
         owned(target, os.geteuid(), private=True)
@@ -227,7 +249,9 @@ def prepare_installed(policy: Path, template: Path, record: dict, *, owned, hist
             staged.chmod(0o700)
             atomic_config({'revision': record['revision']}, staged / marker.name)
             staged.rename(target)
-    configure(target, None, public_routing=record['routing'])
+    cfg = configure(target, None, public_routing=record['routing'])
+    if cfg.get('X402_NETWORK') != record['routing'].get('X402_NETWORK'):
+        raise SetupError('Agent and protected custody networks differ; no wallet was selected')
     custody.connect(policy, target / CONFIG)
     return target
 
@@ -253,7 +277,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', type=Path, default=POLICY)
     parser.add_argument('--directory', type=Path, help='New directory directly inside the restricted account home')
-    parser.add_argument('--network', choices=NETWORKS, help='Fresh installations default to testnet; reruns preserve the saved network')
+    parser.add_argument('--network', choices=NETWORKS, help='Production and dev require mainnet; a local service may use testnet')
     parser.add_argument('--prepare-only', action='store_true', help='Start and verify the agent, then stop before interactive wallet onboarding')
     args = parser.parse_args()
     if sys.version_info < (3, 11):

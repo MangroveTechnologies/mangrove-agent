@@ -63,9 +63,9 @@ def test_fresh_keyless_setup_preserves_security(config):
     assert len(cfg['API_KEYS']) >= 32
     assert cfg['AUTH_ENABLED'] is True
     assert cfg['X402_PAYER_WALLET'] == ''
-    assert cfg['X402_NETWORK'] == 'eip155:84532'
-    assert cfg['X402_USDC_CONTRACT'] == '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
-    assert cfg['X402_RECONCILIATION_RPC_URLS']['eip155:84532'] == 'https://sepolia.base.org'
+    assert cfg['X402_NETWORK'] == 'eip155:8453'
+    assert cfg['X402_USDC_CONTRACT'] == '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+    assert cfg['X402_RECONCILIATION_RPC_URLS']['eip155:8453'] == 'https://mainnet.base.org'
     assert config.stat().st_mode & 0o777 == 0o600
 
 
@@ -176,7 +176,7 @@ def interactive(monkeypatch):
 
 def wallet_config():
     return {'MANGROVE_API_KEY': '', 'AUTH_ENABLED': True, 'API_KEYS': 'synthetic-local-key',
-            'X402_NETWORK': 'eip155:84532', 'X402_SPEND_CAP_USD': 25,
+            'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_NETWORK': 'eip155:84532', 'X402_SPEND_CAP_USD': 25,
             'LOCAL_AGENT_URL': 'http://127.0.0.1:9080'}
 
 
@@ -336,6 +336,8 @@ def checkout(tmp_path):
     repo = tmp_path / 'checkout with spaces'
     (repo / 'scripts').mkdir(parents=True)
     (repo / 'server/src/config').mkdir(parents=True)
+    (repo / 'server/src/custody').mkdir()
+    shutil.copy2(ROOT / 'server/src/custody/network_policy.py', repo / 'server/src/custody/network_policy.py')
     (repo / '.claude').mkdir()
     for name in ['setup.sh', 'setup_lock.py', 'setup_support.py', 'verify_quickstart.sh', 'setup-mcp.sh',
                  'agent_context.py', 'local_mcp_bridge.py']:
@@ -1054,6 +1056,8 @@ def test_headers_helper_socket_stdout(tmp_path, metadata):
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     (repo / 'server/src/config').mkdir(parents=True)
+    (repo / 'server/src/custody').mkdir()
+    shutil.copy2(ROOT / 'server/src/custody/network_policy.py', repo / 'server/src/custody/network_policy.py')
     shutil.copy(ROOT / 'scripts/setup_support.py', repo / 'scripts/setup_support.py')
     key = 'synthetic-local-key'
     (repo / 'server/src/config/local-config.json').write_text(json.dumps({
@@ -1402,6 +1406,7 @@ def test_keyless_setup_checks_public_ownership_discovery(monkeypatch, capsys):
 
 def test_x402_setup_configures_recovery_without_changing_custom_rpc(config):
     cfg = setup.read_config(setup.EXAMPLE)
+    cfg['X402_MANGROVE_ENVIRONMENT'] = 'local'
     cfg['X402_NETWORK'] = 'eip155:84532'
     cfg['X402_RECONCILIATION_RPC_URLS'] = {'eip155:8453': 'https://operator.example/rpc'}
     setup.atomic_config(cfg)
@@ -1610,7 +1615,7 @@ def test_select_existing_evm_wallet_on_configured_network(interactive, monkeypat
 @pytest.mark.parametrize('selected', ['eip155:84532', 'eip155:8453'])
 def test_setup_rerun_preserves_explicit_network_and_backend(config, selected):
     cfg = setup.read_config(setup.EXAMPLE)
-    cfg.update(X402_NETWORK=selected, X402_MANGROVE_BASE_URL='http://127.0.0.1:5002/api/v1',
+    cfg.update(X402_MANGROVE_ENVIRONMENT='local', X402_NETWORK=selected, X402_MANGROVE_BASE_URL='http://127.0.0.1:5002/api/v1',
                X402_PAYER_WALLET=ADDR, X402_SPEND_CAP_USD=3,
                X402_FACILITATOR_URL='https://operator.example/facilitator')
     setup.atomic_config(cfg)
@@ -1956,7 +1961,7 @@ def test_selected_checkpoint_resumes_application_without_reapproval(wizard, monk
 @pytest.mark.parametrize('network', ['eip155:8453', 'eip155:84532'])
 def test_existing_network_is_preserved_without_prompting(config, monkeypatch, network):
     cfg = setup.read_config(setup.EXAMPLE)
-    cfg.update(MANGROVE_ACCESS_MODE='x402', X402_NETWORK=network,
+    cfg.update(MANGROVE_ACCESS_MODE='x402', X402_MANGROVE_ENVIRONMENT='local', X402_NETWORK=network,
                X402_USDC_CONTRACT='original-contract')
     config.write_text(json.dumps(cfg))
     args = arguments()
@@ -1965,7 +1970,7 @@ def test_existing_network_is_preserved_without_prompting(config, monkeypatch, ne
     setup.configure(args)
     after = json.loads(config.read_text())
     assert after['X402_NETWORK'] == network
-    assert after['X402_USDC_CONTRACT'] == 'original-contract'
+    assert after['X402_USDC_CONTRACT'] == setup.resolve_payment_network(after)[1]
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX interactive terminal')
@@ -2078,7 +2083,7 @@ class Handler''')
         assert proc.returncode == (143 if foreground else 0), output.decode(errors='replace')
         starts = [json.loads(line) for line in (repo / 'starts.jsonl').read_text().splitlines()]
         assert len(starts) == 2 and starts[-1]['X402_PAYER_WALLET'] == ADDR
-        assert starts[-1]['X402_NETWORK'] == 'eip155:84532'
+        assert starts[-1]['X402_NETWORK'] == 'eip155:8453'
         assert not (repo / 'mutations.jsonl').exists()
         assert not (repo / 'agent-data/wallet-setup.json').exists()
         assert not (repo / 'agent-data/.setup.lock').exists()
@@ -2778,6 +2783,14 @@ def test_local_backend_is_explicit_and_survives_normal_rerun(config):
     assert saved['X402_MANGROVE_BASE_URL'] == 'http://127.0.0.1:5013/api/v1'
     setup.configure(arguments())
     assert json.loads(config.read_text())['X402_MANGROVE_BASE_URL'] == saved['X402_MANGROVE_BASE_URL']
+
+
+@pytest.mark.parametrize('local_backend, expected', [(True, 'eip155:84532'), (False, 'eip155:8453')])
+def test_fresh_wallet_network_follows_service_environment_not_example(config, local_backend, expected):
+    args = arguments(local_backend=local_backend)
+    args.auth = 'x402'
+    setup.configure(args)
+    assert json.loads(config.read_text())['X402_NETWORK'] == expected
 
 
 def test_local_backend_refuses_repointing_existing_custody(config):

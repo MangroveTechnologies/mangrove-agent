@@ -15,6 +15,8 @@ ADDRESS = '0x' + '11' * 20
 
 @pytest.fixture
 def controller(monkeypatch):
+    from src.config import app_config
+    monkeypatch.setattr(app_config, 'X402_MANGROVE_ENVIRONMENT', 'local')
     monkeypatch.setattr(runtime, '_active', True)
     db = sqlite3.connect(':memory:')
     db.execute('CREATE TABLE approvals (digest TEXT PRIMARY KEY, created_at INTEGER NOT NULL)')
@@ -44,6 +46,19 @@ def test_actions_recheck_custody_role(controller, monkeypatch):
     with pytest.raises(SigningError):
         controller.create_wallet('Base Sepolia (test funds)')
     controller.wallets.create_wallet.assert_not_called()
+
+
+def test_production_refuses_testnet_creation_and_import_before_key_access(controller, monkeypatch):
+    from src.config import app_config
+    monkeypatch.setattr(app_config, 'X402_MANGROVE_ENVIRONMENT', 'prod')
+    for call in (lambda: controller.create_wallet('Base Sepolia (test funds)'),
+                 lambda: controller.import_wallet('synthetic-secret', 'Base Sepolia (test funds)')):
+        with pytest.raises(ValueError, match='Production'):
+            call()
+    controller.wallets.create_wallet.assert_not_called()
+    controller.wallets.stash_external_secret.assert_not_called()
+    controller.wallets.import_wallet.assert_not_called()
+    assert controller.policy.db.execute('SELECT count(*) FROM human_action_events').fetchone()[0] == 0
 
 
 def test_wallet_creation_has_its_own_audit_and_never_grants_spending(controller):
