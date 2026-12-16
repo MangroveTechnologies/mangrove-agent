@@ -4,6 +4,8 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import importlib.util
+import io
 import os
 import platform
 import plistlib
@@ -284,8 +286,8 @@ def validate_source(source):
             raise ValueError('Complete desktop private-dialog resources are required')
 
 
-def build_archive(root, revision, output, *, install_tools=False):
-    """Build from the immutable Git snapshot, never ignored/stale checkout output."""
+def build_archive(root, revision, output, *, install_tools=False, local_source=False):
+    """Build a frozen public snapshot, never ignored/stale checkout output."""
     if sys.platform != 'darwin' or os.geteuid() == 0:
         raise ValueError('Build the desktop release as an unprivileged macOS user')
     if output.exists():
@@ -294,8 +296,11 @@ def build_archive(root, revision, output, *, install_tools=False):
     with tempfile.TemporaryDirectory(prefix='mangrove-release-') as temporary:
         temporary = Path(temporary)
         archive = temporary / 'tracked.tar'
-        subprocess.run(['/usr/bin/git', '-C', str(root), 'archive', '--format=tar',
-                        '--output', str(archive), revision], check=True, timeout=120)
+        if local_source:
+            capture_local_source(root, archive)
+        else:
+            subprocess.run(['/usr/bin/git', '-C', str(root), 'archive', '--format=tar',
+                            '--output', str(archive), revision], check=True, timeout=120)
         source = temporary / 'source'
         source.mkdir()
         with tarfile.open(archive) as stream:
@@ -328,3 +333,25 @@ def build_archive(root, revision, output, *, install_tools=False):
         except BaseException:
             output.unlink(missing_ok=True)
             raise
+
+
+def capture_local_source(root, archive):
+    """Freeze public local files before building; never include ignored state."""
+    spec = importlib.util.spec_from_file_location('release_local_package', root / 'scripts/wallet-local-update.py')
+    package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+    paths = package.source_files()
+    hashes = {}
+    with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT) as stream:
+        for relative in paths:
+            source = root / relative
+            data = source.read_bytes()
+            hashes[relative] = hashlib.sha256(data).hexdigest()
+            entry = tarfile.TarInfo(str(relative))
+            entry.size = len(data)
+            entry.mode = 0o755 if source.stat().st_mode & 0o111 else 0o644
+            stream.addfile(entry, io.BytesIO(data))
+    if (paths != package.source_files() or any(
+            hashlib.sha256((root / name).read_bytes()).hexdigest() != digest
+            for name, digest in hashes.items())):
+        raise ValueError('Local source changed during capture; rerun setup. Nothing installed.')

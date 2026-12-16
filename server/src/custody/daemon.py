@@ -30,7 +30,21 @@ class Broker:
             self.selection_generation += 1
             self.selection_changed.notify_all()
 
+    def agent_request(self, request):
+        from src.custody.agent_scope import READ_ONLY, installed_record, scope, validate_request
+        expected = self.settings.get('_agent_scope')
+        if self.settings.get('_installed_agent_scope'):
+            # Probes must work during initial install and transactional upgrades.
+            if request.get('operation') in READ_ONLY and 'agent_scope' not in request:
+                return validate_request(request, None)
+            from src.config import app_config
+            expected = scope(installed_record())
+            if expected['network'] != app_config.X402_NETWORK:
+                raise ValueError('Agent network publication is incomplete')
+        return validate_request(request, expected)
+
     def dispatch(self, request):
+        request = self.agent_request(request)
         from src.services import wallet_manager
 
         if set(request) != {"operation", "arguments"} or not isinstance(request["arguments"], dict):
@@ -138,6 +152,7 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                     raise ValueError("Unauthorized custody peer")
                 request = receive(connection, timeout_seconds=READ_DEADLINE_SECONDS)
                 if request.get('operation') == 'wallet_selection_wait' and isinstance(broker, Broker):
+                    request = broker.agent_request(request)
                     args = request.get('arguments')
                     if (set(request) != {'operation', 'arguments'} or not isinstance(args, dict)
                             or set(args) != {'token', 'timeout'} or not isinstance(args['token'], str)
@@ -248,6 +263,8 @@ class HumanListener:
 
 
 def serve(settings):
+    from src.custody.startup_status import mark
+    mark('policy_recovery')
     path = Path(settings["socket_path"])
     if path.exists() or path.is_symlink():
         # Do not unlink an existing daemon's endpoint or arbitrary files.
@@ -267,11 +284,13 @@ def serve(settings):
         signal.signal(signal.SIGINT, terminate)
         slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         human = HumanListener(settings, broker, dispatch_lock) if validate_human_channel(settings) else nullcontext()
+        mark('listeners')
         with Reconciliation(settings, broker.policy, dispatch_lock), human, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(path))
             # Traversal is read-only to the agent; peer UID authenticates every call.
             path.chmod(0o666)
             listener.listen(16)
+            mark('ready')
             try:
                 while True:
                     connection, _ = listener.accept()
@@ -308,6 +327,8 @@ def main():
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
     settings = initialize(args.config)
+    if Path(args.config) == Path('/Library/MangroveCustody/configuration/policy.json'):
+        settings['_installed_agent_scope'] = True
     serve(settings)
 
 

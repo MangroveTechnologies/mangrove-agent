@@ -68,6 +68,9 @@ class HumanApprovals:
         if len(self.list_wallets()) >= self.max_wallets:
             raise ValueError('Custody wallet creation limit reached')
         network, chain_id = NETWORKS[network_name]
+        from src.config import app_config
+        from src.custody.network_policy import resolve
+        resolve(app_config.X402_MANGROVE_ENVIRONMENT, f'eip155:{chain_id}')
         action_id = str(uuid.uuid4())
         details = {'chain': 'evm', 'network': network, 'chain_id': chain_id}
         self._event(action_id, 'wallet_create', 'approved', details)
@@ -80,6 +83,9 @@ class HumanApprovals:
         if len(self.list_wallets()) >= self.max_wallets:
             raise ValueError('Custody wallet creation limit reached')
         network, chain_id = NETWORKS[network_name]
+        from src.config import app_config
+        from src.custody.network_policy import resolve
+        resolve(app_config.X402_MANGROVE_ENVIRONMENT, f'eip155:{chain_id}')
         action_id = str(uuid.uuid4())
         details = {'chain': 'evm', 'network': network, 'chain_id': chain_id}
         self._event(action_id, 'wallet_import', 'approved', details)

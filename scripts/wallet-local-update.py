@@ -1,7 +1,8 @@
 """Package uncommitted public code; install only from the human Terminal.
 
 No Git index/commit changes. Reuses the hash-verified root staging and transactional
-custody code updater. Private state and dependencies are never copied or replaced.
+custody updater. Private state is never copied or replaced. Dependency changes
+require --upgrade-dependencies and a separate human confirmation.
 """
 import argparse
 import hashlib
@@ -9,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -88,7 +90,24 @@ def package(output):
     print('Nothing installed. No Git commit or index change.')
 
 
-def install(candidate, expected):
+def dependency_changes(archive, installed):
+    name = 'server/requirements-custody.lock'
+    with tarfile.open(archive) as source:
+        matches = [entry for entry in source.getmembers() if entry.name == name]
+        if len(matches) != 1 or not matches[0].isfile() or matches[0].size > 2_000_000:
+            raise ValueError('Candidate must contain one bounded dependency lock')
+        candidate_lock = source.extractfile(matches[0]).read()
+    current = installed.read_bytes()
+    if current == candidate_lock:
+        return []
+    def pins(data):
+        return dict(re.findall(rb'^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)', data, re.MULTILINE))
+    before, after = pins(current), pins(candidate_lock)
+    return [name.decode() + ': ' + before.get(name, b'(absent)').decode() + ' -> ' + after.get(name, b'(absent)').decode()
+            for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)] or ['Dependency hashes or lock metadata changed']
+
+
+def install(candidate, expected, *, upgrade_dependencies=False):
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Run without sudo in the enrolled human macOS Terminal')
     archive = candidate / 'source.tar'
@@ -100,6 +119,14 @@ def install(candidate, expected):
     record = bootstrap.protected_record()
     if os.geteuid() != record.get('human_uid'):
         raise ValueError('Use the enrolled human desktop account')
+    changes = dependency_changes(archive, bootstrap.INSTALL / 'app/server/requirements-custody.lock')
+    if changes:
+        print('Protected dependency changes:')
+        for change in changes:
+            print('  ' + change)
+        if not upgrade_dependencies:
+            print('Code-only update stopped before administrator approval. Review and use --upgrade-dependencies for a runtime update.')
+            raise ValueError('A separately approved dependency upgrade is required')
     print('Install this exact LOCAL candidate:', expected)
     print('Close wallet windows and private dialogs; wait for ongoing actions to finish.')
     print('This restarts custody and replaces public code, including the desktop app.')
@@ -109,8 +136,15 @@ def install(candidate, expected):
     if input('Type INSTALL to continue, or press Return to cancel: ').strip() != 'INSTALL':
         print('Cancelled. Nothing installed.')
         return
+    if upgrade_dependencies:
+        print('This builds a separate hash-verified dependency environment and switches it together with the code.')
+        print('The old environment is retained for rollback; wallet state is never restored or reset.')
+        if input('Type UPGRADE RUNTIME to approve, or press Return to cancel: ').strip() != 'UPGRADE RUNTIME':
+            print('Cancelled. Nothing installed.')
+            return
     try:
-        bootstrap.stage_and_provision(archive, expected, None, expected, record.get('routing', {}), '', operation='upgrade')
+        bootstrap.stage_and_provision(archive, expected, None, expected, record.get('routing', {}), '',
+                                      operation='upgrade-runtime' if upgrade_dependencies else 'upgrade')
     finally:
         subprocess.run(['/usr/bin/sudo', '-k'], check=False)
     current = bootstrap.protected_record()
@@ -141,11 +175,12 @@ def main():
     p = sub.add_parser('install')
     p.add_argument('--candidate', type=Path, required=True)
     p.add_argument('--sha256', required=True)
+    p.add_argument('--upgrade-dependencies', action='store_true', help='Separately approve a pinned custody dependency environment upgrade')
     args = parser.parse_args()
     if args.action == 'package':
         package(args.output.resolve())
     else:
-        install(args.candidate.resolve(), args.sha256)
+        install(args.candidate.resolve(), args.sha256, upgrade_dependencies=args.upgrade_dependencies)
 
 
 if __name__ == '__main__':

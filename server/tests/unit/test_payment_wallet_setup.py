@@ -99,7 +99,7 @@ def test_unpublished_revision_never_activates_destination(launcher, source, tmp_
     assert not list(tmp_path.glob('.mangrove-setup-*'))
 
 
-@pytest.mark.parametrize('selection, expected', [(None, 'eip155:84532'), ('mainnet', 'eip155:8453')])
+@pytest.mark.parametrize('selection, expected', [(None, 'eip155:8453'), ('mainnet', 'eip155:8453')])
 def test_fresh_network_auth_and_port_are_safe(launcher, source, selection, expected):
     (source / launcher.CONFIG).unlink()
     cfg = launcher.configure(source, selection)
@@ -115,7 +115,7 @@ def test_fresh_network_auth_and_port_are_safe(launcher, source, selection, expec
 def test_rerun_preserves_network_credentials_payer_and_budget(launcher, source):
     path = source / launcher.CONFIG
     path.unlink()
-    cfg = launcher.configure(source, 'testnet')
+    cfg = launcher.configure(source, 'testnet', public_routing={'X402_MANGROVE_ENVIRONMENT': 'local'})
     cfg.update(X402_PAYER_WALLET='public-sentinel', X402_SPEND_CAP_USD=0.01)
     launcher.atomic_config(cfg, path)
     before = path.read_bytes()
@@ -225,7 +225,8 @@ def installed_source(launcher, tmp_path, monkeypatch):
     monkeypatch.setattr(launcher.custody, 'verify_socket', lambda _: None)
     monkeypatch.setattr(launcher.custody, 'connect', Mock())
     record = {'agent_user': 'restricted', 'revision': 'a' * 40,
-              'routing': {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}}
+              'routing': {'X402_NETWORK': 'eip155:84532', 'X402_MANGROVE_ENVIRONMENT': 'local',
+                          'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}}
     return home, template, record
 
 
@@ -249,6 +250,25 @@ def test_snapshot_uses_shared_configuration_preserves_rerun_and_private_state(la
     launcher.prepare_installed(Path('/policy'), template, record, owned=lambda *a, **k: None, history=template.parent / 'history')
     assert (target / launcher.CONFIG).read_bytes() == before
     assert journal.read_text() == 'synthetic pending operation'
+
+
+def test_network_profile_gets_distinct_workspace_and_preserves_original(launcher, installed_source):
+    home, template, record = installed_source
+    original = launcher.prepare_installed(Path('/policy'), template, record, owned=lambda *a, **k: None,
+                                          history=template.parent / 'history')
+    original_config = (original / launcher.CONFIG).read_bytes()
+    mainnet = {**record, 'workspace_name': 'MangroveAgent-mainnet',
+               'routing': {**record['routing'], 'X402_NETWORK': 'eip155:8453',
+                           'X402_USDC_CONTRACT': launcher.NETWORKS['mainnet'][1]}}
+    target = launcher.prepare_installed(Path('/policy'), template, mainnet, owned=lambda *a, **k: None,
+                                       history=template.parent / 'history')
+    assert target == home / 'MangroveAgent-mainnet'
+    assert launcher.read_config(target / launcher.CONFIG)['X402_NETWORK'] == 'eip155:8453'
+    assert (original / launcher.CONFIG).read_bytes() == original_config
+    with pytest.raises(launcher.SetupError, match='networks differ'):
+        launcher.prepare_installed(Path('/policy'), template, {**mainnet, 'workspace_name': 'MangroveAgent'},
+                                   owned=lambda *a, **k: None, history=template.parent / 'history')
+    assert (original / launcher.CONFIG).read_bytes() == original_config
 
 
 def test_snapshot_interruption_never_activates_partial_destination(launcher, installed_source, monkeypatch):
