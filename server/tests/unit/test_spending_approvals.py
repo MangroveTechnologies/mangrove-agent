@@ -293,6 +293,7 @@ def test_only_signed_terminal_rejection_releases_pending_slot(approvals, monkeyp
 def test_agent_rpc_has_no_approval_or_rejection_capability(approvals):
     from src.custody.daemon import Broker
     broker = object.__new__(Broker)
+    broker.settings = {}
     broker.policy = approvals.policy
     for operation in ('approve', 'approve_spending_limit', 'sync', 'reject', 'approval-screen'):
         with pytest.raises(ValueError, match='not available'):

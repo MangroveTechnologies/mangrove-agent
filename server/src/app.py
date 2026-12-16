@@ -107,7 +107,7 @@ def create_app() -> FastAPI:
     mcp_app = mcp_server.streamable_http_app()
 
     @asynccontextmanager
-    async def lifespan(application: FastAPI):
+    async def running_lifespan(application: FastAPI):
         from src.services.guided_wallet_setup import start_background
         from src.services.scheduler_service import shutdown as scheduler_shutdown
         from src.services.scheduler_service import start as scheduler_start
@@ -140,6 +140,13 @@ def create_app() -> FastAPI:
                 await close_sessions()  # the reused MangroveAI MCP sessions
             finally:
                 scheduler_shutdown()  # wait=False so we don't block on in-flight ticks
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        from src.custody.agent_instance import exclusive
+        with exclusive():
+            async with running_lifespan(application):
+                yield
 
     application = FastAPI(
         title="Mangrove Agent",
