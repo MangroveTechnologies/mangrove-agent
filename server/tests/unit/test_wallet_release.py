@@ -72,8 +72,7 @@ def test_complete_release_is_accepted_without_execution(tmp_path):
 
 
 @pytest.mark.parametrize('rust_on_path', [True, False])
-@pytest.mark.parametrize('local_source', [False, True])
-def test_normal_archive_builds_exact_snapshot_and_includes_bundle(tmp_path, monkeypatch, rust_on_path, local_source):
+def test_normal_archive_builds_exact_snapshot_and_includes_bundle(tmp_path, monkeypatch, rust_on_path):
     release = load_release()
     monkeypatch.setattr(release.sys, 'platform', 'darwin')
     monkeypatch.setattr(release.os, 'geteuid', lambda: 501)
@@ -112,17 +111,12 @@ def test_normal_archive_builds_exact_snapshot_and_includes_bundle(tmp_path, monk
         return SimpleNamespace(stdout='mangrove-protected-release-v1\n')
     monkeypatch.setattr(release.subprocess, 'run', run)
     out = tmp_path / 'release.tar'
-    if local_source:
-        monkeypatch.setattr(release, 'capture_local_source', lambda root, archive: run(['fixture', 'archive', '--output', str(archive)]))
-    release.build_archive(tmp_path, 'a'*40, out, local_source=local_source)
+    release.build_archive(tmp_path, 'a'*40, out)
     with tarfile.open(out) as stream:
         names = stream.getnames()
         assert str(release.BUNDLE / release.BINARY) in names
         assert not any('node_modules' in name or '/target/' in name for name in names)
-    if not local_source:
-        assert next(call for call in calls if 'archive' in call)[-1] == 'a'*40
-    else:
-        assert not any(call[0] == '/usr/bin/git' for call in calls)
+    assert next(call for call in calls if 'archive' in call)[-1] == 'a'*40
     assert any('--locked' in call and 'installed-custody' in call for call in calls)
 
 
@@ -227,26 +221,3 @@ def test_demo_or_debug_binary_cannot_be_sealed(tmp_path, monkeypatch):
     monkeypatch.setattr(release.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout='demo'))
     with pytest.raises(ValueError, match='configuration'):
         release.seal_bundle(bundle)
-
-
-def test_local_capture_excludes_private_state_and_includes_new_code(tmp_path):
-    import shutil
-    import subprocess
-    release = load_release()
-    (tmp_path / 'scripts').mkdir()
-    shutil.copyfile(ROOT / 'scripts/wallet-local-update.py', tmp_path / 'scripts/wallet-local-update.py')
-    subprocess.run(['/usr/bin/git', 'init', str(tmp_path)], check=True, capture_output=True)
-    (tmp_path / '.gitignore').write_text('agent-data/\nlocal-config.json\n__pycache__/\n')
-    (tmp_path / 'agent-data').mkdir()
-    (tmp_path / 'agent-data/wallets.db').write_text('PRIVATE_SENTINEL')
-    (tmp_path / 'local-config.json').write_text('PRIVATE_SENTINEL')
-    (tmp_path / 'new.py').write_text('PUBLIC_NEW_CODE')
-    output = tmp_path.parent / (tmp_path.name + '.tar')
-    release.capture_local_source(tmp_path, output)
-    with tarfile.open(output) as stream:
-        assert stream.extractfile('new.py').read() == b'PUBLIC_NEW_CODE'
-        assert not any('agent-data' in name or 'local-config' in name for name in stream.getnames())
-    assert b'PRIVATE_SENTINEL' not in output.read_bytes()
-    (tmp_path / 'secret.key').write_text('PRIVATE_SENTINEL')
-    with pytest.raises(ValueError, match='Private'):
-        release.capture_local_source(tmp_path, tmp_path.parent / 'refused.tar')

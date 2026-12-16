@@ -45,12 +45,7 @@ def call(operation: str, arguments: dict):
             connection.connect(str(path))
             if peer_uid(connection) != expected_uid:
                 raise ValueError
-            from src.custody.agent_scope import client_scope
-            request = {"operation": operation, "arguments": arguments}
-            identity = client_scope()
-            if identity is not None:
-                request['agent_scope'] = identity
-            send(connection, request)
+            send(connection, {"operation": operation, "arguments": arguments})
             result = receive(connection, timeout_seconds=timeout)
     except (OSError, ValueError, TypeError):
         raise SigningError("The isolated custody service is unavailable or its OS identity could not be verified.") from None

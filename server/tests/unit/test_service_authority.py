@@ -17,7 +17,6 @@ from tests.unit.test_spending_approvals import approvals  # noqa: F401
 def test_agent_channel_cannot_request_authority_correction(operation):
     from src.custody.daemon import Broker
     broker = Broker.__new__(Broker)
-    broker.settings = {}
     with pytest.raises(ValueError, match='not available to the agent'):
         broker.dispatch({'operation': operation, 'arguments': {}})
 
