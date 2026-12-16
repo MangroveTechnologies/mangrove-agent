@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DesktopAPI } from "./api";
-import { currentCredit, type Snapshot } from "./model";
+import { hasCurrentAccounting, type Snapshot } from "./model";
 import type { Management, ManageRequest } from "./manage";
 import { decimal } from "./setup";
 
@@ -264,7 +264,7 @@ export function ChannelSelection({
     setNote("");
   }, [s.selectedWallet, s.selectionToken]);
   const eligible =
-    currentCredit(s) === null || disconnected
+    !hasCurrentAccounting(s) || disconnected
       ? []
       : s.channels.filter((c) => c.eligible && !c.selected);
   async function select() {

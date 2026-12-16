@@ -70,8 +70,8 @@ class HumanBroker:
                            guided_balance=guide.balance, guided_plan=guide.plan, guided_budget_plan=guide.budget_plan,
                            guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
         if request['operation'] == 'wallet_launch_check':
-            from src.custody.wallet_selection import require_ready
-            return require_ready(self.broker.policy, **request['arguments'])
+            from src.custody.wallet_selection import require_launch_context
+            return require_launch_context(self.broker.policy, **request['arguments'])
         method = methods.get(request['operation']) if isinstance(request['operation'], str) else None
         if method is None:
             raise ValueError('Operation is not available to the human channel')

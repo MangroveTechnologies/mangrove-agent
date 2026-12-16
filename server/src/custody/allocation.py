@@ -15,6 +15,7 @@ import time
 from src.custody.policy import canonical, digest, integer
 
 DOMAIN = 'Mangrove custody accounting v1\n'
+RECOVERY_DOMAIN = 'Mangrove custody recovery v2\n'
 
 
 def initialize(db):
@@ -102,8 +103,18 @@ class Allocation:
         return selected(self.policy, wallet, chain)
 
     def usage(self, wallet=None, chain=None):
-        from src.custody.allocation_scope import budget_usage
-        return budget_usage(self.policy, 'x402', self.scope(wallet, chain))
+        from src.custody.allocation_scope import budget_usage, channel_owner
+        target = self.scope(wallet, chain)
+        result = budget_usage(self.policy, 'x402', target)
+        # Restoring a key does not erase service-earned charges. Retain a
+        # per-channel billing floor without fabricating a locally signed slot
+        # or double counting a voucher that already covers those same charges.
+        for channel, charged in self.db.execute('SELECT channel_id,charged FROM allowance_charge_watermarks'):
+            if target is None or channel_owner(self.db, channel) != target:
+                continue
+            slot = self.policy._slot('batch-voucher:' + channel).get('x402', (0, 0))[1]
+            result += max(0, int(charged) - slot)
+        return result
 
     def total(self, wallet=None, chain=None):
         settings = self.policy.settings
@@ -230,7 +241,8 @@ class Allocation:
         row = self.db.execute('SELECT body FROM allowance_accounting WHERE id=1').fetchone()
         body = json.loads(row[0]) if row and row[0] else None
         if (not body or body['wallet_address'] != wallet.lower() or body['network'] != f'eip155:{chain}'
-                or (fresh and body['expires_at'] <= int(time.time()))):
+                or (fresh and (body['expires_at'] <= int(time.time())
+                               or any(c.get('state') == 'unavailable' for c in body['channels'])))):
             raise ValueError('Verified server accounting is required before allocating allowance')
 
     def before_sign(self, operation, args):
@@ -273,7 +285,7 @@ class Allocation:
         self.db.execute('INSERT INTO allowance_deposits VALUES(?,?,?,?,?,?) ON CONFLICT(replay_key) DO UPDATE SET state=excluded.state',
                         (key, channel, identifier, str(args['message']['value']), canonical(args), 'cancelled'))
 
-    def challenge(self, wallet=None, chain=None, origin=None):
+    def challenge(self, wallet=None, chain=None, origin=None, *, force=False):
         row = self.db.execute('SELECT challenge,challenge_at,body FROM allowance_accounting WHERE id=1').fetchone()
         now = int(time.time())
         if row and row[0] and row[1] > now - 60:
@@ -283,7 +295,7 @@ class Allocation:
             same_scope = ((wallet is None or body['wallet_address'] == wallet.lower())
                           and (chain is None or body['network'] == f'eip155:{chain}')
                           and (origin is None or body['service_origin'] == origin))
-            if same_scope and body['expires_at'] > now + 10:
+            if not force and same_scope and body['expires_at'] > now + 10:
                 return None
         value = secrets.token_hex(32)
         self.db.execute('INSERT INTO allowance_accounting(id,challenge,challenge_at) VALUES(1,?,?) '
@@ -303,7 +315,9 @@ class Allocation:
         body = receipt['body']
         if not isinstance(body, dict) or set(body) != {'version', 'service_origin', 'wallet_address', 'network', 'receiver', 'asset', 'escrow', 'challenge', 'issued_at', 'expires_at', 'channels'}:
             raise ValueError('Invalid accounting fields')
-        SpendingApprovals(self.policy)._receipt_key().verify(bytes.fromhex(receipt['signature']), (DOMAIN + canonical(body)).encode('ascii'))
+        version = body.get('version')
+        domain = RECOVERY_DOMAIN if type(version) is int and version == 2 else DOMAIN
+        SpendingApprovals(self.policy)._receipt_key().verify(bytes.fromhex(receipt['signature']), (domain + canonical(body)).encode('ascii'))
         challenge = self.db.execute('SELECT challenge,challenge_at FROM allowance_accounting WHERE id=1').fetchone()
         now = int(time.time())
         if (not challenge or not challenge[0] or body['challenge'] != challenge[0] or challenge[1] < now - 60
@@ -312,7 +326,7 @@ class Allocation:
                 or body['issued_at'] < challenge[1] - 5):
             raise ValueError('Accounting challenge expired or changed')
         service = terms(self.policy)
-        if (type(body['version']) is not int or body['version'] != 1 or body['service_origin'] != origin or body['wallet_address'] != wallet.lower()
+        if (type(body['version']) is not int or body['version'] not in {1, 2} or body['service_origin'] != origin or body['wallet_address'] != wallet.lower()
                 or body['network'] != f'eip155:{chain}' or body['receiver'].lower() != service['pay_to'].lower()
                 or body['asset'].lower() != TOKENS[f'eip155:{chain}'].lower()
                 or body['escrow'].lower() != BATCH_SETTLEMENT_ADDRESS.lower()
@@ -321,7 +335,7 @@ class Allocation:
         seen = set()
         for channel in body['channels']:
             key = channel.get('channelId', '').lower()
-            if not re.fullmatch(r'0x[0-9a-f]{64}', key) or key in seen or channel.get('state') == 'unavailable':
+            if not re.fullmatch(r'0x[0-9a-f]{64}', key) or key in seen or (channel.get('state') == 'unavailable' and version != 2):
                 raise ValueError('Invalid or partial accounting channels')
             from x402.mechanisms.evm.batch_settlement.types import ChannelConfig
             from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
@@ -342,11 +356,24 @@ class Allocation:
             # Signed accounting describes provisional credit; only independent
             # finalized chain evidence can confirm an allowance deposit.
             seen.add(key)
-            for name in ('chargedCumulativeAmount', 'reservedAmount', 'balance', 'totalClaimed'):
+            unavailable = channel.get('state') == 'unavailable'
+            if unavailable and (channel.get('canAuthorize') is not False or 'balance' in channel or 'totalClaimed' in channel):
+                raise ValueError('Unavailable accounting channel cannot claim verified balances')
+            names = ('chargedCumulativeAmount', 'reservedAmount') if unavailable else ('chargedCumulativeAmount', 'reservedAmount', 'balance', 'totalClaimed')
+            if version == 2:
+                names += ('signedMaxClaimable',)
+            for name in names:
                 value = channel.get(name)
                 if not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]*', value) or len(value) > 39:
                     raise ValueError('Invalid accounting amount')
             charged = int(channel['chargedCumulativeAmount'])
+            if version == 2 and int(channel['signedMaxClaimable']) < charged + int(channel['reservedAmount']):
+                raise ValueError('Recovery signing ceiling is below outstanding obligations')
+            if unavailable:
+                old = self.db.execute('SELECT charged FROM allowance_charge_watermarks WHERE channel_id=?', (key,)).fetchone()
+                if old and charged < int(old[0]):
+                    raise ValueError('Accounting charge watermark moved backwards')
+                continue
             fee, tools = charge_parts(channel)
             old_fee = self.db.execute('SELECT charged FROM allowance_funding_watermarks WHERE channel_id=?', (key,)).fetchone()
             old_total = self.db.execute('SELECT charged FROM allowance_charge_watermarks WHERE channel_id=?', (key,)).fetchone()
@@ -372,9 +399,13 @@ class Allocation:
             # observation*. A future new deposit cannot erase an old external
             # allocation merely by increasing known_funded.
             known = known_funded.get(identifier, 0)
-            unexplained = max(0, max(int(channel['balance']), int(channel['chargedCumulativeAmount'])) - known)
+            unexplained = max(0, max(int(channel.get('balance', '0')), int(channel['chargedCumulativeAmount']), int(channel.get('signedMaxClaimable', '0'))) - known)
             observed = max(unexplained, int(old[0]) if old else 0)
             self.db.execute('INSERT INTO allowance_observed_channels VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET amount=excluded.amount', (identifier, str(observed)))
+            if channel.get('state') == 'unavailable':
+                self.db.execute('INSERT INTO allowance_charge_watermarks VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET charged=excluded.charged',
+                                (identifier, channel['chargedCumulativeAmount']))
+                continue
             self.db.execute('INSERT INTO allowance_funding_watermarks VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET charged=excluded.charged',
                             (identifier, str(charge_parts(channel)[0])))
             self.db.execute('INSERT INTO allowance_charge_watermarks VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET charged=excluded.charged',
@@ -487,8 +518,9 @@ class Allocation:
         accounting_state = ('not_checked' if not body else 'wallet_mismatch'
                             if target != (body['wallet_address'], int(body['network'].split(':')[1]))
                             else 'current' if fresh else 'stale')
-        actual = sum(int(item['chargedCumulativeAmount']) for item in body['channels']) if fresh else None
-        reserved = sum(int(item['reservedAmount']) for item in body['channels']) if fresh else None
+        complete = fresh and all(item.get('state') != 'unavailable' for item in body['channels'])
+        actual = sum(int(item['chargedCumulativeAmount']) for item in body['channels']) if complete else None
+        reserved = sum(int(item['reservedAmount']) for item in body['channels']) if complete else None
         # Initial deposit vouchers can authorize zero before a channel exists.
         # Keep their signing history, but require channel accounting only for
         # positive high-water exposure or a confirmed deposit.
@@ -513,6 +545,8 @@ class Allocation:
         if fresh:
             returns = dict(self.db.execute('SELECT channel_id,returned FROM allowance_channel_returns'))
             for item in body['channels']:
+                if item.get('state') == 'unavailable':
+                    continue
                 channel = item['channelId'].lower()
                 deposits = self.db.execute("SELECT amount FROM allowance_deposits WHERE channel_id=? AND state='confirmed'", (channel,)).fetchall()
                 funded = sum(int(value) for value, in deposits) - int(returns.get(channel, 0)) + external_funding.get(channel, 0)

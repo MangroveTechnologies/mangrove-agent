@@ -18,11 +18,14 @@ import {
 } from "lucide-react";
 import { connect, type DesktopAPI } from "./api";
 import { WalletManager } from "./WalletManager";
+import { WalletRecovery } from "./WalletRecovery";
 import { SetupWizard } from "./SetupWizard";
 import mangroveLogo from "./assets/mangrove-logo.png";
 import { useDesktop } from "./useDesktop";
 import {
   currentCredit,
+  hasCurrentAccounting,
+  canLaunchClaude,
   money,
   readiness,
   scenarioLabels,
@@ -88,6 +91,13 @@ export function App({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+  const onboardedProfile = useRef<number | null>(null);
+  useEffect(() => {
+    if (s?.chainId && onboardedProfile.current !== s.chainId) {
+      onboardedProfile.current = s.chainId;
+      if (!s.wallets.length) setPage("wallets");
+    }
+  }, [s]);
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!dialog) return;
@@ -135,13 +145,8 @@ export function App({
   const launchFlight = useRef(false);
   const canLaunch = !!(
     api?.openClaude &&
-    s?.selectedWallet &&
-    s.chainId &&
-    s.selectionToken &&
-    s.wallets.find((w) => w.address === s.selectedWallet)?.backupConfirmed &&
-    s.selectionState === "ready" &&
-    s.blockingReasons.length === 0 &&
-    d?.level === "ok" &&
+    s &&
+    canLaunchClaude(s, now) &&
     !error &&
     !selecting &&
     !refreshing &&
@@ -231,10 +236,12 @@ export function App({
             <Amount value={remainingBudget} />
           </div>
           <small>
-            {accountingLabel ??
-              (d?.level === "ok" && !error
-                ? "Approved limit minus charges · includes escrow"
-                : "Payments blocked · approved limit minus charges")}
+            {s.recovery?.permissionRequired && s.limits.total === "0"
+              ? "Not approved on this installation"
+              : (accountingLabel ??
+                (d?.level === "ok" && !error
+                  ? "Approved limit minus charges · includes escrow"
+                  : "Payments blocked · approved limit minus charges"))}
           </small>
         </section>
       </div>
@@ -348,7 +355,7 @@ export function App({
           title={
             canLaunch
               ? "Open Claude in the restricted Terminal"
-              : "Requires a ready wallet with verified tool funds and spending permission"
+              : "Requires a backed-up wallet, active allowance and verified usable escrow, including eligible finalizing deposits."
           }
         >
           <Terminal size={18} />
@@ -390,6 +397,13 @@ export function App({
         <header className="page-heading">
           <div>
             <p className="eyebrow">WALLET WORKSPACE</p>
+            <p aria-label="Wallet network">
+              {s?.chainId === 8453
+                ? "Base Mainnet · Real USDC"
+                : s?.chainId === 84532
+                  ? "Base Sepolia · Test USDC"
+                  : "Network not verified"}
+            </p>
             <h1>
               {
                 {
@@ -435,6 +449,17 @@ export function App({
               <>
                 {status}
                 {metrics()}
+                {s.recovery?.permissionRequired && (
+                  <WalletRecovery
+                    snapshot={s}
+                    busy={busy}
+                    disconnected={!!error}
+                    now={now}
+                    onRefresh={refresh}
+                    onSetup={() => navigate("setup")}
+                    onEscrow={() => navigate("escrow")}
+                  />
+                )}
                 <section className="panel">
                   <div className="section-heading">
                     <h2>How your limit is used</h2>
@@ -499,11 +524,34 @@ export function App({
                   now={now}
                   disconnected={!!error}
                   onDone={() => navigate("overview")}
+                  onRefresh={refresh}
+                  refreshing={refreshing}
                 />
               </>
             )}
             {page === "escrow" && (
               <>
+                {s.planState &&
+                  !["draft", "ready", "cancelled"].includes(s.planState) && (
+                    <section className="panel">
+                      <h2>
+                        {s.planState === "funding_finalizing"
+                          ? "Deposit finalizing"
+                          : s.planState === "needs_review"
+                            ? "Deposit setup needs review"
+                            : "Deposit setup in progress"}
+                      </h2>
+                      <p>
+                        {s.planState === "funding_finalizing"
+                          ? "The deposit is included on-chain. Usable credit still requires current verification."
+                          : "A saved funding request is not yet confirmed escrow credit. Preserve the original request; do not deposit again."}
+                      </p>
+                      <button onClick={() => navigate("setup")}>
+                        View original deposit
+                      </button>
+                    </section>
+                  )}
+
                 {status}
                 <section className="panel">
                   <h2>Your channels</h2>
@@ -528,7 +576,7 @@ export function App({
                               "Available credit",
                               <Amount
                                 value={
-                                  currentCredit(s, now) === null || error
+                                  !hasCurrentAccounting(s, now) || error
                                     ? null
                                     : c.available
                                 }
@@ -537,7 +585,7 @@ export function App({
                             [
                               "Eligible for selection",
                               c.eligible &&
-                              currentCredit(s, now) !== null &&
+                              hasCurrentAccounting(s, now) &&
                               !error
                                 ? "Verified eligible"
                                 : "Not currently verified as eligible",
@@ -585,14 +633,25 @@ export function App({
               </>
             )}
             {page === "wallets" && api && (
-              <WalletManager
-                api={api}
-                snapshot={s}
-                externalBusy={busy}
-                onSelect={selectWallet}
-                onReload={reloadStatus}
-                onSetup={() => navigate("setup")}
-              />
+              <>
+                <WalletManager
+                  api={api}
+                  snapshot={s}
+                  externalBusy={busy}
+                  onSelect={selectWallet}
+                  onReload={reloadStatus}
+                  onSetup={() => navigate("setup")}
+                />
+                <WalletRecovery
+                  snapshot={s}
+                  busy={busy}
+                  disconnected={!!error}
+                  now={now}
+                  onRefresh={refresh}
+                  onSetup={() => navigate("setup")}
+                  onEscrow={() => navigate("escrow")}
+                />
+              </>
             )}
             {page === "history" && api && (
               <ManagementPanel

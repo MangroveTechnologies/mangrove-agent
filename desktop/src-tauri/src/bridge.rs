@@ -1,4 +1,4 @@
-//! No caller-controlled paths, operations, command lines, secrets or raw RPC.
+//! Fixed local custody commands; private inputs use a dedicated human-only pipe.
 use serde_json::Value;
 use std::sync::Mutex;
 static BUSY: Mutex<()> = Mutex::new(());
@@ -55,8 +55,6 @@ impl WalletInput {
         )
     }
 }
-#[cfg(target_os = "macos")]
-static PRIVATE_DIALOG: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(
@@ -113,7 +111,17 @@ pub enum ManageInput {
     },
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "operation", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum PrivateInput {
+    Create { chain_id: u64 },
+    Import { chain_id: u64, secret: String },
+    Backup { chain_id: u64, address: String },
+    Confirm { chain_id: u64, address: String },
+}
+
 pub enum Action {
+    Private(PrivateInput),
     Manage(ManageInput),
     Snapshot,
     Refresh,
@@ -124,12 +132,12 @@ pub enum Action {
 impl Action {
     fn argument(&self) -> &'static str {
         match self {
+            Self::Private(_) => "native-wallet",
             Self::Manage(_) => "manage",
             Self::Snapshot => "snapshot",
             Self::Refresh => "refresh",
             Self::Open => "open-approvals",
             Self::Setup(_) => "setup",
-            Self::Wallet(input) if input.private() => "private-wallet",
             Self::Wallet(_) => "wallet",
         }
     }
@@ -143,6 +151,9 @@ pub fn request(action: Action) -> Result<Value, String> {
         target_os = "macos"
     )) {
         return Err("Live custody is disabled in this local preview.".into());
+    }
+    if matches!(&action, Action::Wallet(input) if input.private()) {
+        return Err(REFUSED.to_string());
     }
     let _lock = BUSY
         .try_lock()
@@ -206,6 +217,7 @@ fn protected(action: Action) -> Result<Value, ()> {
     root_owned(launcher)?;
     root_owned(config)?;
     let payload = match &action {
+        Action::Private(input) => serde_json::to_vec(input).map_err(|_| ())?,
         Action::Manage(input) => serde_json::to_vec(input).map_err(|_| ())?,
         Action::Setup(input) => serde_json::to_vec(input).map_err(|_| ())?,
         Action::Wallet(input) => serde_json::to_vec(input).map_err(|_| ())?,
@@ -214,29 +226,8 @@ fn protected(action: Action) -> Result<Value, ()> {
     if payload.len() > 4096 {
         return Err(());
     }
-    let is_private = matches!(&action, Action::Wallet(input) if input.private());
-    let is_status = matches!(&action, Action::Wallet(WalletInput::Status {}));
-    let mut private_guard = if is_private || is_status {
-        Some(PRIVATE_DIALOG.lock().map_err(|_| ())?)
-    } else {
-        None
-    };
-    if let Some(slot) = private_guard.as_mut() {
-        if let Some(child) = slot.as_mut() {
-            match child.try_wait().map_err(|_| ())? {
-                None => return Ok(serde_json::json!({"state": "running"})),
-                Some(status) => {
-                    **slot = None;
-                    if is_status {
-                        return Ok(
-                            serde_json::json!({"state": if status.success() {"closed"} else {"failed"}}),
-                        );
-                    }
-                }
-            }
-        } else if is_status {
-            return Ok(serde_json::json!({"state": "idle"}));
-        }
+    if matches!(&action, Action::Wallet(WalletInput::Status {})) {
+        return Ok(serde_json::json!({"state": "idle"}));
     }
     let mut child = Command::new(python)
         .args([
@@ -250,11 +241,7 @@ fn protected(action: Action) -> Result<Value, ()> {
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::piped())
-        .stdout(if is_private {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ())?;
@@ -264,10 +251,6 @@ fn protected(action: Action) -> Result<Value, ()> {
             let _ = child.wait();
             return Err(());
         }
-    }
-    if is_private {
-        **private_guard.as_mut().ok_or(())? = Some(child);
-        return Ok(serde_json::json!({"state": "requested"}));
     }
     let stdout = child.stdout.take().ok_or(())?;
     let reader = std::thread::spawn(move || {
@@ -408,6 +391,32 @@ mod management_tests {
             r#"{"operation":"decide","wallet":"w","chainId":84532,"token":"t","kind":"spending","id":"a"}"#,
         ] {
             assert!(serde_json::from_str::<ManageInput>(invalid).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+    #[test]
+    fn private_protocol_is_closed_and_disabled_in_preview() {
+        for payload in [
+            r#"{"operation":"import","chainId":8453,"secret":"synthetic"}"#,
+            r#"{"operation":"backup","chainId":8453,"address":"a"}"#,
+            r#"{"operation":"create","chainId":8453}"#,
+            r#"{"operation":"confirm","chainId":8453,"address":"a"}"#,
+        ] {
+            let input: PrivateInput = serde_json::from_str(payload).unwrap();
+            let action = Action::Private(input);
+            assert_eq!(action.argument(), "native-wallet");
+            assert!(request(action).unwrap_err().contains("disabled"));
+        }
+        for payload in [
+            r#"{"operation":"create","chainId":8453,"secret":"synthetic"}"#,
+            r#"{"operation":"import","chainId":8453,"secret":"synthetic","path":"/tmp/x"}"#,
+            r#"{"operation":"sign","chainId":8453}"#,
+        ] {
+            assert!(serde_json::from_str::<PrivateInput>(payload).is_err());
         }
     }
 }

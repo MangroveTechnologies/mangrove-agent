@@ -126,7 +126,9 @@ def ready_for_launch(controller):
     current = controller.guided_status.return_value
     current['wallet_selection']['state'] = 'ready'
     current['financial_summary'] = dict(accounting_state='current',accounting_expires_at=4102444800,
-                                       selected_channel_credit_micro_usd=1000000,blocking_reasons=[])
+                                       selected_channel_credit_micro_usd=1000000,blocking_reasons=[],
+        wallet_address=WALLET, chain_id=84532, approved_lifetime_micro_usd=5000000, remaining_permission_micro_usd=5000000)
+    current['limits'] = {'max_payment_micro_usd': 1000000}
     return current
 
 
@@ -143,20 +145,27 @@ def test_claude_uses_existing_checked_restricted_terminal_launcher(controller):
 def test_claude_refuses_ineligible_financial_status(controller, change):
     current = ready_for_launch(controller)
     current['financial_summary'].update(change)
-    with pytest.raises(ValueError, match='eligible'):
+    from src.custody.launch_eligibility import require_financial_ready
+    controller.open_claude.side_effect = lambda *_: require_financial_ready(current)
+    with pytest.raises(ValueError):
         dispatch(controller, request(operation='claude'))
-    controller.open_claude.assert_not_called()
+    controller.open_claude.assert_called_once_with(TOKEN, WALLET)
+    controller.approve_escrow_request.assert_not_called()
+    controller.guided_approve.assert_not_called()
 
 
 def test_claude_refuses_stale_wallet_context_and_missing_acknowledgement(controller):
     current = ready_for_launch(controller)
     current['wallet_selection']['state'] = 'waiting_for_agent'
+    from src.custody.launch_eligibility import require_financial_ready
+    controller.open_claude.side_effect = lambda *_: require_financial_ready(current)
     with pytest.raises(ValueError):
         dispatch(controller, request(operation='claude'))
+    controller.open_claude.assert_called_once_with(TOKEN, WALLET)
     current['wallet_selection']['state'] = 'ready'
     with pytest.raises(ValueError):
         dispatch(controller, {**request(operation='claude'),'token':'stale'})
-    controller.open_claude.assert_not_called()
+    controller.open_claude.assert_called_once_with(TOKEN, WALLET)
 
 
 def test_history_cursor_and_scope_reach_storage(controller):

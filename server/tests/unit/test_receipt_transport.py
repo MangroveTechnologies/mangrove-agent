@@ -151,11 +151,12 @@ def test_invalid_destination_never_starts_helper(monkeypatch, url):
     launch.assert_not_called()
 
 
-def test_accounting_get_reads_large_receipt_without_environment_auth(monkeypatch):
+@pytest.mark.parametrize('suffix', ['', '&recovery=1'])
+def test_accounting_get_reads_large_receipt_without_environment_auth(monkeypatch, suffix):
     monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
     monkeypatch.setenv('ALL_PROXY', 'http://127.0.0.1:1')
     with responder() as (origin, calls):
-        path = '/api/v1/x402/channel-status?challenge=' + 'a' * 64
+        path = '/api/v1/x402/channel-status?challenge=' + 'a' * 64 + suffix
         response = transport.get_accounting(origin + path, 'c3ludGhldGlj', 3)
         assert response.status_code == 200
         assert len(response.json()['accounting_receipt']['padding']) == 20000
@@ -249,3 +250,13 @@ assert not any(name.startswith(('src.config','src.services','src.shared.crypto')
     assert result.stderr == b''
     assert json.loads(result.stdout) == {'error': 'response_refused'}
     assert b'never-echo-this' not in result.stdout
+
+
+@pytest.mark.parametrize('suffix', ['&recovery=0', '&recovery=2', '&recovery=1&recovery=1',
+    '&recovery=1&extra=1', '&recovery=%31', '&recovery=1#fragment'])
+def test_recovery_query_remains_exact(monkeypatch, suffix):
+    launch = Mock(side_effect=AssertionError('Invalid request must not launch'))
+    monkeypatch.setattr(transport.subprocess, 'Popen', launch)
+    with pytest.raises(ValueError):
+        transport.get_accounting('http://127.0.0.1/api/v1/x402/channel-status?challenge=' + 'a'*64 + suffix, 'abc', 3)
+    launch.assert_not_called()

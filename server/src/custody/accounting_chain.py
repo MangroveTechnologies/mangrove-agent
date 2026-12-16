@@ -25,6 +25,36 @@ class PublicChain:
     def __call__(self, method, params):
         if method not in {'eth_chainId', 'eth_getBlockByNumber', 'eth_call', 'eth_getTransactionReceipt'}:
             raise ValueError('Only public chain reads are available')
+        # Only retry an explicit replica propagation error for an immutable
+        # block. Never change the evidence block or retry arbitrary failures.
+        for attempt in range(3):
+            body = self._request(method, params)
+            if 'error' not in body:
+                break
+            if attempt == 2 or not self._block_unavailable(body, method, params):
+                raise ValueError('Chain read did not return a verified result')
+            delay = (1.0, 2.0)[attempt]
+            if self.deadline - time.monotonic() <= delay:
+                raise ValueError('Chain read deadline exceeded')
+            time.sleep(delay)
+        result = body['result']
+        if method == 'eth_getTransactionReceipt' and isinstance(result, dict) and re.fullmatch(r'0x[0-9a-fA-F]+', result.get('blockNumber', '')):
+            self.receipt_block = int(result['blockNumber'], 16)
+        return result
+
+    @staticmethod
+    def _block_unavailable(body, method, params):
+        error = body.get('error')
+        if (method != 'eth_call' or len(params) != 2 or not isinstance(params[1], str)
+                or not re.fullmatch(r'0x[0-9a-fA-F]+', params[1])
+                or not isinstance(error, dict) or type(error.get('code')) is not int
+                or error['code'] != -32001 or not isinstance(error.get('message'), str)
+                or len(error['message']) > 128):
+            return False
+        match = re.fullmatch(r'block not found(?:: (0x[0-9a-f]+))?', error['message'].strip().casefold())
+        return match is not None and (match[1] is None or int(match[1], 16) == int(params[1], 16))
+
+    def _request(self, method, params):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ValueError('Chain read deadline exceeded')
@@ -32,12 +62,13 @@ class PublicChain:
                                                timeout_seconds=min(remaining, 4))
         response.raise_for_status()
         body = response.json()
-        if not isinstance(body, dict) or body.get('jsonrpc') != '2.0' or body.get('id') != 1 or 'error' in body or 'result' not in body:
+        if (not isinstance(body, dict) or body.get('jsonrpc') != '2.0'
+                or type(body.get('id')) is not int or body['id'] != 1
+                or ('error' in body) == ('result' in body)):
             raise ValueError('Chain read did not return a verified result')
-        result = body['result']
-        if method == 'eth_getTransactionReceipt' and isinstance(result, dict) and re.fullmatch(r'0x[0-9a-fA-F]+', result.get('blockNumber', '')):
-            self.receipt_block = int(result['blockNumber'], 16)
-        return result
+        if time.monotonic() >= self.deadline:
+            raise ValueError('Chain read deadline exceeded')
+        return body
 
     def close(self):
         pass  # Each bounded transport child closes and reaps its own connection.

@@ -100,12 +100,13 @@ def _endpoint(path):
     return str(url)
 
 
-def request(method, path, *, headers=None, params=None):
+def request(method, path, *, headers=None, params=None, json_body=None):
     """Bounded request; no redirects, environment credentials or response logging."""
     url = str(httpx.URL(_endpoint(path)).copy_merge_params(params or {}))
     identity = {SIWX_HEADER: build_siwx_header(url)}
     with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
-        with client.stream(method, url, headers={**identity, **(headers or {})}) as response:
+        with client.stream(method, url, headers={**identity, **(headers or {})},
+                           **({'json': json_body} if json_body is not None else {})) as response:
             data = bytearray()
             deadline = time.monotonic() + 15
             for chunk in response.iter_bytes():
@@ -216,14 +217,19 @@ def status(*, accounting=False):
     wallet, network = _identity()
     from src.custody import client
     challenge = None
+    recovery = False
     if accounting and client.configured():
         protected = client.call('guided_setup_status', {})
         if (protected.get('selected_wallet', '').lower() != wallet.lower()
                 or f"eip155:{protected.get('chain_id')}" != network):
             raise ChannelUnavailable('Wallet changed before payment accounting verification.')
         challenge = protected.get('accounting_challenge')
+        recovery = protected.get('recovery_receipt_version') == 2
     if challenge:
-        code, body = request('GET', 'channel-status', params={'challenge': challenge})
+        params = {'challenge': challenge}
+        if recovery:
+            params['recovery'] = '1'
+        code, body = request('GET', 'channel-status', params=params)
     else:
         code, body = request('GET', 'channel-status')
     if code != 200 or body.get('network') != network or body.get('escrow', '').lower() != BATCH_SETTLEMENT_ADDRESS.lower():
@@ -231,13 +237,17 @@ def status(*, accounting=False):
     channels = body.get('channels')
     if not isinstance(channels, list) or len(channels) > 100:
         raise ChannelUnavailable('Invalid channel inventory.')
+    verified_channels = {}
     if challenge:
-        receipt = body.get('accounting_receipt')
+        receipt = body.get('recovery_receipt' if recovery else 'accounting_receipt')
         if not isinstance(receipt, dict):
             raise ChannelUnavailable('Fresh signed payment accounting is unavailable.')
         # Custody validates identity, challenge, expiry, signature and holds.
         # No local balance or cached UI state can replace this verification.
         client.call('guided_accounting_report', {'receipt': receipt})
+        if recovery and receipt.get('body', {}).get('version') == 2:
+            verified_channels = {item['channelId'].lower(): item
+                                 for item in receipt['body']['channels']}
     for item in channels:
         config = item['channelConfig']
         chain_id = int(network.split(':')[1])
@@ -249,7 +259,13 @@ def status(*, accounting=False):
                 or config['token'].lower() != body['asset'].lower()):
             raise ChannelUnavailable('Channel inventory identity mismatch.')
         if item.get('state') in {'ready', 'withdrawing'}:
-            ClientChannelStorage().reconcile(network, config, {**item, 'network': network})
+            snapshot = {**item, 'network': network}
+            verified = verified_channels.get(key.lower())
+            if verified and verified.get('state') != 'unavailable':
+                # Only custody-accepted signed evidence can seed a missing
+                # client's issued ceiling. No signature is recreated here.
+                snapshot['recoveredSignedMaxClaimable'] = verified['signedMaxClaimable']
+            ClientChannelStorage().reconcile(network, config, snapshot)
     with spend_service._budget_transaction() as conn:
         pending = conn.execute("SELECT d.id,d.state,d.channel_id,c.config_json,c.network FROM x402_batch_deposits d "
                                "JOIN x402_batch_channels c ON c.channel_id=d.channel_id WHERE d.state NOT IN ('confirmed','expired','cancelled')").fetchall()
@@ -367,7 +383,7 @@ def deposit_approval_status(identifier):
     return {'depositId': identifier, 'state': reviewed['state'], 'signing_started': reviewed.get('signing_started')}
 
 
-def reconcile_cancelled_deposits():
+def reconcile_cancelled_deposits(*, channel_id=None):
     """Retire only exact unsigned requests tombstoned by authenticated custody.
 
     Custody rejects cancellation after approval/signing and blocks the old terms
@@ -378,7 +394,9 @@ def reconcile_cancelled_deposits():
     if not client.configured() or runtime.active():
         return
     with spend_service._budget_transaction() as conn:
-        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' AND payload IS NULL LIMIT 100").fetchall()
+        rows = conn.execute("SELECT id,request FROM x402_batch_deposits WHERE state='approval_required' "
+                            "AND payload IS NULL AND (? IS NULL OR channel_id=?) LIMIT 100",
+                            (channel_id, channel_id)).fetchall()
     for row in rows:
         try:
             reviewed = client.call('escrow_review_status', {'identifier': row['id']})
@@ -392,6 +410,41 @@ def reconcile_cancelled_deposits():
             conn.execute("UPDATE x402_batch_deposits SET state='cancelled',updated_at=? "
                          "WHERE id=? AND request=? AND state='approval_required' AND payload IS NULL",
                          (spend_service._now(), row['id'], row['request']))
+
+
+def recover_prepared_deposit(*, wallet, network, channel_id, amount_micro_usdc, funding_mode):
+    """Recover an exact deposit after synchronizing protected cancellation.
+
+    Never infer cancellation from a client clock or missing signature. Custody
+    must tombstone unused terms; approved/uncertain expiry retains its identity.
+    """
+    if channel_id is None:  # Older plans have no explicit channel binding.
+        return None
+    key = bytes32(channel_id)
+    reconcile_cancelled_deposits(channel_id=key)
+    from src.shared.db.sqlite import get_connection
+    rows = get_connection().execute(
+        "SELECT id,state,request FROM x402_batch_deposits WHERE channel_id=? "
+        "AND state NOT IN ('confirmed','expired','cancelled')", (key,)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ChannelUnavailable('Conflicting retained deposits require review.')
+    row = rows[0]
+    saved = payment_operations.unseal(row['request'])
+    approval = saved['approval']
+    args = approval['arguments']
+    actual_channel = compute_channel_id(ChannelConfig.from_dict(args['channel_config']), int(network.split(':')[1]))
+    if (args['wallet_address'].lower() != wallet.lower()
+            or args['domain']['chainId'] != int(network.split(':')[1])
+            or actual_channel.lower() != key
+            or args['message']['value'] != amount_micro_usdc
+            or saved.get('fundingMode') != funding_mode):
+        raise ChannelUnavailable('Retained deposit differs from the saved setup; no replacement was prepared.')
+    from src.custody import client
+    # Exact redelivery is idempotent, including an expired existing review.
+    reviewed = client.call('propose_escrow_review', {'identifier': row['id'], 'request': approval})
+    return {'depositId': row['id'], 'state': row['state'], 'approval_delivery': reviewed['state']}
 
 
 def prepare_deposit(*, top_up=False, amount_usdc=None, funding_mode=STANDALONE_FUNDING, channel_salt=None):

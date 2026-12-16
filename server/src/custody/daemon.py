@@ -61,7 +61,7 @@ class Broker:
             return ActionRequests(self.policy).propose_escrow(**arguments)
         if operation == 'escrow_review_status':
             from src.custody.action_requests import ActionRequests
-            return ActionRequests(self.policy).get_escrow(**arguments)
+            return ActionRequests(self.policy).reconcile_status(**arguments)
         if operation in {'guided_setup_status', 'guided_setup_report', 'guided_accounting_report'}:
             from src.custody.guided_setup import GuidedSetup
             guide = GuidedSetup(self.policy)
@@ -200,6 +200,10 @@ def _handle(connection, broker, agent_uid, dispatch_lock, slots):
                         and isinstance(request, dict) and request.get('operation') in {'guided_plan', 'guided_budget_plan'}):
                     response['plan_code'] = error.code
                     response['amounts'] = details(error.amounts)
+                from src.custody.launch_eligibility import LaunchRefused
+                if (isinstance(broker, HumanBroker) and isinstance(request, dict)
+                        and request.get('operation') == 'wallet_launch_check'):
+                    response['launch_code'] = error.code if isinstance(error, LaunchRefused) else 'LAUNCH_CHECK_UNAVAILABLE'
                 from src.custody.verification import VerificationRefused
                 if (isinstance(broker, HumanBroker) and isinstance(error, VerificationRefused)
                         and isinstance(request, dict) and str(request.get('operation', '')).startswith('verification_')):

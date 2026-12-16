@@ -15,6 +15,26 @@ from src.services import guided_wallet_setup as bridge
 ADDRESS = '0x' + '11' * 20
 
 
+@pytest.mark.parametrize('version', [None, 2])
+def test_accounting_sync_negotiates_recovery_without_mutating_payment_state(monkeypatch, version):
+    challenge = 'aa' * 32
+    snapshot = {'accounting_challenge': challenge, 'recovery_receipt_version': version}
+    receipt = {'body': {'version': version or 1}, 'signature': 'synthetic'}
+    transport = Mock()
+    transport.request.return_value = (200, {'recovery_receipt' if version == 2 else 'accounting_receipt': receipt})
+    call = Mock()
+    monkeypatch.setattr(bridge.client, 'call', call)
+    monkeypatch.setattr(bridge, '_ACCOUNTING_RETRY', {'challenge': None, 'attempts': 0, 'after': 0.0})
+    bridge._sync_accounting(snapshot, transport)
+    params = {'challenge': challenge}
+    if version == 2:
+        params['recovery'] = '1'
+    transport.request.assert_called_once_with('GET', 'channel-status', params=params)
+    call.assert_called_once_with('guided_accounting_report', {'receipt': receipt})
+    assert transport.method_calls == [
+        ('request', ('GET', 'channel-status'), {'params': params})]
+
+
 @pytest.fixture
 def guided(monkeypatch, tmp_path):
     snapshot = {'supported': True, 'selected_wallet': ADDRESS, 'chain_id': 84532,
@@ -331,7 +351,7 @@ def test_reapproved_renewal_must_keep_original_deposit(guided):
     result = bridge.progress()
     assert result['bridge_error'] == 'funding_prepare_unavailable'
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'PREPARATION_UNAVAILABLE'})
+        'error_code': 'PREPARATION_UNAVAILABLE', 'expected_state': snapshot['plan']['state']})
     assert snapshot['plan']['deposit_id'] == 'deposit-original'
     submit.assert_not_called()
 
@@ -371,21 +391,21 @@ def test_background_tick_keeps_original_setup_after_connection_failure(monkeypat
 
 
 def test_preparation_failure_reaches_custody_without_private_error(guided):
-    _, _, _, report, prepare, submit = guided
+    snapshot, _, _, report, prepare, submit = guided
     prepare.side_effect = ConnectionError('private URL and credentials')
     result = bridge.progress()
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'PREPARATION_UNAVAILABLE'})
+        'error_code': 'PREPARATION_UNAVAILABLE', 'expected_state': snapshot['plan']['state']})
     assert 'private URL' not in str(result)
     submit.assert_not_called()
 
 
 def test_readiness_failure_is_visible_and_cannot_prepare_or_submit(guided):
-    _, readiness, _, report, prepare, submit = guided
+    snapshot, readiness, _, report, prepare, submit = guided
     readiness['identity'] = 'configuration_mismatch'
     bridge.progress()
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'SETUP_POLICY_UNAVAILABLE'})
+        'error_code': 'SETUP_POLICY_UNAVAILABLE', 'expected_state': snapshot['plan']['state']})
     prepare.assert_not_called()
     submit.assert_not_called()
 
@@ -396,7 +416,7 @@ def test_submission_uncertainty_is_reported_under_original_plan(guided):
     submit.side_effect = TimeoutError('private transport details')
     bridge.progress()
     report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'SUBMISSION_UNCERTAIN'})
+        'error_code': 'SUBMISSION_UNCERTAIN', 'expected_state': snapshot['plan']['state']})
     assert snapshot['plan']['deposit_id'] == 'deposit-original'
     prepare.assert_not_called()
 
@@ -411,7 +431,7 @@ def test_cli_finish_later_never_drives_or_waits_for_payments(monkeypatch):
 
 
 def test_prepared_deposit_link_failure_is_distinct_and_preserves_identity(guided):
-    _, _, _, report, prepare, submit = guided
+    snapshot, _, _, report, prepare, submit = guided
     def call(method, payload):
         if payload.get('phase') == 'prepared':
             raise ValueError('private custody response')
@@ -420,7 +440,7 @@ def test_prepared_deposit_link_failure_is_distinct_and_preserves_identity(guided
     report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared',
                            'deposit_id': 'deposit-original'})
     report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-                           'error_code': 'DEPOSIT_REVIEW_UNAVAILABLE'})
+                           'error_code': 'DEPOSIT_REVIEW_UNAVAILABLE', 'expected_state': snapshot['plan']['state']})
     assert prepare.call_count == 1
     submit.assert_not_called()
     assert 'private custody response' not in str(result)
@@ -433,22 +453,22 @@ def test_prepared_deposit_link_failure_is_distinct_and_preserves_identity(guided
     (None, 'DEPOSIT_REVIEW_DELIVERY_REFUSED'),
 ])
 def test_failed_review_delivery_is_not_misreported_as_link_failure(guided, code, expected):
-    _, _, _, report, prepare, submit = guided
+    snapshot, _, _, report, prepare, submit = guided
     prepare.return_value.update(approval_delivery='pending_delivery', approval_delivery_error=code)
     bridge.progress()
-    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error', 'error_code': expected})
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error', 'error_code': expected, 'expected_state': snapshot['plan']['state']})
     submit.assert_not_called()
 
 
 def test_review_connection_failure_retains_original_request(guided):
-    _, _, _, report, _, submit = guided
+    snapshot, _, _, report, _, submit = guided
     def call(method, payload):
         if payload.get('phase') == 'prepared':
             raise bridge.SigningError('SYNTHETIC_PRIVATE_TRANSPORT_DETAILS')
     report.side_effect = call
     result = bridge.progress()
     report.assert_any_call('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'error',
-        'error_code': 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE'})
+        'error_code': 'DEPOSIT_REVIEW_CONNECTION_UNAVAILABLE', 'expected_state': snapshot['plan']['state']})
     assert 'SYNTHETIC_PRIVATE' not in str(result)
     submit.assert_not_called()
 
@@ -581,3 +601,52 @@ def test_watch_reschedules_after_completion_and_stops_at_shutdown(monkeypatch):
     scheduler.running = False
     bridge._selection_cycle(scheduler)
     scheduler.add_job.assert_not_called()
+
+
+def test_review_failure_acknowledges_current_policy_without_preparing_or_submitting(guided):
+    snapshot, _, _, report, prepare, submit = guided
+    snapshot['plan'].update(state='needs_review', error_code='DEPOSIT_REVIEW_STATE_CONFLICT')
+    snapshot['wallet_selection'] = {'token': 'current-token', 'state': 'sync_failed'}
+    bridge.progress()
+    report.assert_called_once_with('wallet_selection_ack', {'token': 'current-token', 'wallet_address': ADDRESS})
+    prepare.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_missing_link_recovers_original_before_any_preparation(guided, monkeypatch):
+    snapshot, _, _, report, prepare, submit = guided
+    recover = Mock(return_value={'depositId': 'retained-original', 'state': 'approval_required', 'approval_delivery': 'pending'})
+    monkeypatch.setattr(batch, 'recover_prepared_deposit', recover)
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+    report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'prepared', 'deposit_id': 'retained-original'})
+
+
+@pytest.mark.parametrize('state', ['cancelled', 'expired', 'unavailable'])
+def test_terminal_review_recovery_never_prepares_or_submits(guided, monkeypatch, state):
+    from src.services import deposit_expiry_recovery
+    snapshot, _, _, report, prepare, submit = guided
+    plan = snapshot['plan']
+    plan.update(state='needs_review', error_code='FUNDING_REVIEW_REQUIRED', deposit_id='original')
+    check = Mock(return_value={'state': state})
+    if state == 'unavailable':
+        check.side_effect = OSError('custody unavailable')
+    monkeypatch.setattr(batch, 'deposit_approval_status', check)
+    reconcile = Mock()
+    monkeypatch.setattr(batch, 'reconcile_cancelled_deposits', reconcile)
+    expire = Mock()
+    monkeypatch.setattr(deposit_expiry_recovery, 'recover', expire)
+    bridge.progress()
+    prepare.assert_not_called()
+    submit.assert_not_called()
+    if state == 'cancelled':
+        reconcile.assert_called_once()
+        report.assert_called_once_with('guided_setup_report', {'plan_id': 'plan-1', 'phase': 'cancelled', 'deposit_id': 'original'})
+    elif state == 'expired':
+        expire.assert_called_once()
+        report.assert_not_called()
+    else:
+        reconcile.assert_not_called()
+        expire.assert_not_called()
+        report.assert_not_called()

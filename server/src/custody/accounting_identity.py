@@ -44,6 +44,7 @@ def authorize(policy, args):
     if (not challenge or not isinstance(challenge[0], str)
             or not re.fullmatch(r'[0-9a-f]{64}', challenge[0])
             or type(challenge[1]) is not int or not 0 <= now - challenge[1] < 60
-            or args['uri'] != origin + '/api/v1/x402/channel-status?challenge=' + challenge[0]):
+            or args['uri'] not in {origin + '/api/v1/x402/channel-status?challenge=' + challenge[0],
+                                    origin + '/api/v1/x402/channel-status?challenge=' + challenge[0] + '&recovery=1'}):
         raise ValueError('Accounting identity requires the current exact challenge')
     return 'accounting-identity:' + digest(args), []

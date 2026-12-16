@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DesktopAPI } from "./api";
 import { short, type Snapshot } from "./model";
-import type { WalletAction } from "./wallets";
+import type { PrivateWalletAction, WalletAction } from "./wallets";
 export function WalletManager({
   api,
   snapshot: s,
@@ -20,20 +20,85 @@ export function WalletManager({
   const [dialog, setDialog] = useState<WalletAction | null>(null),
     [busy, setBusy] = useState(false),
     [saved, setSaved] = useState(false),
-    [note, setNote] = useState(""),
-    [privateOpen, setPrivateOpen] = useState(false);
+    [note, setNote] = useState("");
+  const secretInput = useRef<HTMLInputElement>(null);
+  const recovery = useRef("");
+  const recoveryInput = useRef<HTMLInputElement>(null);
+  const secretEpoch = useRef(0);
+  // Public address only. Never retain the import secret to resume onboarding.
+  const importedWallet = useRef<string | null>(null);
+  const activeChain = useRef(s.chainId);
+  activeChain.current = s.chainId;
+  const [hasRecovery, setHasRecovery] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const protectedMode = api.mode === "protected";
+  const clearSecrets = () => {
+    secretEpoch.current += 1;
+    if (secretInput.current) secretInput.current.value = "";
+    if (recoveryInput.current) recoveryInput.current.value = "";
+    recovery.current = "";
+    setHasRecovery(false);
+    setRevealed(false);
+  };
+  useEffect(() => {
+    const clear = () => clearSecrets();
+    const visibility = () => {
+      if (document.hidden) clear();
+    };
+    window.addEventListener("blur", clear);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      window.removeEventListener("blur", clear);
+      document.removeEventListener("visibilitychange", visibility);
+      if (recoveryInput.current) recoveryInput.current.value = "";
+      recovery.current = "";
+      if (secretInput.current) secretInput.current.value = "";
+    };
+  }, []);
+  useEffect(() => {
+    if (!hasRecovery) return;
+    const timeout = setTimeout(clearSecrets, 60000);
+    return () => clearTimeout(timeout);
+  }, [hasRecovery]);
+  useEffect(() => {
+    clearSecrets();
+    setDialog(null);
+    importedWallet.current = null;
+  }, [s.chainId]);
+  const close = () => {
+    clearSecrets();
+    setDialog(null);
+    returnFocus.current?.focus();
+  };
   const active = useRef(true),
     inFlight = useRef(false),
     modal = useRef<HTMLElement>(null),
-    returnFocus = useRef<HTMLElement | null>(null),
-    reload = useRef(onReload);
-  reload.current = onReload;
+    returnFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
     active.current = true;
     return () => {
       active.current = false;
     };
   }, []);
+  useEffect(() => {
+    const target = importedWallet.current;
+    if (
+      !target ||
+      busy ||
+      externalBusy ||
+      !s.selectionToken ||
+      !api.selectWallet
+    )
+      return;
+    if (!s.wallets.some((w) => w.address === target && w.backupConfirmed))
+      return;
+    // Consume once: a failed read must not repeatedly change wallet selection.
+    importedWallet.current = null;
+    setNote(
+      "Checking the imported wallet's existing funds. This check does not approve spending.",
+    );
+    void onSelect(target);
+  }, [s, busy, externalBusy, api, onSelect]);
   useEffect(() => {
     if (!dialog) return;
     const controls = () =>
@@ -43,8 +108,7 @@ export function WalletManager({
     controls()?.[0]?.focus();
     const handle = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !inFlight.current) {
-        setDialog(null);
-        returnFocus.current?.focus();
+        close();
       }
       if (event.key === "Tab") {
         const elements = controls();
@@ -69,22 +133,68 @@ export function WalletManager({
     setBusy(true);
     setNote("");
     try {
-      const result = await api.walletAction(request);
-      if (!active.current) return;
-      setPrivateOpen(["requested", "running"].includes(result.state));
+      const epoch = secretEpoch.current;
+      const isPrivate =
+        protectedMode &&
+        ["create", "import", "backup", "confirm"].includes(request.operation);
+      let result;
+      if (isPrivate) {
+        if (!api.privateWalletAction)
+          throw new Error("Private actions unavailable");
+        const privateRequest =
+          request.operation === "import"
+            ? { ...request, secret: secretInput.current?.value ?? "" }
+            : { ...request };
+        if (secretInput.current) secretInput.current.value = "";
+        try {
+          result = await api.privateWalletAction(
+            privateRequest as PrivateWalletAction,
+          );
+        } finally {
+          if ("secret" in privateRequest) privateRequest.secret = "";
+        }
+        if ("secret" in result) {
+          if (
+            active.current &&
+            epoch === secretEpoch.current &&
+            document.hasFocus() &&
+            !document.hidden
+          ) {
+            recovery.current = result.secret;
+            setHasRecovery(true);
+            setRevealed(false);
+          }
+          result.secret = "";
+          return;
+        }
+      } else {
+        result = await api.walletAction(request);
+      }
+      if (
+        !active.current ||
+        ("chainId" in request && request.chainId !== activeChain.current)
+      )
+        return;
+      if (
+        request.operation === "import" &&
+        result.state === "completed" &&
+        result.address
+      )
+        importedWallet.current = result.address;
       setNote(
         result.state === "completed"
           ? request.operation === "backup"
             ? "Sample preview only: no recovery information was accessed."
-            : request.operation === "confirm"
-              ? "Backup confirmed."
-              : request.operation === "retry"
-                ? "Waiting for the agent to acknowledge the current wallet."
-                : `Sample wallet added: ${short(result.address ?? null)}. Back up and confirm it before using it for payments.`
-          : "Complete the action in the separate private wallet window. No secret is entered or displayed in this app.",
+            : request.operation === "import"
+              ? `Wallet imported: ${short(result.address ?? null)}. Confirm its backup to check existing funds and escrow. This does not approve spending or another deposit.`
+              : request.operation === "confirm"
+                ? "Backup confirmed."
+                : request.operation === "retry"
+                  ? "Waiting for the agent to acknowledge the current wallet."
+                  : `${protectedMode ? "Wallet" : "Sample wallet"} added: ${short(result.address ?? null)}. Back up and confirm it before using it for payments.`
+          : "The action is pending. Check the wallet list before trying again.",
       );
-      setDialog(null);
-      returnFocus.current?.focus();
+      close();
       await onReload();
     } catch {
       if (active.current)
@@ -96,53 +206,22 @@ export function WalletManager({
       if (active.current) setBusy(false);
     }
   };
-  useEffect(() => {
-    if (!privateOpen || !api.walletAction) return;
-    let stopped = false,
-      checking = false;
-    const timer = setInterval(async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const result = await api.walletAction!({ operation: "status" });
-        if (stopped || !active.current) return;
-        if (!["running", "requested"].includes(result.state)) {
-          setPrivateOpen(false);
-          setNote(
-            result.state === "failed"
-              ? "The private window could not finish. Check your wallet list before trying again."
-              : "Private window closed. Check the updated wallet and backup status below.",
-          );
-          await reload.current();
-        }
-      } catch {
-        if (!stopped && active.current) {
-          setPrivateOpen(false);
-          setNote(
-            "Private window status is unavailable. Check the original window and wallet list; nothing was retried.",
-          );
-        }
-      } finally {
-        checking = false;
-      }
-    }, 2000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [privateOpen, api]);
   const begin = (request: WalletAction) => {
     setNote("");
     setSaved(false);
     returnFocus.current = document.activeElement as HTMLElement;
-    if (api.mode === "protected") void perform(request);
-    else setDialog(request);
+    clearSecrets();
+    setDialog(request);
   };
   const disabled =
-    busy || externalBusy || privateOpen || !api.walletAction || !s.chainId;
+    busy ||
+    externalBusy ||
+    !api.walletAction ||
+    (protectedMode && !api.privateWalletAction) ||
+    !s.chainId;
   const titles: Record<string, string> = {
-    create: "Create sample wallet",
-    import: "Import sample wallet",
+    create: protectedMode ? "Create wallet" : "Create sample wallet",
+    import: protectedMode ? "Import wallet" : "Import sample wallet",
     backup: "View recovery information",
     confirm: "Confirm independent backup",
     retry: "Retry wallet acknowledgement",
@@ -163,7 +242,7 @@ export function WalletManager({
           Import wallet
         </button>
       </div>
-      {note && (
+      {note && !dialog && (
         <p className="wallet-notice" role="status">
           {note}
         </p>
@@ -283,30 +362,93 @@ export function WalletManager({
             aria-labelledby="wallet-dialog-title"
           >
             <h2 id="wallet-dialog-title">{titles[dialog.operation]}</h2>
-            <p>
-              <strong>Sample data only.</strong> This preview never creates real
-              keys or accesses installed custody.
-            </p>
+            {note && <p role="alert">{note}</p>}
+            {protectedMode ? (
+              <p>
+                <strong>
+                  {s.chainId === 8453
+                    ? "Base Mainnet · real funds"
+                    : "Base Sepolia · test funds"}
+                </strong>
+                . This action does not approve spending or a deposit. Recovery
+                information stays on this Mac.
+              </p>
+            ) : (
+              <p>
+                <strong>Sample data only.</strong> This preview never creates
+                real keys or accesses installed custody.
+              </p>
+            )}
             {"address" in dialog && <code>{dialog.address}</code>}
-            {dialog.operation === "import" && (
+            {dialog.operation === "import" &&
+              (protectedMode ? (
+                <label>
+                  Recovery phrase or private key
+                  <input
+                    ref={secretInput}
+                    type="password"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    maxLength={2048}
+                    disabled={busy}
+                    aria-label="Recovery phrase or private key"
+                    data-private="true"
+                  />
+                  <small>
+                    Enter it here only, never in chat. Cleared when submitted or
+                    when this window loses focus.
+                  </small>
+                </label>
+              ) : (
+                <p>
+                  This test imports an empty sample wallet. Never enter real
+                  recovery information in a preview.
+                </p>
+              ))}
+            {dialog.operation === "import" && protectedMode && (
               <p>
-                No secret input is offered here. The installed app opens a
-                separate private dialog for the recovery phrase or private key.
-                This test imports an empty sample wallet.
+                After you confirm the backup, this app checks existing funds and
+                escrow on the selected network. Previous charges and pending
+                payments remain attached to the wallet. You review spending
+                permission separately.
               </p>
             )}
-            {dialog.operation === "backup" && (
-              <p>
-                The installed app opens a private, masked recovery window with
-                explicit reveal and copy controls. This sample wallet has no
-                recovery phrase.
-              </p>
-            )}
+            {dialog.operation === "backup" &&
+              (protectedMode ? (
+                <div>
+                  <p>
+                    View recovery information privately. Save an independent
+                    backup before confirming it. It clears after one minute or
+                    when this window loses focus.
+                  </p>
+                  {hasRecovery && (
+                    <>
+                      <input
+                        ref={recoveryInput}
+                        aria-label="Recovery information"
+                        type={revealed ? "text" : "password"}
+                        value={recovery.current}
+                        readOnly
+                        autoComplete="off"
+                        spellCheck={false}
+                        data-private="true"
+                      />
+                      <button onClick={() => setRevealed(!revealed)}>
+                        {revealed ? "Hide" : "Reveal"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <p>This sample wallet has no recovery phrase.</p>
+              ))}
             {dialog.operation === "create" && (
               <p>
-                Create an empty sample wallet on{" "}
-                {s.chainId === 84532 ? "Base Sepolia" : "the selected network"}.
-                No budget or deposit is approved.
+                Create an empty {protectedMode ? "wallet" : "sample wallet"} on{" "}
+                {s.chainId === 84532 ? "Base Sepolia" : "Base Mainnet"}. No
+                budget or deposit is approved.
               </p>
             )}
             {["confirm", "import"].includes(dialog.operation) && (
@@ -316,15 +458,15 @@ export function WalletManager({
                   checked={saved}
                   onChange={(e) => setSaved(e.target.checked)}
                 />
-                I have securely saved an independent backup (simulated).
+                I have securely saved an independent backup
+                {protectedMode ? "." : " (simulated)."}
               </label>
             )}
             <div className="actions">
               <button
                 disabled={busy}
                 onClick={() => {
-                  setDialog(null);
-                  returnFocus.current?.focus();
+                  close();
                 }}
               >
                 Cancel
@@ -333,12 +475,15 @@ export function WalletManager({
                 className="primary"
                 disabled={
                   busy ||
+                  hasRecovery ||
                   (["confirm", "import"].includes(dialog.operation) && !saved)
                 }
                 onClick={() => void perform(dialog)}
               >
                 {dialog.operation === "backup"
-                  ? "Simulate private view"
+                  ? protectedMode
+                    ? "View recovery information"
+                    : "Simulate private view"
                   : titles[dialog.operation]}
               </button>
             </div>

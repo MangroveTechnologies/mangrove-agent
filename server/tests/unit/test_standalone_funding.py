@@ -174,3 +174,79 @@ def test_topup_fee_advances_existing_cumulative_history_by_only_one(storage, ter
     assert result['approvalRequest']['funding_charge']['cumulative_micro_usdc'] == 330001
     assert result['approvalRequest']['funding_charge']['amount_micro_usdc'] == 1
     assert storage.get(snapshot['channelId']).charged_cumulative_amount == '330000'
+
+
+def test_recover_unlinked_expired_review_keeps_exact_identity_and_ciphertext(funding, terms, monkeypatch):
+    from src.custody import client
+    from unittest.mock import Mock
+    prepared, _, signs = funding
+    network, config, snapshot = terms
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT request FROM x402_batch_deposits WHERE id=?', (prepared['depositId'],)).fetchone()
+        original = payment_operations.unseal(row['request'])
+        original['approval']['arguments']['message']['validBefore'] = 1
+        conn.execute('UPDATE x402_batch_deposits SET request=? WHERE id=?', (payment_operations.seal(original), prepared['depositId']))
+        before = tuple(conn.execute('SELECT * FROM x402_batch_deposits WHERE id=?', (prepared['depositId'],)).fetchone())
+    call = Mock(return_value={'state': 'expired'})
+    monkeypatch.setattr(client, 'call', call)
+    result = service.recover_prepared_deposit(wallet=config['payer'], network=network,
+        channel_id=snapshot['channelId'], amount_micro_usdc=6_000_000, funding_mode=service.STANDALONE_FUNDING)
+    assert result['depositId'] == prepared['depositId']
+    assert result['approval_delivery'] == 'expired'
+    call.assert_called_once_with('propose_escrow_review', {'identifier': prepared['depositId'], 'request': original['approval']})
+    with spend_service._budget_transaction() as conn:
+        assert tuple(conn.execute('SELECT * FROM x402_batch_deposits WHERE id=?', (prepared['depositId'],)).fetchone()) == before
+        assert conn.execute('SELECT count(*) FROM x402_batch_deposits').fetchone()[0] == 1
+    assert signs == []
+
+
+@pytest.mark.parametrize('change', [dict(wallet='0x'+'ab'*20), dict(amount_micro_usdc=7_000_000), dict(network='eip155:8453'), dict(funding_mode='first_paid_tool')])
+def test_recover_unlinked_deposit_refuses_changed_terms(funding, terms, monkeypatch, change):
+    from src.custody import client
+    from unittest.mock import Mock
+    _, _, signs = funding
+    network, config, snapshot = terms
+    call = Mock()
+    monkeypatch.setattr(client, 'call', call)
+    arguments = dict(wallet=config['payer'], network=network, channel_id=snapshot['channelId'],
+                     amount_micro_usdc=6_000_000, funding_mode=service.STANDALONE_FUNDING)
+    arguments.update(change)
+    with pytest.raises(ChannelUnavailable):
+        service.recover_prepared_deposit(**arguments)
+    call.assert_not_called()
+    assert signs == []
+
+
+@pytest.mark.parametrize('custody_state,exact,retired', [
+    ('cancelled', True, True), ('cancelled', False, False),
+    ('expired', True, False), ('approved', True, False),
+])
+def test_recovery_reconciles_exact_cancellation_before_selecting(funding, terms, monkeypatch, custody_state, exact, retired):
+    from src.custody import client, runtime
+    from src.custody.policy import digest
+    prepared, _, signs = funding
+    network, config, snapshot = terms
+    original = saved(prepared['depositId'])
+    monkeypatch.setattr(runtime, '_active', False)
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    calls = []
+    def call(operation, arguments):
+        calls.append(operation)
+        return {'state': custody_state, 'revision': digest(prepared['approvalRequest']) if exact else 'different'}
+    monkeypatch.setattr(client, 'call', call)
+    result = service.recover_prepared_deposit(wallet=config['payer'], network=network,
+        channel_id=snapshot['channelId'], amount_micro_usdc=6_000_000, funding_mode=service.STANDALONE_FUNDING)
+    assert calls[0] == 'escrow_review_status'
+    if retired:
+        assert result is None
+        assert calls == ['escrow_review_status']
+        assert saved(prepared['depositId'])['state'] == 'cancelled'
+        # New terms get a distinct identity and still require human approval.
+        fresh = service.prepare_deposit(amount_usdc='6')
+        assert fresh['depositId'] != prepared['depositId']
+        assert fresh['state'] == 'approval_required'
+    else:
+        assert result['depositId'] == prepared['depositId']
+        assert saved(prepared['depositId'])['state'] == original['state']
+    assert saved(prepared['depositId'])['request'] == original['request']
+    assert signs == []

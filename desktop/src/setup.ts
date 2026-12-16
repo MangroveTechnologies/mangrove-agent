@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { currentCredit, type Snapshot } from "./model";
+import { hasCurrentAccounting, type Snapshot } from "./model";
 const units = z.string().regex(/^(0|[1-9][0-9]{0,38})$/);
 const id = z.string().regex(/^[a-zA-Z0-9-]{1,128}$/);
 const address = z.string().regex(/^0x[0-9a-f]{40}$/);
@@ -11,6 +11,13 @@ export const SetupSchema = z
         id,
         digest: id,
         state: z.string().max(40),
+        fundingState: z.string().max(40).nullable().optional(),
+        errorCode: z
+          .string()
+          .regex(/^[A-Z_]{1,80}$/)
+          .nullable()
+          .optional(),
+        errorMessage: z.string().max(300).nullable().optional(),
         wallet: address,
         chainId: z.number().int().positive(),
         budget: units,
@@ -67,24 +74,40 @@ export function decimal(value: bigint): string {
   );
 }
 export function budgetBounds(s: Snapshot, now = Date.now()) {
+  if (!s.selectedWallet) throw new Error("Choose your payment wallet first.");
+  if (s.recovery?.errorCode === "ACCOUNTING_RECOVERY_UNSUPPORTED")
+    throw new Error(
+      "The connected service needs a wallet-recovery update. Existing funds stay reserved; another deposit will not fix this.",
+    );
+  if (s.balance.state !== "verified" || s.balance.wallet === null)
+    throw new Error(
+      "Refresh your wallet balance before reviewing the budget. Existing funds stay reserved.",
+    );
+  if (!hasCurrentAccounting(s, now))
+    throw new Error(
+      "Your accounting check expired or is unavailable. Refresh existing funds to review the budget. Existing funds stay reserved.",
+    );
+  if (s.limits.unknownHolds !== "0")
+    throw new Error(
+      "Some previous payment obligations could not be attributed. Review recovery records. Existing funds stay reserved.",
+    );
   if (
-    !s.selectedWallet ||
-    s.balance.state !== "verified" ||
-    s.balance.wallet === null ||
-    currentCredit(s, now) === null ||
     s.limits.spent === null ||
     s.limits.fees === null ||
     s.limits.escrow === null ||
-    s.limits.committed === null ||
-    s.limits.unknownHolds !== "0" ||
-    s.accounting.restricted !== "0" ||
+    s.limits.committed === null
+  )
+    throw new Error(
+      "Existing escrow funding history is not fully verified. Check existing funds before reviewing the budget. Existing funds stay reserved.",
+    );
+  if (
     s.channels.some(
       (c) =>
         c.selected && ["review", "pending", "withdrawing"].includes(c.state),
     )
   )
     throw new Error(
-      "Refresh balances or resolve the escrow review before continuing. Existing funds stay reserved.",
+      "The selected escrow has a payment or withdrawal under review. Existing funds stay reserved.",
     );
   if (!s.wallets.find((w) => w.address === s.selectedWallet)?.backupConfirmed)
     throw new Error(

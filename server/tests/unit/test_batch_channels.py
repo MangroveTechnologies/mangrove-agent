@@ -41,7 +41,8 @@ def terms():
 
 
 @pytest.mark.parametrize('outcome', ['verified', 'missing', 'refused', 'wrong_wallet'])
-def test_payment_status_verifies_signed_accounting_before_admission(storage, terms, monkeypatch, outcome):
+@pytest.mark.parametrize('recovery_version', [None, 2])
+def test_payment_status_verifies_signed_accounting_before_admission(storage, terms, monkeypatch, outcome, recovery_version):
     from unittest.mock import Mock
     from src.custody import client
     from src.services import batch_payment_service as service
@@ -53,13 +54,14 @@ def test_payment_status_verifies_signed_accounting_before_admission(storage, ter
     receipt = {'body': {'synthetic': True}, 'signature': 'checked-only-by-custody'}
     body = {'network': network, 'escrow': BATCH_SETTLEMENT_ADDRESS, 'channels': []}
     if outcome != 'missing':
-        body['accounting_receipt'] = receipt
+        body['recovery_receipt' if recovery_version == 2 else 'accounting_receipt'] = receipt
     request = Mock(return_value=(200, body))
     monkeypatch.setattr(service, 'request', request)
     def custody(operation, arguments):
         if operation == 'guided_setup_status':
             return {'selected_wallet': '0x' + 'ee' * 20 if outcome == 'wrong_wallet' else config['payer'],
-                    'chain_id': 84532, 'accounting_challenge': 'aa' * 32}
+                    'chain_id': 84532, 'accounting_challenge': 'aa' * 32,
+                    'recovery_receipt_version': recovery_version}
         assert operation == 'guided_accounting_report'
         assert arguments == {'receipt': receipt}
         if outcome == 'refused':
@@ -75,7 +77,10 @@ def test_payment_status_verifies_signed_accounting_before_admission(storage, ter
     if outcome == 'wrong_wallet':
         request.assert_not_called()
     else:
-        request.assert_called_once_with('GET', 'channel-status', params={'challenge': 'aa' * 32})
+        params = {'challenge': 'aa' * 32}
+        if recovery_version == 2:
+            params['recovery'] = '1'
+        request.assert_called_once_with('GET', 'channel-status', params=params)
 
 
 def test_existing_balance_survives_restart_and_is_reused(storage, terms):
@@ -86,6 +91,75 @@ def test_existing_balance_survives_restart_and_is_reused(storage, terms):
     assert context.balance == '5000000'
     assert context.charged_cumulative_amount == '330000'
     assert restored.finish(key, 'op1')
+
+
+def test_reimport_restores_issued_ceiling_without_inventing_signature(storage, terms):
+    terms[2].update(recoveredSignedMaxClaimable='600000', reservedAmount='70000')
+    key = storage.reconcile(*terms)
+    sqlite.reset_connection()
+    restored = ClientChannelStorage().get(key)
+    assert restored.signed_max_claimable == '600000'
+    assert restored.signature is None
+    assert restored.charged_cumulative_amount == '330000'
+    assert restored.extra['reservedAmount'] == '70000'
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT signed_high_water,pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
+        assert tuple(row) == ('600000', None)
+        assert conn.execute('SELECT count(*) FROM x402_batch_deposits').fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM x402_batch_authorizations').fetchone()[0] == 0
+
+
+def test_payment_recovery_seeds_only_custody_accepted_ceiling(storage, terms, monkeypatch):
+    from src.custody import client
+    from src.services import batch_payment_service as service
+    from x402.mechanisms.evm.batch_settlement.constants import BATCH_SETTLEMENT_ADDRESS
+    network, config, snapshot = terms
+    item = {**snapshot, 'channelConfig': config, 'signedMaxClaimable': '999999'}
+    verified = {**item, 'signedMaxClaimable': '600000'}
+    receipt = {'body': {'version': 2, 'channels': [verified]}, 'signature': 'synthetic'}
+    monkeypatch.setattr(service, 'enabled', lambda: True)
+    monkeypatch.setattr(service, '_identity', lambda: (config['payer'], network))
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    calls = []
+    def custody(operation, arguments):
+        calls.append(operation)
+        if operation == 'guided_setup_status':
+            return {'selected_wallet': config['payer'], 'chain_id': 84532,
+                    'accounting_challenge': 'aa' * 32, 'recovery_receipt_version': 2}
+        assert operation == 'guided_accounting_report'
+        assert arguments == {'receipt': receipt}
+        assert storage.get(snapshot['channelId']) is None
+    monkeypatch.setattr(client, 'call', custody)
+    monkeypatch.setattr(service, 'request', lambda *args, **kwargs: (200, {
+        'network': network, 'escrow': BATCH_SETTLEMENT_ADDRESS,
+        'receiver': config['receiver'], 'asset': config['token'],
+        'channels': [item], 'recovery_receipt': receipt}))
+    service.status(accounting=True)
+    assert calls == ['guided_setup_status', 'guided_accounting_report']
+    assert storage.get(snapshot['channelId']).signed_max_claimable == '600000'
+
+
+def test_recovery_cannot_replace_retained_signature_or_pending_identity(storage, terms):
+    key = storage.reconcile(*terms)
+    original = storage.get(key)
+    original.signed_max_claimable = '800000'
+    original.signature = 'retained-original-signature'
+    storage.set(key, original)
+    storage.acquire(key, 'original-pending', '1000')
+    terms[2]['recoveredSignedMaxClaimable'] = '600000'
+    storage.reconcile(*terms)
+    restored = storage.get(key)
+    assert restored.signed_max_claimable == '800000'
+    assert restored.signature == 'retained-original-signature'
+    with pytest.raises(ChannelUnavailable, match='outstanding'):
+        storage.acquire(key, 'replacement', '1000')
+
+
+def test_recovered_ceiling_cannot_be_below_charges_and_reservations(storage, terms):
+    terms[2].update(recoveredSignedMaxClaimable='330000', reservedAmount='1')
+    with pytest.raises(ChannelUnavailable, match='commitments'):
+        storage.reconcile(*terms)
+    assert storage.get(terms[2]['channelId']) is None
 
 
 def test_cancel_schema_upgrade_preserves_every_original_deposit(tmp_path):
@@ -366,7 +440,7 @@ def test_paid_sdk_selects_new_channel_without_touching_old_pending_operation(mon
     assert terms[2]['channelId'] not in selected
 
 
-@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay', 'separate_channel', 'included'])
+@pytest.mark.parametrize('failure', ['none', 'budget', 'custody_lost', 'custody_refused', 'exact_only', 'zero_charge', 'replay', 'mcp_replay', 'separate_channel', 'included', 'retire_missing', 'retire_outage', 'retire_race', 'retire_bad_receipt'])
 def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(storage, terms, monkeypatch, tmp_path, failure):
     from eth_account import Account
     from eth_account.messages import encode_typed_data
@@ -475,6 +549,54 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
         encoded = encode_typed_data(domain_data=get_batch_settlement_eip712_domain(84532), message_types=VOUCHER_TYPES,
             message_data={'channelId': key, 'maxClaimableAmount': 1000})
         assert Account.recover_message(encoded, signature=payload['voucher']['signature']) == account.address
+        if failure.startswith('retire_'):
+            import base64
+            proof = {'x402Version': 2, 'accepted': batch.model_dump(by_alias=True, mode='json'), 'payload': payload}
+            payment_operations.save_headers(operation['id'], {'headers': {
+                'PAYMENT-SIGNATURE': base64.b64encode(json.dumps(proof).encode()).decode()}})
+            identity = payment_operations.identity_headers(operation['id'])
+            before = storage.get(key).to_dict()
+            receipt = {'success': True, 'transaction': '', 'payer': account.address, 'network': terms[0], 'extra': {
+                'operationId': operation['id'], 'state': 'complete', 'chargedAmount': '0',
+                'channelState': {'channelId': key, 'chargedCumulativeAmount': '0'}}}
+            if failure == 'retire_bad_receipt':
+                receipt['extra']['operationId'] = 'wrong-operation'
+            requests = []
+            def recover_request(method, endpoint, **kwargs):
+                requests.append((method, endpoint))
+                if method == 'GET':
+                    return 404, {'state':'not_found'}
+                assert endpoint == 'operation-retire'
+                assert kwargs['headers']['X-Payment-Recovery-Token'] == identity['X-Payment-Recovery-Token']
+                assert kwargs['json_body'] == {'operation_id':operation['id'], 'payment':proof, 'base_cumulative_amount':0}
+                if failure == 'retire_outage':
+                    return 503, {'error':'unavailable'}
+                if failure == 'retire_race':
+                    return 200, {'state':'running'}
+                return 200, {'state':'complete', 'receipt':receipt,
+                             'response':{'isError':True, 'content':[{'type':'text','text':'Original request retired without execution.'}]}}
+            monkeypatch.setattr(batch_payment_service, 'request', recover_request)
+            next_token = payment_operations.current_operation.set('next-operation')
+            try:
+                if failure == 'retire_missing':
+                    batch_payer.recover_channel_operation(key)
+                else:
+                    with pytest.raises(ChannelUnavailable):
+                        batch_payer.recover_channel_operation(key)
+            finally:
+                payment_operations.current_operation.reset(next_token)
+            assert requests == [('GET','operation-status'), ('POST','operation-retire')]
+            assert storage.get(key).signed_max_claimable == before['signedMaxClaimable']
+            assert len(calls) == 1
+            with spend_service._budget_transaction() as conn:
+                pending = conn.execute('SELECT pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()[0]
+                assert pending == (None if failure == 'retire_missing' else operation['id'])
+                assert conn.execute('SELECT state FROM x402_payments WHERE id=?', (parent.reservations[0],)).fetchone()[0] != 'released'
+                state = conn.execute('SELECT state FROM x402_operations WHERE id=?', (operation['id'],)).fetchone()[0]
+                assert state == ('complete' if failure == 'retire_missing' else 'pending')
+            if failure == 'retire_missing':
+                storage.acquire(key, 'next-operation', '1000')
+            return
         if failure in {'replay', 'mcp_replay'}:
             # A pre-admission 503 leaves a real signed voucher. Recovery must
             # reuse it, never manufacture another operation or free its hold.

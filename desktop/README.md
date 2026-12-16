@@ -4,8 +4,8 @@ Tauri 2 + React/TypeScript with the approved top navigation and Mangrove logo.
 Wallet & limits now has an editable Wallet → Budget → Escrow → Review flow.
 Confirmed backups have no redundant confirmation button. Status messages link
 to relevant screens; a healthy wallet has no generic protected-window button.
-Creation, import, secret backup display and backup confirmation now launch focused
-private human dialogs from Wallets. Real wallet selection uses the existing
+Creation, import, secret backup display and backup confirmation use in-app
+protected dialogs on Wallets. Empty network profiles open this page automatically. Real wallet selection uses the existing
 custody selection protocol, with context-token checks and agent acknowledgement.
 Original-request review/recovery and verified channel selection are now available
 in History and Escrow. See [batch 6 acceptance](BATCH6-ACCEPTANCE.md) for the
@@ -73,17 +73,19 @@ macOS executable, Python runtime, launcher, and policy in a release build. The
 launcher reuses the authenticated human socket and existing custody methods.
 Windows UI portability does not imply Windows custody support.
 
-Seven native commands are allowlisted to the local main window: `desktop_mode`,
-`read_snapshot`, `refresh_balances`, `open_protected_ui`, `wallet_setup`, `wallet_action`, `wallet_manage`.
+Eight native commands are allowlisted to the local main window: `desktop_mode`,
+`read_snapshot`, `refresh_balances`, `open_protected_ui`, `wallet_setup`, `wallet_action`, `wallet_manage`, `private_wallet_action`.
 The setup command is a closed typed enum (read, prepare, approve, cancel, retry,
 exact deposit), never arbitrary RPC. Payloads use bounded stdin; only allowlisted
-public review data returns. The WebView has no secret, filesystem, shell, HTTP,
-or generic signing API. Requests are serialized, with no automatic retry of
+public review data returns through public commands. A separate private command
+carries import input and recovery output only within the protected app. The
+WebView has no filesystem, shell, HTTP, or generic signing API. Requests are serialized, with no automatic retry of
 approval calls. CSP excludes remote application content.
 
 The legacy Python dashboard, its theme and wallet picker have been removed.
-Protected operations live in `human_approvals.py`; private create/import/backup
-surfaces use `desktop_wallet.py` and `private_ui.py`. The service and public
+Protected operations live in `human_approvals.py`; in-app private operations
+use the headless `desktop_wallet.py` adapter. Legacy administrator fallback
+helpers retain `private_ui.py`. The service and public
 desktop adapters do not import Tk. The protected `custody-approval.py` startup
 entry opens only the installed Tauri bundle and refuses a missing/unsafe bundle.
 The old administrator dashboard command and one-file layout patch are retired.
@@ -117,18 +119,30 @@ operations change sample metadata only; no keys are generated or accepted.
 
 ## Private surfaces and remaining migration
 
-`wallet_action` is a closed Rust enum. Create/import accept only the expected
-chain ID; backup/confirmation accept a wallet address and chain ID. The WebView
-cannot submit a secret, retrieve one, choose a file/path, or select arbitrary RPC.
-The installed-only launcher starts a focused Tk human dialog after immutable
-runtime and enrolled-human checks. The human confirms the precise action there.
-Import text is masked and cleared after submission/close. Recovery uses the
-existing masked reveal/copy dialog, 60-second expiry and conditional clipboard
-cleanup. No dialog result is serialized; child stdout/stderr are discarded.
-Private dialogs run independently, so public status remains responsive. A running
-private dialog is reused as an in-progress action, never launched twice by the
-same app. Closure/failure is reported separately from successful wallet creation.
-Uncertain operations are not automatically repeated.
+`wallet_action` carries public selection and acknowledgement only. Its legacy
+private operations fail closed. `private_wallet_action` is a separate typed
+protocol for create, import, backup and confirm. Only the bundled main window
+of a release installed-custody build can invoke it. The native bridge checks
+root-owned code/runtime/policy and uses bounded anonymous stdin/stdout pipes to
+the fixed headless Python adapter. The adapter authenticates the enrolled human
+UID and rechecks active chain and wallet ownership. No private data is passed
+through argv, files, public snapshots, agent endpoints or the remote backend.
+The existing custody service continues to generate, store and use wallet keys.
+
+Import is masked, has autocomplete/spellcheck disabled, and clears on submit,
+blur, cancellation and unmount. Backup requires a separate explicit action,
+starts masked, and clears after 60 seconds, blur or close. Late private results
+are discarded after focus/profile changes. No clipboard copy feature is offered.
+Developer tools remain disabled. `tauri.protected.conf.json` sets
+`contentProtected` to `true` for the installed wallet window, including private
+input and recovery display.
+These controls do not guarantee erasure of immutable strings from JavaScript,
+Python or native IPC memory, or protection against a compromised human account.
+The protected WebView is now part of the trusted secret-handling boundary.
+There is no remote content, telemetry or secret logging in this path. Public
+snapshots continue to reject secret fields. Preview builds offer sample actions
+only, and cannot invoke live private commands. Uncertain mutations are never
+retried automatically; check the inventory before submitting another action.
 
 Network and wallet ownership are rechecked at submission. `guided_select_checked`
 validates the displayed selection token under custody's dispatch lock before
@@ -136,11 +150,9 @@ using the existing selection, pending-approval, and acknowledgement guards.
 Selection requests a balance read once; idle status reads do not fetch balances.
 Wallet lists exclude wallets on another network or with unknown network metadata.
 
-The private dialog's installed runtime and native presentation still require
-later installed acceptance. Local React/native-boundary and Python synthetic
-checks do not claim live custody testing. Tk is retained specifically for private
-human input/recovery and remaining advanced workflows; it has not been removed.
-
+Installed acceptance must be completed by the human in the protected app.
+Synthetic tests do not exercise real keys. Legacy Tk helpers remain for existing
+independent administrator fallback workflows; the Tauri wallet never launches them.
 
 The two focused private-dialog tests can run without installed custody:
 
@@ -237,3 +249,34 @@ deposit resolves its exact original identifier directly. History also shows
 installation-wide audit delivery counts. Human retry preserves the signed event
 and resumes eligible delivery failures; conflicts, malformed local events, and
 changed configuration remain blocked for independent review.
+
+## Deposit recovery and Claude handoff
+
+Opening the restricted Claude Terminal checks the protected human identity,
+selected wallet context, backup, current agent acknowledgement, positive active
+allowance, positive per-payment permission and fresh usable selected-channel
+credit. Missing/expired accounting, exhausted permission, restricted/reserved
+credit and submitted-only deposits fail closed. Wallet cash may be zero when
+usable escrow is positive. Opening Claude does not authorize a payment; every
+paid call independently rechecks custody and backend admission.
+
+For provisional credit, the backend-signed accounting must admit the channel
+and carry inclusion evidence no older than 60 seconds. The custody launch gate
+also rechecks the original approved deposit transaction against the canonical
+chain and checks receipt/selection freshness again afterward. This check runs
+both before opening Terminal and in Terminal preflight; direct invocation of
+the handoff cannot skip it. UI plan labels never authorize launch.
+
+Setup failure diagnostics are allowlisted public codes and messages. The Escrow
+page distinguishes a saved pending request from confirmed credit. Canonically
+included deposits show finalizing; provisional admission still requires current
+verified evidence and the backend feature flag.
+
+Recovery of an unlinked deposit first reads the exact retained agent journal
+entry for the saved channel, wallet, chain, amount and funding mode. It redelivers
+the original review ID without modifying ciphertext, nonce, deadline, approval
+or holds. Expired approvals remain expired and require explicit human handling;
+no automatic renewal, cancellation or replacement is performed by this path.
+Duplicate prepared notifications cannot regress an already-linked operation,
+and late phase-bound errors cannot overwrite a newer phase. After installing,
+use the original setup’s recovery control and review its returned status.

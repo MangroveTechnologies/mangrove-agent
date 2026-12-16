@@ -6,11 +6,40 @@ import {
   cleanup,
 } from "@testing-library/react";
 import { afterEach, it, expect, vi } from "vitest";
-import { ManagementPanel } from "./Management";
+import { ManagementPanel, ChannelSelection } from "./Management";
 import { demoAPI } from "./api";
 import { fixture } from "./demo";
 import type { Management } from "./manage";
 afterEach(cleanup);
+it("allows choosing a verified channel while selected channel credit is unavailable", async () => {
+  const s = fixture();
+  s.accounting.available = null;
+  s.channels[0] = {
+    ...s.channels[0],
+    state: "review",
+    eligible: false,
+    available: null,
+  };
+  const other = "0x" + "bb".repeat(32);
+  s.channels.push({
+    id: other,
+    state: "ready",
+    available: "1000000",
+    eligible: true,
+    selected: false,
+  });
+  const api = demoAPI();
+  api.manage = vi.fn().mockResolvedValue({ records: [], review: null });
+  render(<ChannelSelection api={api} snapshot={s} onReload={vi.fn()} />);
+  fireEvent.change(screen.getByLabelText("Existing escrow channel"), {
+    target: { value: other },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Use this channel" }));
+  await waitFor(() => expect(api.manage).toHaveBeenCalledTimes(1));
+  expect(api.manage).toHaveBeenCalledWith(
+    expect.objectContaining({ operation: "channel", channel: other }),
+  );
+});
 const review: Management["review"] = {
   kind: "spending",
   id: "original",
@@ -73,19 +102,17 @@ it("removes a reviewed approval when the selected wallet changes", async () => {
 });
 it("shows exhausted audit delivery and retries only on an explicit click", async () => {
   const api = demoAPI();
-  api.manage = vi
-    .fn()
-    .mockResolvedValue({
-      records: [],
-      review: null,
-      audit: {
-        enabled: true,
-        synced: 2,
-        pending: 0,
-        needs_review: 2,
-        retryable: 1,
-      },
-    });
+  api.manage = vi.fn().mockResolvedValue({
+    records: [],
+    review: null,
+    audit: {
+      enabled: true,
+      synced: 2,
+      pending: 0,
+      needs_review: 2,
+      retryable: 1,
+    },
+  });
   render(<ManagementPanel api={api} snapshot={fixture()} onReload={vi.fn()} />);
   fireEvent.click(screen.getByText("Load original records"));
   const retry = await screen.findByText("Retry history delivery");

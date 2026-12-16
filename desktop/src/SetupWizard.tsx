@@ -14,12 +14,16 @@ export function SetupWizard({
   now,
   disconnected,
   onDone,
+  onRefresh,
+  refreshing = false,
 }: {
   api: DesktopAPI;
   snapshot: Snapshot;
   now: number;
   disconnected: boolean;
   onDone: () => void;
+  onRefresh?: () => Promise<void>;
+  refreshing?: boolean;
 }) {
   const [step, setStep] = useState(0),
     [budget, setBudget] = useState(""),
@@ -31,10 +35,23 @@ export function SetupWizard({
     [loaded, setLoaded] = useState(false);
   const inFlight = useRef(false),
     alive = useRef(true);
+  const refreshAction = useRef(onRefresh);
+  refreshAction.current = onRefresh;
+  useEffect(() => {
+    // One refresh on entry or wallet/network change; never an error retry loop.
+    void refreshAction.current?.().catch(() => {
+      if (alive.current)
+        setError(
+          "Could not refresh existing funds. No permission or deposit was approved.",
+        );
+    });
+  }, [s.selectedWallet, s.chainId]);
   const p = setup.plan;
   let bounds: ReturnType<typeof budgetBounds> | null = null,
     blocked = "";
   try {
+    if (refreshing)
+      throw new Error("Checking existing funds before budget review…");
     if (disconnected)
       throw new Error("Connection unavailable. Refresh before continuing.");
     bounds = budgetBounds(s, now);
@@ -152,6 +169,18 @@ export function SetupWizard({
             {blocked}
             {p?.state === "draft" && " Your budget has not been approved."}
           </p>
+        )}
+        {blocked && onRefresh && (
+          <button
+            disabled={busy || refreshing}
+            onClick={() =>
+              void onRefresh().catch(() =>
+                setError("Could not refresh existing funds."),
+              )
+            }
+          >
+            {refreshing ? "Checking existing funds…" : "Check existing funds"}
+          </button>
         )}
         {error && (
           <p className="inline-warning" role="alert">
@@ -323,6 +352,24 @@ export function SetupWizard({
                 been approved.
               </p>
             )}
+            {p.state === "funding_finalizing" && (
+              <p role="status">
+                Deposit included on-chain; final confirmation is pending. Paid
+                tools may use verified provisional credit when enabled. Opening
+                Claude does not approve a payment.
+              </p>
+            )}
+            {[
+              "funding_requested",
+              "funding_submitting",
+              "funding_queued",
+            ].includes(p.state) && (
+              <p role="status">
+                The original deposit is being prepared or submitted. Submission
+                alone is not verified escrow credit. Do not create another
+                deposit.
+              </p>
+            )}
             {p.state === "ready" && (
               <p role="status">
                 Setup complete.
@@ -334,8 +381,13 @@ export function SetupWizard({
             )}
             {p.state === "needs_review" && (
               <p className="inline-warning">
-                The original request needs review. Keep its existing identity
-                and holds; do not create a replacement deposit.
+                {p.errorMessage ?? "The original request needs review."}
+                {p.fundingState && (
+                  <span> Deposit approval: {p.fundingState}.</span>
+                )}
+                {p.errorCode && <span> Reference: {p.errorCode}.</span>} Keep
+                its existing identity and holds; do not create a replacement
+                deposit.
               </p>
             )}
             {p.funding && (

@@ -168,12 +168,12 @@ def _mirror(snapshot):
         return False
     updates = {'X402_PAYER_WALLET': wallet}
     plan = snapshot.get('plan') or {}
-    # A draft does not revoke the wallet's already active permission. Keep
+    # A draft or failed funding plan does not revoke already active permission. Keep
     # mirroring/acknowledging that current policy after a restart or lease expiry;
     # otherwise custody waits for acknowledgement before human approval while
     # this bridge waits for human approval before acknowledging. Never mirror
     # the draft's proposed cap or start its funding.
-    selected_ready = bool(snapshot.get('wallet_selection')) and (not plan or plan.get('state') == 'draft')
+    selected_ready = bool(snapshot.get('wallet_selection')) and (not plan or plan.get('state') in {'draft', 'needs_review'})
     active = (plan.get('state') in _ACTIVE or selected_ready) and readiness.get('payment_policy') in {'configured', 'limit_reached'}
     if active:
         if not selected_ready and not _plan_channel_matches(snapshot):
@@ -236,9 +236,13 @@ def _sync_accounting(snapshot, batch):
     if time.monotonic() < _ACCOUNTING_RETRY['after']:
         return
     try:
-        code, response = batch.request('GET', 'channel-status', params={'challenge': challenge})
-        if code == 200 and isinstance(response.get('accounting_receipt'), dict):
-            client.call('guided_accounting_report', {'receipt': response['accounting_receipt']})
+        params = {'challenge': challenge}
+        if snapshot.get('recovery_receipt_version') == 2:
+            params['recovery'] = '1'
+        code, response = batch.request('GET', 'channel-status', params=params)
+        receipt = response.get('recovery_receipt' if params.get('recovery') == '1' else 'accounting_receipt')
+        if code == 200 and isinstance(receipt, dict):
+            client.call('guided_accounting_report', {'receipt': receipt})
             _ACCOUNTING_RETRY.update(challenge=challenge, attempts=0, after=0.0)
             return
         raise SigningError('Verified accounting is unavailable.')
@@ -254,7 +258,7 @@ def _retain_failure(snapshot, code):
     plan = snapshot.get('plan') or {}
     if plan.get('state') in {'funding_requested', 'funding_review', 'funding_submitting', 'funding_finalizing'}:
         try:
-            _report(plan, 'error', error_code=code)
+            _report(plan, 'error', error_code=code, expected_state=plan['state'])
         except Exception:  # noqa: BLE001 -- custody may be disconnected; preserve original intent
             logging.getLogger(__name__).error('Guided funding failure could not be recorded in custody')
     return {**snapshot, 'bridge_state': 'waiting', 'bridge_error':
@@ -284,6 +288,17 @@ def _progress_locked():
     from src.services import batch_payment_service as batch
     failure_code = 'SETUP_POLICY_UNAVAILABLE'
     try:
+        if plan.get('state') == 'needs_review' and plan.get('error_code') == 'FUNDING_REVIEW_REQUIRED' and plan.get('deposit_id'):
+            # Synchronize the exact protected decision before any new preparation.
+            reviewed = batch.deposit_approval_status(plan['deposit_id'])
+            if reviewed.get('state') == 'cancelled':
+                batch.reconcile_cancelled_deposits(channel_id=(plan.get('summary') or {}).get('channel_id'))
+                _report(plan, 'cancelled', deposit_id=plan['deposit_id'])
+                return status()
+            if reviewed.get('state') == 'expired':
+                from src.services.deposit_expiry_recovery import recover
+                recover(plan, _report)
+                return status()
         mirrored = _mirror(snapshot)
         # Idle acknowledgement must not renew accounting every minute. Observe
         # billing only while progressing an approved funding operation; ordinary
@@ -324,8 +339,13 @@ def _progress_locked():
             if funding_mode not in {None, 'first_paid_tool', batch.STANDALONE_FUNDING}:
                 return _retain_failure(snapshot, 'PREPARATION_UNAVAILABLE')
             channel_salt = (plan.get('summary') or {}).get('channel_salt', batch.LEGACY_CHANNEL_SALT)
-            prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode,
-                                             channel_salt=channel_salt)
+            prepared = batch.recover_prepared_deposit(
+                wallet=snapshot['selected_wallet'], network=f"eip155:{snapshot['chain_id']}",
+                channel_id=(plan.get('summary') or {}).get('channel_id'),
+                amount_micro_usdc=funding, funding_mode=funding_mode) if not plan.get('deposit_id') else None
+            if prepared is None:
+                prepared = batch.prepare_deposit(top_up=True, amount_usdc=exact, funding_mode=funding_mode,
+                                                 channel_salt=channel_salt)
             deposit = prepared.get('depositId')
             if (not isinstance(deposit, str)
                     or (plan.get('deposit_id') and deposit != plan['deposit_id'])):

@@ -206,6 +206,42 @@ def restore_prepared_proof(operation_id):
     payment_operations.save_headers(operation_id, recovery)
 
 
+def retire_missing_channel_operation(key, operation_id, identity):
+    """Ask the server to fence an absent voucher, never release on a 404 alone.
+
+    The server verifies the original signed proof and atomically records a
+    zero-charge terminal outcome before this client can release admission.
+    Signed authority remains accounted for. Deposits are never retired here.
+    """
+    import base64
+    import json
+
+    with spend_service._budget_transaction() as conn:
+        row = conn.execute('SELECT a.channel_id,a.base_cumulative,a.prepared,o.payment_headers '
+                           'FROM x402_batch_authorizations a JOIN x402_operations o ON o.id=a.operation_id '
+                           "WHERE a.operation_id=? AND a.state='pending'", (operation_id,)).fetchone()
+    if not row or row['channel_id'] != key or payment_operations.unseal(row['prepared']).get('funding'):
+        raise ChannelUnavailable('The original payment requires recovery; no replacement was authorized.')
+    if not row['payment_headers']:
+        restore_prepared_proof(operation_id)  # Exact original custody journal only.
+        with spend_service._budget_transaction() as conn:
+            headers = conn.execute('SELECT payment_headers FROM x402_operations WHERE id=?', (operation_id,)).fetchone()[0]
+    else:
+        headers = row['payment_headers']
+    saved = payment_operations.unseal(headers)
+    if saved.get('transport') == 'mcp':
+        proof = saved.get('meta', {}).get('x402/payment')
+    else:
+        proof = json.loads(base64.b64decode(saved['headers']['PAYMENT-SIGNATURE'], validate=True))
+    if (not isinstance(proof, dict) or proof.get('payload', {}).get('type') != 'voucher'
+            or proof['payload'].get('voucher', {}).get('channelId', '').lower() != key):
+        raise ChannelUnavailable('Original voucher proof is unavailable; its reservation was retained.')
+    return batch_payment_service.request('POST', 'operation-retire',
+        headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']},
+        json_body={'operation_id': operation_id, 'payment': proof,
+                   'base_cumulative_amount': int(row['base_cumulative'])})
+
+
 def recover_channel_operation(key, operation_id=None):
     """Recover a prior accepted job before admitting another channel payment."""
     from dataclasses import asdict
@@ -220,8 +256,18 @@ def recover_channel_operation(key, operation_id=None):
     identity = payment_operations.identity_headers(oid)
     code, recovered = batch_payment_service.request('GET', 'operation-status', params={'operation_id': oid},
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
+    if (code == 404 and recovered.get('state') == 'not_found' and operation_id is None
+            and payment_operations.current_operation.get() != oid):
+        code, recovered = retire_missing_channel_operation(key, oid, identity)
     if code != 200 or recovered.get('state') != 'complete':
-        raise ChannelUnavailable('The previous channel operation is still pending or needs review.')
+        state = recovered.get('state')
+        if code == 404 and state == 'not_found':
+            raise ChannelUnavailable('The server has no record of the original payment. Recover its saved proof; no replacement was authorized.')
+        if code != 200:
+            raise ChannelUnavailable('The original payment status could not be verified. Its reservation was retained.')
+        raise ChannelUnavailable('The original payment is unresolved (' +
+            (state if state in {'running', 'job', 'review', 'verifying', 'pending'} else 'pending') +
+            '). Its channel reservation remains protected until its outcome is verified.')
     receipt = accept_receipt(recovered.get('receipt'), operation_id=oid)
     if receipt is None:
         raise ChannelUnavailable('The previous operation has no matching final charge receipt.')

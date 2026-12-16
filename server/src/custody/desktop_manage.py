@@ -3,7 +3,6 @@
 All decisions retain the existing custody methods and original request identity.
 No signatures, secrets, arbitrary RPC, or raw service records leave this adapter.
 """
-import time
 
 from src.custody.desktop_setup import _identifier
 from src.custody.desktop_view import address, amount, channel, selection_token, state
@@ -144,17 +143,8 @@ def dispatch(controller, request):
     if op == 'audit_retry':
         controller.audit_retry()
     if op == 'claude':
-        financial = current.get('financial_summary') or {}
-        credit = financial.get('selected_channel_credit_micro_usd')
-        expires = financial.get('accounting_expires_at')
-        if ((current.get('wallet_selection') or {}).get('state') != 'ready'
-                or financial.get('accounting_state') != 'current'
-                or type(expires) is not int or expires <= time.time()
-                or type(credit) is not int or credit <= 0
-                or financial.get('blocking_reasons') != []):
-            raise ValueError('Wallet is not currently eligible for paid tools')
-        # Existing human client rechecks custody acknowledgement and launches only
-        # the immutable restricted-user Terminal entry point, never a caller path.
+        # The protected human socket refreshes and verifies authoritative state.
+        # A cached desktop snapshot must not preempt that refresh.
         controller.open_claude(request['token'], request['wallet'])
         return {'records': [], 'review': None}
     if op == 'review':

@@ -10,6 +10,9 @@ from src.custody.policy import canonical, digest, integer
 
 
 def initialize(db):
+    db.execute('CREATE TABLE IF NOT EXISTS wallet_installation_identity '
+               '(id INTEGER PRIMARY KEY CHECK(id=1), nonce TEXT NOT NULL)')
+    db.execute('INSERT OR IGNORE INTO wallet_installation_identity VALUES(1,?)', (str(uuid.uuid4()),))
     db.execute('''CREATE TABLE IF NOT EXISTS wallet_enrollment (
         id INTEGER PRIMARY KEY CHECK(id=1), review TEXT NOT NULL,
         base_revision TEXT NOT NULL)''')
@@ -164,7 +167,10 @@ class Enrollment:
         # Existing administrator rules are not silently replaced by enrollment.
         if self.policy._base_settings.get('x402') or self.policy._base_settings.get('x402_batch'):
             raise ValueError('Existing administrator payment rules require spending-limit review, not fresh enrollment')
-        result = dict(wallet_address=wallet.address.lower(), chain_id=chain,
+        installation = self.policy.db.execute('SELECT nonce FROM wallet_installation_identity WHERE id=1').fetchone()
+        if not installation or str(uuid.UUID(installation[0])) != installation[0]:
+            raise ValueError('Installation enrollment identity is unavailable')
+        result = dict(installation_nonce=installation[0], wallet_address=wallet.address.lower(), chain_id=chain,
                       service_origin=store._destination()[0], payee=payee.lower(),
                       per_payment_micro_usd=per_payment, total_limit_micro_usd=total,
                       payment_schemes=['exact', 'batch'], policy_scope='custody_lifetime',
@@ -175,6 +181,13 @@ class Enrollment:
         existing = self.policy.db.execute('SELECT review FROM wallet_enrollment WHERE id=1').fetchone()
         if existing and json.loads(existing[0]).get('service_metadata'):
             result['service_metadata'] = metadata
+        # A pre-upgrade human approval may have committed its enrollment before
+        # the spending request was persisted. Preserve that exact durable
+        # identity across the crash/retry gap instead of inventing a replacement.
+        legacy = json.loads(existing[0]) if existing else None
+        if (legacy and 'installation_nonce' not in legacy
+                and legacy == {k: v for k, v in result.items() if k != 'installation_nonce'}):
+            result.pop('installation_nonce')
         return {**result, 'review_digest': digest(result)}
 
     def approve(self, review_digest, wallet_address, per_payment_micro_usd, total_limit_micro_usd):
@@ -220,6 +233,10 @@ class Enrollment:
             refresh_accounting(self.policy, wallet_address, current['chain_id'])
             allocation.require_accounting_baseline(wallet_address, current['chain_id'], fresh=True)
         store = SpendingApprovals(self.policy)
+        existing_request = db.execute('SELECT 1 FROM spending_requests WHERE id=?', (identifier,)).fetchone()
+        if not existing_request:
+            from src.custody.approval_recovery import recover_for_enrollment
+            recover_for_enrollment(store, wallet_address, current['chain_id'])
         record = store.propose(identifier, wallet_address, current['chain_id'], total_limit_micro_usd)
         if record['state'] == 'pending':
             return store.approve(identifier, record['revision'])

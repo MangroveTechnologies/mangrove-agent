@@ -9,6 +9,7 @@ from src.custody import human_terminal as terminal
 @pytest.mark.parametrize('action', ['create', 'approve', 'reject', 'enroll', 'sync', 'audit-retry'])
 def test_cancel_never_dispatches_authorization(action, monkeypatch):
     controller = Mock()
+    controller.guided_status.return_value = {'chain_id': 84532}
     controller.spending.review.return_value = {'revision': 'reviewed'}
     controller.enrollment_review.return_value = {'review_digest': 'reviewed'}
     controller.audit_poll.return_value = {'state': 'pending'}
@@ -35,6 +36,7 @@ def test_approval_uses_exact_displayed_revision_and_original_request(monkeypatch
 @pytest.mark.parametrize('mainnet,network', [(False, 'Base Sepolia (test funds)'), (True, 'Base Mainnet (real funds)')])
 def test_creation_shows_network_before_separate_confirmation(monkeypatch, capsys, mainnet, network):
     controller = Mock()
+    controller.guided_status.return_value = {'chain_id': 8453 if mainnet else 84532}
     def confirm(_):
         assert network in capsys.readouterr().out
         controller.create_wallet.assert_not_called()
@@ -42,6 +44,14 @@ def test_creation_shows_network_before_separate_confirmation(monkeypatch, capsys
     monkeypatch.setattr('builtins.input', confirm)
     terminal.execute(controller, SimpleNamespace(action='create', mainnet=mainnet))
     controller.create_wallet.assert_called_once_with(network)
+
+
+def test_production_creation_defaults_to_active_mainnet_without_flag(monkeypatch):
+    controller = Mock()
+    controller.guided_status.return_value = {'chain_id': 8453}
+    monkeypatch.setattr('builtins.input', lambda _: 'CREATE WALLET')
+    terminal.execute(controller, SimpleNamespace(action='create', mainnet=False))
+    controller.create_wallet.assert_called_once_with('Base Mainnet (real funds)')
 
 
 def test_wrong_role_refuses_before_any_read_or_mutation():
