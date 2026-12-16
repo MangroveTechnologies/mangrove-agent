@@ -11,10 +11,13 @@ its strict ``scan_hook_content`` rules:
 - ``PostToolUse`` and ``PostToolUseFailure``: the same, plus lines holding
   only a hash label and one hash; MCP tool results (``mcp__`` tools) also
   allow whole-value public-hash fields.
+- ``PostToolUse`` only: an image block the host shows as an image (a ``Read``
+  of an image file, a screenshot) is scanned as bytes, not as base64 text, by
+  ``scan_image_blocks``; the rest of the output is scanned as above.
 
-Tool output and errors larger than ``STRUCTURED_BYTES``, or too deep or large
-to walk, get the linear ``hook_raw_text_hit`` scan instead. Input larger than
-``MAX_BYTES`` is not scanned.
+Tool output and errors larger than ``STRUCTURED_BYTES`` once image base64 is
+removed, or too deep or large to walk, get the linear ``hook_raw_text_hit``
+scan instead. Input larger than ``MAX_BYTES`` is not scanned.
 
 When the check cannot complete (unreadable or oversize input, a missing
 detector, a traversal limit on input, or any other error), each event gets a
@@ -141,8 +144,13 @@ def response(client: str, event: str, payload: dict, size: int = 0) -> tuple[dic
     if event != 'PostToolUse':
         raise ValueError('Unsupported hook event')
     structured = str(payload.get('tool_name', '')).startswith('mcp__')
-    clean, hit = scan_output(guard, payload.get('tool_response', payload), size, structured)
-    if not hit:
+    value = payload.get('tool_response', payload)
+    # Images are scanned as bytes; random base64 text often matches the XRPL seed pattern.
+    scanned, image_hit = guard.scan_image_blocks(value)
+    if scanned is not value:
+        size = len(json.dumps(scanned))
+    clean, hit = scan_output(guard, scanned, size, structured)
+    if not (hit or image_hit):
         return None, 0
     return withheld_output(client, event, clean, REASON), 0
 

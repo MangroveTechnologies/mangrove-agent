@@ -26,6 +26,10 @@ There is no `stage` branch or automatic deployment in this workflow.
 Test the release candidate before promoting it. Use a merge commit for `dev` -> `main`
 so subsequent releases retain their shared history; do not squash or rebase promotions.
 If `dev` must catch up with `main`, use a reviewed `main` -> `dev` synchronization PR.
+After a release merge passes main CI, Publish Release creates the exact commit's
+`v<version>` tag and GitHub release. Set a new stable version and release notes on
+dev before each release; see the version files and publication gates in the
+[release administration guide](docs/development-release.md#tagged-releases).
 Urgent fixes still go through `dev`; there is no label-based bypass. If unrelated unfinished
 changes are already there, revert them through reviewed PRs before promoting a smaller release.
 

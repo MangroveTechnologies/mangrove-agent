@@ -245,6 +245,7 @@ async def test_tick_uses_mangrove_stateless_then_broker_not_dex(ledger, monkeypa
         await execution._tick(venue, "s1")
     call = sdk.execution.evaluate_by_object.call_args
     assert call.kwargs == {"persist": False, "open_positions": []}
+    assert not {"trading_mode", "execution_venue"} & set(call.args[0])
     assert call.args[0]["execution_state"]["cash_balance"] == 1000
     assert store.orders()[0]["status"] == "uncertain"
     assert store.execution_inputs("s1", 100)[1] == []
@@ -314,6 +315,7 @@ def test_actual_loss_does_not_silently_preserve_modeled_win(ledger):
     closes, complete = broker_history("s1")
     assert complete
     assert closes[0]["realized_pnl"] == pytest.approx(-0.1)
+    assert closes[0]["entry_timestamp"] == row("positions")["entry_time"]
     assert not state.get("halt")  # engine alone derives risk from delivered actual losses
 
 

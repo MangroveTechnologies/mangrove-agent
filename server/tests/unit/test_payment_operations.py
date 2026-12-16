@@ -16,11 +16,22 @@ from .test_x402_uncertainty import NETWORK, RPC, TX, reserve
 database = evidence_fixtures.database
 
 
+@pytest.fixture(autouse=True)
+def local_journal_key(tmp_path, monkeypatch):
+    """Own real disposable encryption material instead of another test's cache."""
+    from src.shared.crypto import fernet
+
+    monkeypatch.setattr(app_config, 'MASTER_KEY_PATH', str(tmp_path / 'master.key'))
+    monkeypatch.setattr(fernet, '_read_keychain', lambda: None)
+    fernet.reset_master_key_cache()
+    fernet.get_master_key()
+    yield
+    fernet.reset_master_key_cache()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('url', ['https://payments.test/a', 'http://localhost/a', 'http://127.0.0.1/a', 'http://[::1]/a'])
 async def test_async_operation_keeps_local_development_and_strips_caller_recovery_token(monkeypatch, url):
-    from types import SimpleNamespace
-
     from src.services import x402_payer
     monkeypatch.setattr(x402_payer, 'resolve_payer_wallet', lambda _: 'synthetic-payer')
     monkeypatch.setattr(x402_payer, 'get_network', lambda: NETWORK)
@@ -32,7 +43,7 @@ async def test_async_operation_keeps_local_development_and_strips_caller_recover
     @operations.tracked_payment
     async def request(url, headers=None, timeout=30):
         received.append(headers)
-        return SimpleNamespace(body={})
+        return x402_payer.PaymentResult(status_code=200, body={}, paid=False)
 
     await request(url, headers={'X-Payment-Recovery-Token': 'SYNTHETIC_SECRET', 'Accept': 'application/json'})
     assert received == [{'accept': 'application/json'}]

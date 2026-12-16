@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from src.services.wallet_manager import (
@@ -55,6 +55,25 @@ class ConfirmBackupResponse(BaseModel):
     address: str
     backup_confirmed_at: str
     message: str
+
+
+@router.get("/setup-status", summary="Inspect wallet setup without signing or checking funds")
+def wallet_setup_status(address: str | None = Query(None, pattern=r"^0x[0-9a-fA-F]{40}$")) -> dict:
+    from src.services import wallet_setup
+
+    return wallet_setup.status(address)
+
+
+@router.get("/guided-setup", summary="Inspect the independent human wallet setup")
+def guided_wallet_status() -> dict:
+    from src.services import guided_wallet_setup
+    return guided_wallet_setup.status()
+
+
+@router.post("/guided-setup/progress", summary="Resume only independently approved wallet setup")
+def guided_wallet_progress() -> dict:
+    from src.services import guided_wallet_setup
+    return guided_wallet_setup.progress()
 
 
 @router.post(

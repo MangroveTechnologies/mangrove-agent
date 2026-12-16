@@ -1,20 +1,14 @@
-"""x402 spend-budget routes — auth-gated. Thin wrappers over spend_service.
+"""Authenticated spend ledger and human approval proposals.
 
-- GET  /api/v1/agent/x402/spend           budget: spent, remaining, exhausted
-- GET  /api/v1/agent/x402/spend/payments  the payment ledger (audit trail)
-- POST /api/v1/agent/x402/spend/reset     authorize a fresh budget (human)
-
-A spent budget does not clear itself. Topping it up is a human decision, and
-these routes are how a human makes it from outside a conversation; the
-`x402_spend_status` / `x402_spend_reset` MCP tools are how they make it from
-inside one, which is the common case.
+Chat may request or inspect a limit change. Only independent custody approval
+and a verified server acknowledgment activate it; the legacy reset returns 410.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.services import payment_identity, spend_service
+from src.services import payment_identity, spend_service, spending_approval_service
 from src.shared.auth.dependency import require_api_key
 
 
@@ -62,11 +56,22 @@ async def list_spend_payments(
     return {"payments": payments, "count": len(payments)}
 
 
-@router.post("/reset", summary="Authorize a fresh x402 budget (human top-up)")
+@router.post("/reset", summary="Retired budget reset (independent approval required)")
 async def reset_spend_cap(body: SpendResetRequest | None = None) -> dict:
-    """Start a new budget period, optionally with a new size.
+    """Retired: an agent API credential is not human payment consent."""
+    raise HTTPException(status_code=410, detail="Chat cannot approve or reset wallet spending. Request a spending-limit change and review it in the protected approval screen.")
 
-    Explicit human action: the budget never refills itself. History is kept
-    — past payments keep their period id and stay visible in the ledger.
-    """
-    return spend_service.reset(cap_usd=body.cap_usd if body else None)
+
+class SpendingLimitRequest(BaseModel):
+    approval_id: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    total_limit_usdc: str = Field(max_length=32)
+
+
+@router.post("/approvals", summary="Request human approval of a total lifetime spending limit")
+async def request_spending_limit(body: SpendingLimitRequest) -> dict:
+    return spending_approval_service.propose(body.approval_id, body.total_limit_usdc)
+
+
+@router.get("/approvals", summary="Read custody policy and pending approval status")
+async def spending_limit_status(approval_id: str | None = None) -> dict:
+    return spending_approval_service.status(approval_id)

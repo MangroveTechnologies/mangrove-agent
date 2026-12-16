@@ -18,6 +18,7 @@ from src.api.routes.portfolio import router as portfolio_router
 from src.api.routes.reference_strategies import router as reference_strategies_router
 from src.api.routes.strategies import router as strategies_router
 from src.api.routes.wallet import router as wallet_router
+from src.api.routes.x402_channels import router as x402_channels_router
 from src.api.routes.x402_spend import router as x402_spend_router
 
 # Free + auth-gated
@@ -35,6 +36,7 @@ agent_router.include_router(marketplace_router)
 agent_router.include_router(strategies_router)
 agent_router.include_router(portfolio_router)
 agent_router.include_router(x402_spend_router)
+agent_router.include_router(x402_channels_router)
 agent_router.include_router(reference_strategies_router)
 agent_router.include_router(logs_router)
 

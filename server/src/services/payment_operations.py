@@ -41,7 +41,7 @@ def fingerprint(payer: str, network: str, method: str, resource: str, content: b
     return digest.hexdigest()
 
 
-def _recover_pending(digest: str, operation_id: str | None) -> None:
+def _recover_pending(digest: str, operation_id: str | None) -> str | None:
     from src.services import payment_reconciliation_worker as worker
 
     try:
@@ -52,6 +52,15 @@ def _recover_pending(digest: str, operation_id: str | None) -> None:
                 (digest, operation_id, operation_id),
             ).fetchone()
         if row is not None:
+            from src.services.batch_payer import restore_prepared_proof
+            restore_prepared_proof(row['id'])
+            with spend_service._budget_transaction() as conn:
+                batch = conn.execute('SELECT channel_id,prepared FROM x402_batch_authorizations WHERE operation_id=?',
+                                     (row['id'],)).fetchone()
+            if batch:
+                from src.services.batch_payer import recover_channel_operation
+                recover_channel_operation(batch['channel_id'], operation_id=row['id'])
+                return row['id']
             from src.services.x402_reconciliation import reconcile_unspendable
             for reservation_id in reservation_ids(row['id']):
                 result = reconcile_unspendable(reservation_id)
@@ -78,9 +87,10 @@ def begin(digest: str, operation_id: str | None = None) -> tuple[dict, bool]:
                 operation_id = link['next_id']
             else:
                 raise ValidationError('Payment recovery history limit reached.')
-    _recover_pending(digest, operation_id)
+    recovered_id = _recover_pending(digest, operation_id)
     with spend_service._budget_transaction() as conn:
-        row = conn.execute('SELECT * FROM x402_operations WHERE id = ?', (operation_id,)).fetchone() if operation_id else None
+        lookup_id = operation_id or recovered_id
+        row = conn.execute('SELECT * FROM x402_operations WHERE id = ?', (lookup_id,)).fetchone() if lookup_id else None
         for _ in range(64):
             link = conn.execute('SELECT next_id FROM x402_recovery_state WHERE operation_id=?', (row['id'],)).fetchone() if row else None
             if not link or not link['next_id']:
@@ -303,14 +313,26 @@ def tracked_payment(function):
                 if 'status' in cached:
                     import base64
                     response = httpx.Response(cached['status'], headers=cached['headers'], content=base64.b64decode(cached['body']))
-                    settlement = x402_payer.decode_settlement(response, payer=payer, network=network)
+                    settlement = x402_payer.decode_settlement(response, payer=payer, network=network, operation_id=oid)
                     return x402_payer.PaymentResult(status_code=response.status_code, body=x402_payer._decode_body(response), paid=settlement is not None,
-                                                   transaction=settlement.get('transaction') if settlement else None, network=network, payer=payer)
+                                                   transaction=settlement.get('transaction') if settlement else None, network=network, payer=payer,
+                                                   payment_scheme=settlement.get('scheme', 'exact') if settlement else 'exact',
+                                                   payment_state=x402_payer.settlement_payment_state(settlement))
                 if values.get('resource'):
                     from mcp.types import CallToolResult
                     raw = cached.get('mcp_result') or {'content': cached['body']}
                     cached['body'] = CallToolResult.model_validate(raw).content
                 return x402_payer.PaymentResult(**cached)
+            if operation['payment_headers']:
+                from src.services.batch_payer import funded_replay_ready
+                try:
+                    ready = await anyio.to_thread.run_sync(funded_replay_ready, oid)
+                except Exception:
+                    raise X402PaymentUncertain(operation_id=oid, reservation_ids=reservation_ids(oid)) from None
+                if not ready:
+                    return x402_payer.PaymentResult(status_code=202, body={'operation_id': oid, 'state': 'pending'},
+                        paid=False, network=network, payer=payer,
+                        payment_scheme='batch-settlement', payment_state='pending')
             if values.get('resource') and operation['payment_headers']:
                 recovery = unseal(operation['payment_headers'])
                 if recovery.get('transport') == 'mcp' and recovery.get('idempotency') == 'v1':
@@ -325,6 +347,8 @@ def tracked_payment(function):
                         raw = await session.call_tool(name=values['name'], arguments=values['arguments'], meta={**recovery['meta'], 'mangrove/payment': payment_meta})
                         record_replacement_permission(oid, (raw.meta or {}).get('mangrove/payment', {}).get('replacement_allowed') is True)
                         result = x402_payer.mcp_payment_result(raw, payer=payer, reservations=reservation_ids(oid), resource=resource)
+                        if result.payment_state == 'pending':
+                            return result
                         encoded = json.loads(json.dumps(asdict(result), default=lambda value: value.model_dump(by_alias=True)))
                         if len(json.dumps(encoded).encode()) <= MAX_RESULT_BYTES:
                             complete(oid, encoded)
@@ -348,7 +372,12 @@ def tracked_payment(function):
                             response = await client.request(method, resource, headers=outgoing, content=content)
                         record_replacement_permission(oid, response.headers.get('X-Payment-Replacement-Allowed') == 'true')
                         ids = reservation_ids(oid)
-                        settlement = x402_payer.decode_settlement(response, payer=payer, network=network)
+                        settlement = x402_payer.decode_settlement(response, payer=payer, network=network, operation_id=oid)
+                        if settlement is None and response.headers.get('X-Payment-Operation-State') == 'pending':
+                            from src.services.batch_payer import pending_authorization
+                            if pending_authorization(operation_id=oid):
+                                return x402_payer.PaymentResult(status_code=response.status_code, body=x402_payer._decode_body(response),
+                                    paid=False, network=network, payer=payer, payment_scheme='batch-settlement', payment_state='pending')
                         if settlement is None:
                             raise X402PaymentUncertain(operation_id=oid, reservation_ids=ids)
                         spend_service.reconcile(ids, status_code=response.status_code, settlement=settlement)
@@ -357,7 +386,9 @@ def tracked_payment(function):
                             error.payment_state = 'settled'
                             raise error
                         result = x402_payer.PaymentResult(status_code=response.status_code, body=x402_payer._decode_body(response), paid=True,
-                                                         transaction=settlement['transaction'], network=network, payer=payer)
+                                                         transaction=settlement.get('transaction'), network=network, payer=payer,
+                                                         payment_scheme=settlement.get('scheme', 'exact'),
+                                                         payment_state=x402_payer.settlement_payment_state(settlement))
                         complete(oid, asdict(result))
                         return result
                     except X402PaymentUncertain:
@@ -371,6 +402,8 @@ def tracked_payment(function):
         token = current_operation.set(oid)
         try:
             result = await function(*parameters.args, **parameters.kwargs)
+            if result.payment_state == 'pending':
+                return result
             if isinstance(result.body, dict) and result.body.get('error') in {
                 'payment_operation_pending', 'payment_result_persistence_pending', 'payment_receipt_persistence_pending',
             }:

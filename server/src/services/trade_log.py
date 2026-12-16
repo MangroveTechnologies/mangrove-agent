@@ -152,6 +152,11 @@ def get_position(position_id: str) -> Position | None:
     return _row_to_position(r) if r else None
 
 
+def get_trade_fees(trade_id: str) -> dict:
+    r = get_connection().execute("SELECT fees_json FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    return json.loads(r["fees_json"] or "{}") if r else {}
+
+
 def find_open_position(strategy_id: str, asset: str) -> Position | None:
     """Oldest open position for (strategy, asset) — FIFO fallback for exits
     whose intent carries no engine_position_id."""

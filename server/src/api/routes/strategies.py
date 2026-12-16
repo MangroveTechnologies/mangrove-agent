@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
 from src.services import strategy_service
+from src.services.paper_network_fees import PaperExecutionContext
 from src.services.strategy_service import (
     StrategyDetailResponse,
     StrategyMarketContext,
@@ -72,6 +73,13 @@ async def create_manual():
 @router.patch("/{strategy_id}/market", response_model=StrategyDetailResponse)
 async def configure_market(strategy_id: str, req: StrategyMarketContext) -> StrategyDetailResponse:
     return await run_in_threadpool(strategy_service.configure_market, strategy_id, req)
+
+
+@router.patch("/{strategy_id}/paper-execution-context")
+async def configure_paper_execution_context(strategy_id: str, req: PaperExecutionContext):
+    """Configure a paper chain and token pair, without wallet or live authority."""
+    from src.services import paper_network_fees
+    return await run_in_threadpool(paper_network_fees.configure, strategy_id, req)
 
 
 @router.patch(

@@ -27,9 +27,11 @@ Callers:
 
 from __future__ import annotations
 
+import json
 import math
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from src.config import app_config
@@ -72,20 +74,242 @@ def _fetch_mark_price(symbol: str) -> float:
     )
 
 
+def _fetch_usd_mark_price(symbol: str) -> float:
+    """Explicit USD reading for new USD paper books; never assume a selected pair."""
+    response = mangrove_ai_client().crypto_assets.get_market_data(symbol, provider="coingecko")
+    if getattr(response, "quote_token", None) != "USD" or getattr(response, "price_stale", None) is True:
+        raise SdkError("Paper USD book requires a current explicitly USD market reading.")
+    data = getattr(response, "data", None) or {}
+    price = data.get("current_price")
+    if isinstance(price, bool) or not isinstance(price, (float, int)) or not math.isfinite(price) or price <= 0:
+        raise SdkError("Paper USD market reading has no finite positive price.")
+    return float(price)
+
+
+_BPS = 10_000.0
+# slippage_bps already includes the per-fill floor top-up; floor_topup_bps is informational.
+_QUOTE_RATES = ("fee_bps", "slippage_bps")
+PAPER_COST_SOURCE_QUOTE = "execution_cost_quote"
+PAPER_COST_SOURCE_FALLBACK = "fallback_exit_no_fresh_quote"
+PAPER_EXIT_FALLBACK_SLIPPAGE_BPS = 25.0
+PAPER_COST_FLOOR_BPS = 5.0
+
+
+def _usable_cost_quote(intent: OrderIntent) -> tuple[dict | None, str | None]:
+    """The engine's per-fill cost quote, or None and why it cannot price this fill."""
+    quote = intent.execution_cost_quote
+    if not isinstance(quote, dict):
+        return None, intent.execution_cost_quote_reason or "execution_cost_quote absent"
+    if not all(k in quote for k in _QUOTE_RATES):
+        return None, intent.execution_cost_quote_reason or "execution_cost_quote has no rates"
+    if quote.get("basis") != "reference_notional":
+        return None, f"execution_cost_quote basis {quote.get('basis')!r} is not reference_notional"
+    rates = {}
+    for key in _QUOTE_RATES:
+        value = quote[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            return None, f"execution_cost_quote {key} is not a non-negative number"
+        rates[key] = float(value)
+        if value >= _BPS:
+            return None, f"execution_cost_quote {key} must be below 10000"
+    topup = quote.get("floor_topup_bps", 0.0)
+    if isinstance(topup, bool) or not isinstance(topup, (int, float)) or not math.isfinite(topup) or topup < 0:
+        return None, "execution_cost_quote floor_topup_bps is not a non-negative number"
+    return {**quote, **rates}, None
+
+
+def _fresh_paper_cost_quote(intent: OrderIntent, strategy_id: str, mark: float) -> dict:
+    """Ask the canonical engine at fill time, independently of an evaluation quote."""
+    from src.services import paper_confirmed, paper_network_fees, strategy_service
+
+    row = strategy_service._get_row(strategy_id)
+    strategy = strategy_service._stateless_strategy_dict(row)
+    strategy.update(strategy_service.PAPER_EVALUATION_FIELDS)
+    strategy["prior_30d_quote_volume"] = paper_confirmed.prior_30d_quote_volume(strategy_id)
+    request = {
+        "strategy": strategy, "side": intent.side, "reference_price": mark,
+        "quantity": intent.amount, "settlement_currency": paper_network_fees.book_currency(strategy_id),
+    }
+    gas, gas_reason = None, "network_fees_disabled"
+    if not paper_network_fees.applicable(strategy_id):
+        gas_reason = "network_fees_not_applicable"
+        strategy["execution_config"] = {**strategy["execution_config"], "network_fees_enabled": False}
+    elif strategy["execution_config"].get("network_fees_enabled") is True:
+        try:
+            gas = paper_network_fees.estimate(strategy_id, intent, mark)
+            request["network_fee"] = gas
+        except Exception as exc:
+            gas_reason = "network_fee_estimate_unavailable: " + type(exc).__name__ + ": " + str(exc)[:200]
+    try:
+        response = mangrove_ai_client().execution.paper_cost_quote(request)
+        data = response if isinstance(response, dict) else response.model_dump(exclude_none=True)
+    except Exception as exc:
+        # A current independently sourced gas estimate remains usable for a
+        # protective exit even if the core engine quote is unavailable.
+        data = {"execution_cost_quote_reason": "fresh_quote_failed: " + type(exc).__name__ + ": " + str(exc)[:200]}
+    if not isinstance(data, dict):
+        raise SdkError("Fresh paper quote response was not an object.")
+    if gas is not None:
+        data["network_fee"] = gas
+    else:
+        data.pop("network_fee", None)
+        data["network_fee_reason"] = gas_reason
+    return data
+
+
+def _paper_network_fee(strategy_id: str, fresh: dict) -> tuple[float, dict]:
+    """Gas is paid once in booked cash; missing gas is never described as free."""
+    from src.services import paper_network_fees, strategy_service
+
+    config = json.loads(strategy_service._get_row(strategy_id)["execution_config_json"] or "{}")
+    if not paper_network_fees.applicable(strategy_id):
+        return 0.0, {"enabled": False, "known": True, "reason": "network_fees_not_applicable"}
+    if config.get("network_fees_enabled") is not True:
+        return 0.0, {"enabled": False, "known": True, "reason": "network_fees_disabled"}
+    gas = fresh.get("network_fee")
+    try:
+        if not isinstance(gas, dict) or gas.get("currency") != paper_network_fees.book_currency(strategy_id) or not gas.get("source"):
+            raise ValueError("missing same-currency estimate")
+        amount = gas["amount"]
+        if isinstance(amount, bool) or not isinstance(amount, (float, int)) or not math.isfinite(amount) or amount < 0:
+            raise ValueError("invalid gas amount")
+        at = datetime.fromisoformat(gas["quoted_at"].replace("Z", "+00:00"))
+        if at.tzinfo is None or not 0 <= (datetime.now(timezone.utc) - at).total_seconds() <= 120:
+            raise ValueError("stale or future gas estimate")
+        return amount, {**gas, "enabled": True, "known": True}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return 0.0, {"enabled": True, "known": False, "reason": fresh.get("network_fee_reason") or "network_fee_estimate_unavailable"}
+
+
+def _recheck_paper_gas_at_booking(trade: Trade) -> None:
+    """A wait for the book lock cannot freshen an earlier gas observation."""
+    receipt = trade.fees.get("paper_costs", {}).get("network_fee", {})
+    if not receipt.get("enabled") or not receipt.get("known"):
+        return
+    at = datetime.fromisoformat(receipt["quoted_at"].replace("Z", "+00:00"))
+    if at.tzinfo is not None and 0 <= (datetime.now(timezone.utc) - at).total_seconds() <= 120:
+        return
+    if trade.order_intent.action != "exit":
+        raise SdkError("Paper entry refused: network_fee_estimate_stale_at_booking")
+    # Protective exit continuity: remove a now-stale estimate instead of
+    # presenting it as current gas. Core fee and slippage remain charged.
+    trade.output_amount += receipt["amount"]
+    trade.fees["paper_costs"]["network_fee"] = {
+        "enabled": True, "known": False, "reason": "network_fee_estimate_stale_at_booking",
+    }
+
+
+def _last_quoted_paper_fee(strategy_id: str) -> dict:
+    """A known earlier engine fee is evidence, never a current venue schedule."""
+    from src.services import broker_store
+
+    now = datetime.now(timezone.utc)
+    with broker_store.connection() as conn:
+        rows = conn.execute("SELECT id,fees_json,executed_at FROM trades WHERE strategy_id=? "
+                            "AND mode='paper' AND status='simulated' ORDER BY julianday(executed_at) DESC,id DESC",
+                            (strategy_id,))
+        for row in rows:
+            try:
+                fees = json.loads(row["fees_json"] or "{}")
+                if not isinstance(fees, dict):
+                    raise ValueError("invalid fee receipt")
+                costs = fees.get("paper_costs") or {}
+                if not isinstance(costs, dict):
+                    raise ValueError("invalid fee receipt")
+                fee = costs.get("fee_bps")
+                if costs.get("source") != PAPER_COST_SOURCE_QUOTE:
+                    continue
+                if (isinstance(fee, bool) or not isinstance(fee, (int, float))
+                        or not math.isfinite(fee) or not 0 <= fee < _BPS):
+                    raise ValueError("invalid recorded fee")
+                quoted_at = costs.get("quoted_at") or row["executed_at"]
+                at = datetime.fromisoformat(quoted_at.replace("Z", "+00:00"))
+                booked_at = datetime.fromisoformat(row["executed_at"].replace("Z", "+00:00"))
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                if booked_at.tzinfo is None:
+                    booked_at = booked_at.replace(tzinfo=timezone.utc)
+                if at > now or booked_at > now:
+                    raise ValueError("future fee receipt")
+                age = (now - at).total_seconds()
+            except (ValueError, TypeError, AttributeError):
+                _log.warning("paper.fee.invalid_receipt", strategy_id=strategy_id, trade_id=row["id"])
+                continue
+            return {"fee_bps": fee, "fee_known": True, "fee_source": "last_engine_quote",
+                    "fee_source_quoted_at": quoted_at, "fee_source_age_seconds": age}
+
+    return {"fee_bps": 0.0, "fee_known": False, "fee_source": "unknown",
+            "fee_source_quoted_at": None, "fee_source_age_seconds": None}
+
+
 def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None, *, record: bool = True) -> Trade:
-    """Simulate a paper fill at the current mark price."""
-    mark = _fetch_mark_price(intent.symbol)
-    # Convention: "buy" spends USDC for the asset; "sell" does the reverse.
-    # For paper we're not actually moving funds; we just record what the fill
-    # would have looked like.
+    """Fresh engine pricing for entries; protective exits retain a flagged fallback."""
+    from src.services import paper_network_fees
+
+    currency = paper_network_fees.book_currency(strategy_id)
+    mark = _fetch_usd_mark_price(intent.symbol) if currency == "USD" else _fetch_mark_price(intent.symbol)
+    quoted_at = None
+    fresh = {}
+    try:
+        fresh = _fresh_paper_cost_quote(intent, strategy_id, mark)
+        quoted_at = fresh.get("quoted_at")
+        quoted_intent = intent.model_copy(update={
+            "execution_cost_quote": fresh.get("execution_cost_quote"),
+            "execution_cost_quote_reason": fresh.get("execution_cost_quote_reason"),
+        })
+        quote, missing = _usable_cost_quote(quoted_intent)
+    except Exception as exc:
+        quote, missing = None, "fresh_quote_failed: " + type(exc).__name__ + ": " + str(exc)[:200]
+    gas_amount, gas_receipt = _paper_network_fee(strategy_id, fresh)
+    if not gas_receipt["known"]:
+        if intent.action != "exit":
+            raise SdkError("Paper entry refused: " + gas_receipt["reason"])
+        _log.warning("order.paper.network_fee_unknown", strategy_id=strategy_id, reason=gas_receipt["reason"])
+    source = PAPER_COST_SOURCE_QUOTE
+    fallback = {}
+    if quote is None:
+        if intent.action != "exit":
+            raise SdkError("Paper entry refused: fresh execution cost quote unavailable: " + str(missing))
+        fallback = _last_quoted_paper_fee(strategy_id)
+        quote = {"fee_bps": fallback["fee_bps"], "slippage_bps": PAPER_EXIT_FALLBACK_SLIPPAGE_BPS,
+                 "floor_topup_bps": 0.0, "fee_model": "last_known_or_unknown",
+                 "slippage_model": "exit_fallback_25bps", "basis": "reference_notional"}
+        source = PAPER_COST_SOURCE_FALLBACK
+        _log.warning("order.paper.cost_quote_missing", strategy_id=strategy_id,
+                     symbol=intent.symbol, side=intent.side, reason=missing)
+    # The fee is charged on the slipped price. Solve the combined floor on the
+    # reference notional, separately for buys and sells; the rates do not just add.
+    fee_rate = quote["fee_bps"] / _BPS
+    required_slip = max(0.0, (PAPER_COST_FLOOR_BPS / _BPS - fee_rate)
+                        / (1 + fee_rate if intent.side == "buy" else 1 - fee_rate))
+    floor_added = max(0.0, required_slip * _BPS - quote["slippage_bps"])
+    quote = {**quote, "slippage_bps": quote["slippage_bps"] + floor_added,
+             "floor_topup_bps": float(quote.get("floor_topup_bps") or 0.0) + floor_added}
+    adverse = quote["slippage_bps"] / _BPS
+    fill_price = mark * (1 + adverse) if intent.side == "buy" else mark * (1 - adverse)
+    fee = intent.amount * fill_price * quote["fee_bps"] / _BPS
+    paper_costs = {
+        "source": source,
+        "reference_price": mark,
+        "quoted_at": quoted_at if source == PAPER_COST_SOURCE_QUOTE else None,
+        **fallback,
+        "fee_amount": fee,
+        "fee_asset": currency,
+        "network_fee": gas_receipt,
+        **{k: quote.get(k) for k in (*_QUOTE_RATES, "floor_topup_bps", "fee_model", "slippage_model", "basis")},
+    }
+    if missing is not None:
+        paper_costs["reason"] = missing
+    # New explicit paper books use the engine's USD accounting currency.
+    # Older books keep their original USDC labels and numeric receipts.
     if intent.side == "buy":
-        input_token, output_token = "USDC", intent.symbol
-        input_amount = intent.amount * mark
+        input_token, output_token = currency, intent.symbol
+        input_amount = intent.amount * fill_price + fee + gas_amount
         output_amount = intent.amount
     else:
-        input_token, output_token = intent.symbol, "USDC"
+        input_token, output_token = intent.symbol, currency
         input_amount = intent.amount
-        output_amount = intent.amount * mark
+        output_amount = intent.amount * fill_price - fee - gas_amount
 
     trade = Trade(
         id=str(uuid.uuid4()),
@@ -98,12 +322,13 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
         input_amount=input_amount,
         output_token=output_token,
         output_amount=output_amount,
-        fill_price=mark,
-        fees={},
+        fill_price=fill_price,
+        fees={"paper_costs": paper_costs},
         status="simulated",
         executed_at=trade_log.now_utc(),
     )
     if record:
+        _recheck_paper_gas_at_booking(trade)
         trade_log.log_trade(trade)
     if record:
         _log.info(
@@ -113,7 +338,10 @@ def _paper_fill(intent: OrderIntent, strategy_id: str, evaluation_id: str | None
             symbol=intent.symbol,
             side=intent.side,
             amount=intent.amount,
-            fill_price=mark,
+            fill_price=fill_price,
+            reference_price=mark,
+            fee=fee,
+            cost_source=paper_costs["source"],
         )
     return trade
 
@@ -603,7 +831,11 @@ def _maintain_position(trade: Trade, strategy_id: str) -> None:
         closed_fraction = min(exit_amount / position.entry_amount, 1.0) if position.entry_amount else 1.0
         entry_cost = position.entry_price * position.entry_amount * closed_fraction
         exit_proceeds = trade.fill_price * exit_amount
-        trade_log.set_trade_pnl(trade.id, exit_proceeds - entry_cost)
+        pnl = exit_proceeds - entry_cost
+        if trade.mode == "paper":
+            entry_fees = trade_log.get_trade_fees(position.entry_trade_id)
+            pnl -= _paper_fee(trade.fees) + _paper_fee(entry_fees) * closed_fraction
+        trade_log.set_trade_pnl(trade.id, pnl)
     except Exception as e:  # noqa: BLE001
         _log.error(
             "position.bookkeeping.errored",
@@ -611,6 +843,10 @@ def _maintain_position(trade: Trade, strategy_id: str) -> None:
             trade_id=trade.id,
             exception=str(e),
         )
+
+
+def _paper_fee(fees: dict) -> float:
+    return float(((fees or {}).get("paper_costs") or {}).get("fee_amount") or 0.0)
 
 
 def execute_many(

@@ -36,8 +36,8 @@ or are `/health`.
 | Auth | `X-API-Key` header holding one of the keys in the `API_KEYS` config value (comma-separated) |
 | x402 | An x402 payment, or a valid `X-API-Key` for free access |
 
-The key is the agent's own local key, not a MangroveAI key. When `AUTH_ENABLED` is false,
-every route accepts requests without a key. The two placeholder values shipped in the example
+The key is the agent's own local key, not a MangroveAI key. Authenticated local routes
+refuse privileged access when `AUTH_ENABLED` is false. The two placeholder values shipped in the example
 config (`dev-key-1` and `GENERATED_BY_SETUP`) never authenticate; `scripts/setup.sh` replaces
 them with a generated key.
 
@@ -122,6 +122,7 @@ runs directly under the separate custody UID, outside HTTP/MCP and agent RPC.
 | GET | `/wallet/{address}/reveal` | Auth | Retired; no address export (410) |
 | POST | `/wallet/{address}/confirm-backup` | Auth | Retired; human custody confirmation (410) |
 | GET | `/wallet/list` | Auth | Public addresses and metadata only |
+| GET | `/wallet/setup-status` | Auth | Unsigned custody readiness; optional public `address` query; no funding or remote lookup |
 | GET | `/wallet/{address}/balances?chain_id=<int>` | Auth | Public token balances |
 | GET | `/wallet/{address}/portfolio?chain_id=<int>` | Auth | Public portfolio reads |
 | GET | `/wallet/{address}/history?limit=<int>` | Auth | Public transaction history |

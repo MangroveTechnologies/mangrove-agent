@@ -334,7 +334,7 @@ class X402PaymentUncertain(X402PaymentError):
                  operation_id=None, pause_until=None):
         super().__init__(
             "This operation's payment outcome is unresolved; its amount remains reserved.",
-            suggestion="A new user request can proceed within the remaining budget, including a fresh call to the same tool. For a fresh request omit the old operation ID; for recovery reuse it. Never turn an automatic recovery into a new payment. The original payment remains tracked by background reconciliation.",
+            suggestion="Do not automatically retry this request or create a fresh payment. Recover only the original operation using its operation ID and unchanged arguments. Its authorization remains held; the same channel may block further payments until recovery. Independent user-requested work is subject to the remaining allowance and channel availability.",
             correlation_id=correlation_id,
         )
         self.reservation_ids = list(reservation_ids)
@@ -355,10 +355,10 @@ class X402PaymentUncertain(X402PaymentError):
         self._payment_state = value
         if value == "settled":
             self.message = "Payment is confirmed, but this operation's result is not yet available."
-            self.suggestion = "Recover the original operation using its operation ID. Do not authorize another payment for this request. Independent requests may proceed within the remaining budget."
+            self.suggestion = "Recover the original operation using its operation ID. Do not authorize another payment for this request. Do not automatically retry as a fresh request. Independent user-requested work remains subject to allowance and channel availability."
         elif value == "released":
             self.message = "The old payment expired unused or was cancelled and its reservation was released, but the original recovery proof is missing."
-            self.suggestion = "Do not repeat this recovery attempt. Operator review must confirm the server did not execute the request before retiring it. Independent requests may proceed within the existing budget."
+            self.suggestion = "Do not repeat this recovery attempt. Operator review must confirm the server did not execute the request before retiring it. Do not automatically retry as a fresh request. Independent user-requested work remains subject to allowance and channel availability."
         else:
             self.message = "This operation's payment outcome is unresolved; its amount remains reserved."
         self.args = (self.message,)

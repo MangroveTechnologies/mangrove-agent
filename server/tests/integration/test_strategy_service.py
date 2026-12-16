@@ -59,6 +59,7 @@ def mock_ai_sdk(monkeypatch):
     """Stub mangrove_ai_client used by strategy_service."""
 
     client = MagicMock()
+    client.execution.paper_cost_quote.return_value = {"quoted_at": "2026-12-05T20:00:00+00:00", "execution_cost_quote": {"fee_bps": 0.0, "slippage_bps": 5.0, "floor_topup_bps": 5.0, "fee_model": "fixture", "slippage_model": "fixture", "basis": "reference_notional"}}
 
     # Backtests always succeed with the same metrics.
     bt_result = MagicMock()
@@ -379,7 +380,7 @@ def test_tick_maps_engine_shaped_orders(temp_db, mock_ai_sdk, monkeypatch):
     assert t.output_token == "ETH"
     assert t.output_amount == pytest.approx(0.04)
     assert t.input_token == "USDC"
-    assert t.input_amount == pytest.approx(100.0)
+    assert t.input_amount == pytest.approx(100.05)
     assert t.order_intent.action == "enter"
     assert t.order_intent.side == "buy"
     assert t.order_intent.ref_price == pytest.approx(2500.0)
@@ -540,9 +541,9 @@ def test_tick_stateless_lane_round_trips_state(temp_db, mock_ai_sdk, monkeypatch
     _, kwargs2 = mock_ai_sdk.execution.evaluate_by_object.call_args
     assert len(kwargs2["open_positions"]) == 1
     assert kwargs2["open_positions"][0]["id"] == "pos-e1"
-    assert kwargs2["open_positions"][0]["entry_price"] == 2500
+    assert kwargs2["open_positions"][0]["entry_price"] == 2501.25
     sent2 = mock_ai_sdk.execution.evaluate_by_object.call_args.args[0]
-    assert sent2["execution_state"]["cash_balance"] == 9900.0
+    assert sent2["execution_state"]["cash_balance"] == 9899.95
 
 
 def test_tick_default_lane_stays_server(temp_db, mock_ai_sdk, monkeypatch):

@@ -18,6 +18,8 @@ from pydantic import BaseModel
 
 from src.custody import client as custody_client
 from src.custody import runtime as custody_runtime
+from src.custody.usdc import USDC_BY_CHAIN_ID as _X402_USDC_BY_CHAIN_ID
+from src.custody.usdc import canonical_usdc_addresses as canonical_usdc_addresses
 from src.services.secret_vault import vault
 from src.shared.crypto.fernet import decrypt, encrypt, get_master_key_source
 from src.shared.db.sqlite import get_connection
@@ -65,17 +67,6 @@ _X402_PRIMARY_TYPE = "TransferWithAuthorization"
 # in config and is deliberately NOT read here: a guard whose allowlist comes
 # from config can be widened by editing config, which defeats the point of
 # having a guard. Adding a chain is a reviewed source change.
-_X402_USDC_BY_CHAIN_ID: dict[int, str] = {
-    8453: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",   # Base mainnet
-    84532: "0x036cbd53842c5426634e7929541ec2318f3dcf7e",  # Base Sepolia
-}
-
-
-def canonical_usdc_addresses() -> dict[int, str]:
-    """Copy the locally reviewed USDC deployments without exposing mutable policy."""
-    return _X402_USDC_BY_CHAIN_ID.copy()
-
-
 # The canonical EIP-3009 struct, pinned field-for-field and in order.
 #
 # Checking primaryType alone is not enough: EIP-712 derives its typehash from
@@ -498,11 +489,10 @@ def create_wallet(
 ) -> WalletCreateResponse:
     """Create and encrypt a wallet inside the dedicated custody service. Returns public metadata and human backup instructions, with an empty deprecated vault_token field."""
     if not custody_runtime.active():
-        response = WalletCreateResponse.model_validate(custody_client.call("create_wallet", {
-            "chain": chain, "network": network, "chain_id": chain_id, "label": label,
-        }))
-        _cache_wallet_metadata(response.model_dump(mode="json"))
-        return response
+        raise SigningError(
+            "Wallet creation requires a separate human approval in the protected wallet screen.",
+            suggestion="Open Wallets and backups in the independent custody approval screen, create or import the wallet, then refresh the wallet list. This does not authorize spending.",
+        )
     chain_normalized = chain.lower()
     if chain_normalized == "xrpl":
         from xrpl.wallet import Wallet
@@ -981,6 +971,48 @@ def sign(unsigned_tx: dict, wallet_address: str, chain_id: int | None = None, *,
     raw = signed.rawTransaction if hasattr(signed, "rawTransaction") else signed.raw_transaction
     raw_hex = raw.hex()
     return raw_hex if raw_hex.startswith("0x") else "0x" + raw_hex
+
+
+def sign_batch_withdrawal(*, unsigned_tx: dict, wallet_address: str, channel_config: dict,
+                          action: str, amount: int = 0) -> str:
+    """Human-administrator-only escape signing; deliberately absent from agent RPC."""
+    from src.custody.batch import validate_withdrawal
+
+    if not custody_runtime.active():
+        raise SigningError('Escrow withdrawal signing requires the independent custody administrator.')
+    validate_withdrawal(unsigned_tx=unsigned_tx, wallet_address=wallet_address, channel_config=channel_config,
+                        action=action, amount=amount)
+    require_backup_confirmed(wallet_address)
+    secret = _load_secret(wallet_address)
+    try:
+        signed = _account_from_secret(secret).sign_transaction(unsigned_tx)
+        return '0x' + bytes(signed.raw_transaction).hex()
+    finally:
+        del secret
+
+
+def sign_batch_payment(*, domain: dict, types: dict, primary_type: str, message: dict,
+                       wallet_address: str, channel_config: dict, deposit_salt: str | None = None) -> bytes:
+    """Sign only the official batch voucher/deposit through isolated custody policy."""
+    from src.custody.batch import validate
+
+    message = {key: ("0x" + bytes(value).hex() if isinstance(value, (bytes, bytearray)) else value)
+               for key, value in message.items()}
+    arguments = dict(domain=domain, types=types, primary_type=primary_type, message=message,
+                     wallet_address=wallet_address, channel_config=channel_config, deposit_salt=deposit_salt)
+    validate(**arguments)
+    if not custody_runtime.active():
+        result = custody_client.call("sign_batch_payment", arguments)
+        return bytes.fromhex(result.removeprefix("0x"))
+    secret = _load_secret(wallet_address)
+    try:
+        signed = _account_from_secret(secret).sign_typed_data(
+            domain_data=domain, message_types=types, message_data=message)
+        return bytes(signed.signature)
+    except Exception:
+        raise SigningError("Failed to sign the guarded batch payment.") from None
+    finally:
+        del secret
 
 
 def sign_x402_authorization(

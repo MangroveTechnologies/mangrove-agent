@@ -164,6 +164,10 @@ def main():
     item.add_argument("--legacy-master-key", type=Path, required=True)
     item = sub.add_parser("approve-marketplace")
     item.add_argument("request_file", type=Path)
+    item = sub.add_parser("approve-escrow-deposit")
+    item.add_argument("request_file", type=Path)
+    item = sub.add_parser("sign-escrow-withdrawal")
+    item.add_argument("request_file", type=Path)
     args = parser.parse_args()
     require_terminal()
     settings = initialize(args.config)
@@ -196,10 +200,49 @@ def main():
         if input("Type MIGRATE STOPPED SNAPSHOT after stopping the legacy agent and protecting its recovery copies: ") != "MIGRATE STOPPED SNAPSHOT":
             raise ValueError("Migration cancelled")
         print_migration_result(migrate(args.legacy_db, args.legacy_master_key, settings))
-    elif args.action == "approve-marketplace":
+    elif args.action == 'sign-escrow-withdrawal':
+        import os
+        import time
+
+        from eth_utils import keccak
+
+        from src.custody.batch import validate_withdrawal
+
         request = json.loads(args.request_file.read_text())
-        if request.get("operation") != "sign_marketplace_proof" or set(request) != {"operation", "arguments"}:
-            raise ValueError("Expected a complete marketplace proof request")
+        if set(request) != {'operation', 'arguments'} or request['operation'] != 'sign_batch_withdrawal':
+            raise ValueError('Expected the complete escrow withdrawal request')
+        validate_withdrawal(**request['arguments'])
+        print(json.dumps(request, indent=2, sort_keys=True))
+        print('This returns eligible escrow only to its original payer. Network gas is charged to that wallet.')
+        if input('Type SIGN EXACT ESCROW WITHDRAWAL after checking the action, amount, delay and gas: ') != 'SIGN EXACT ESCROW WITHDRAWAL':
+            raise ValueError('Withdrawal signing cancelled')
+        policy = Policy(settings.get('policy', {}), Path(settings['state_dir']))
+        policy.db.execute('INSERT OR REPLACE INTO approvals VALUES(?,?)', (digest(request), int(time.time())))
+        policy.db.commit()
+        signed = policy.sign(request['operation'], request['arguments'],
+                             lambda: wallet_manager.sign_batch_withdrawal(**request['arguments']))
+        transaction = '0x' + keccak(bytes.fromhex(signed[2:])).hex()
+        output = Path(settings['state_dir']) / ('escrow-withdrawal-' + transaction[2:] + '.json')
+        # Fixed private destination; no arbitrary agent-selected output path.
+        if not output.exists():
+            descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'w') as stream:
+                json.dump({'transactionHash': transaction, 'signedTransaction': signed}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        print('Signed transaction saved privately: ' + str(output))
+        print('No transaction was broadcast. Submit these exact bytes using your independent wallet/RPC tool.')
+    elif args.action in {"approve-marketplace", "approve-escrow-deposit"}:
+        request = json.loads(args.request_file.read_text())
+        operation = "sign_marketplace_proof" if args.action == "approve-marketplace" else "sign_batch_payment"
+        if request.get("operation") != operation or set(request) != {"operation", "arguments"}:
+            raise ValueError("Expected a complete exact signing request")
+        if operation == "sign_batch_payment":
+            from src.custody.batch import validate
+
+            if request["arguments"].get("primary_type") != "ReceiveWithAuthorization":
+                raise ValueError("Only an escrow deposit can use this approval command")
+            validate(**request["arguments"])
         print(json.dumps(request, indent=2, sort_keys=True))
         if input("Type APPROVE EXACT ACTION after checking every displayed wallet, action and argument: ") != "APPROVE EXACT ACTION":
             raise ValueError("Approval cancelled")
@@ -207,7 +250,7 @@ def main():
         import time
         policy.db.execute("INSERT OR REPLACE INTO approvals VALUES(?,?)", (digest(request), int(time.time())))
         policy.db.commit()
-        print("Exact marketplace proof approved for ten minutes. No signature was created.")
+        print("Exact action approved for ten minutes. No signature was created.")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ matches that reference implementation byte for byte (MangroveAI pins the same te
 """
 from __future__ import annotations
 
+import base64
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -67,13 +69,19 @@ def build_siwx_header(endpoint: str) -> str:
     identity a proof gives and the one a payment gives are the same), on the configured
     network. Raises when there is no payer wallet or network to sign with.
     """
-    from x402.extensions.sign_in_with_x import encode_siwx_header
-    from x402.extensions.sign_in_with_x.types import SIWxPayload
-
     from src.services import wallet_manager, x402_payer
 
     payer = x402_payer.resolve_payer_wallet(None)
     network = x402_payer._require_network()
+    return build_siwx_header_for_wallet(endpoint, payer, network, wallet_manager.sign_siwx_message)
+
+
+def build_siwx_header_for_wallet(endpoint, payer, network, signer):
+    """Build the same fixed identity proof for an explicitly selected wallet.
+
+    Protected native accounting refresh supplies its custody-policy signer;
+    ordinary clients keep using the configured payer through build_siwx_header.
+    """
     url = httpx.URL(endpoint)
     domain = url.netloc.decode("ascii")
     issued = datetime.now(timezone.utc) - timedelta(seconds=CLOCK_SKEW_SECONDS)
@@ -84,8 +92,14 @@ def build_siwx_header(endpoint: str) -> str:
         "expirationTime": _stamp(issued + timedelta(seconds=WINDOW_SECONDS)),
         "statement": STATEMENT,
     }
-    signature = wallet_manager.sign_siwx_message(
+    signature = signer(
         wallet_address=payer, domain=domain, uri=fields["uri"], chain=network,
         nonce=fields["nonce"], issued_at=fields["issuedAt"],
         expiration_time=fields["expirationTime"])
-    return encode_siwx_header(SIWxPayload(**fields, signature=signature))
+    if not isinstance(signature, str) or not signature:
+        raise ValueError('Identity signer did not return a signature')
+    # The wire format is base64(JSON). Importing x402.extensions eagerly loads
+    # unrelated Bazaar validation and its optional jsonschema dependency. Keep
+    # this narrow client encoder usable in the locked custody runtime; signing
+    # and verification remain with the existing guarded EIP-4361 implementation.
+    return base64.b64encode(json.dumps({**fields, 'signature': signature}).encode('utf-8')).decode('ascii')

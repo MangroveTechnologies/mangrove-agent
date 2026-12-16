@@ -51,6 +51,7 @@ def client(tmp_path, monkeypatch):
 
     # Build the SDK mock.
     sdk = MagicMock()
+    sdk.execution.paper_cost_quote.return_value = {"quoted_at": "2026-12-05T20:00:00+00:00", "execution_cost_quote": {"fee_bps": 0.0, "slippage_bps": 5.0, "floor_topup_bps": 5.0, "fee_model": "fixture", "slippage_model": "fixture", "basis": "reference_notional"}}
 
     # Signals catalog — categories must cover what the "momentum" goal maps
     # to in candidate_generator (trigger: momentum/trend; filter: volume/trend).
@@ -237,7 +238,7 @@ def test_paper_lifecycle_end_to_end(client):
     assert trade["mode"] == "paper"
     assert trade["status"] == "simulated"
     assert trade["tx_hash"] is None
-    assert trade["fill_price"] == 2500.0
+    assert trade["fill_price"] == 2501.25
     assert trade["input_token"] == "USDC"
     assert trade["output_token"] == "ETH"
 
