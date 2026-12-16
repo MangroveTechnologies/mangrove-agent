@@ -1,9 +1,8 @@
 """Reviewed guided-installation code updates; private state is never rolled back.
 
 Loaded only from root-staged reviewed source for protected updates, or from the
-root-owned installed template for the restricted workspace update. A dependency
-environment upgrade requires a separate explicit human approval. No wallet
-approval, key access, identity change or private-state rollback is performed.
+root-owned installed template for the restricted workspace update. No migration,
+wallet approval, key access, identity change or dependency upgrade is performed.
 """
 from __future__ import annotations
 
@@ -21,25 +20,10 @@ import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 
 EXCLUDED = {'.git', '.venv', 'agent-data', '__pycache__', '.custody-workspace.json'}
 PRIVATE_CONFIGS = {'local-config.json', 'custody-config.json', 'settings.local.json'}
-
-
-@contextmanager
-def installation_lock(root, owned):
-    """Serialize protected software updates and network changes."""
-    owned(root, 0)
-    path = root / '.installation.lock'
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        owned(path, 0, private=True)
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(descriptor)
 
 
 def revision(value):
@@ -100,10 +84,9 @@ def manifest(tree, *, verify=None):
 
 
 class ProtectedUpgrade:
-    def __init__(self, root, source, owned, run, *, upgrade_dependencies=False):
+    def __init__(self, root, source, owned, run):
         self.root, self.source = Path(root), Path(source)
         self.owned, self.run = owned, run
-        self.upgrade_dependencies = upgrade_dependencies
         self.app = self.root / 'app'
         self.template = self.root / 'client-template'
         self.record_path = self.root / 'setup.json'
@@ -177,7 +160,6 @@ class ProtectedUpgrade:
             time.sleep(0.1)
 
     def start(self):
-        self.started_at_ns = time.time_ns()
         self.owned(self.plist, 0)
         definition = plistlib.loads(self.plist.read_bytes())
         expected = [str(self.app / '.venv/bin/python'), '-I',
@@ -241,60 +223,24 @@ if importlib.util.find_spec('src.custody.runtime_check') is not None:
  from src.custody.runtime_check import check_identity_encoding
  check_identity_encoding()
 from src.custody.transport import send,receive,peer_uid
-last='socket_unavailable'
-deadline=time.monotonic()+30
-while True:
+last=None
+for attempt in range(30):
  try:
   with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
    connection.settimeout(2)
    connection.connect(sys.argv[2])
-   if peer_uid(connection)!=int(sys.argv[3]):
-    raise SystemExit('Custody public readiness failed: peer_mismatch')
+   assert peer_uid(connection)==int(sys.argv[3])
    send(connection,{'operation':'list_wallets','arguments':{}})
-   response=receive(connection)
-   if not isinstance(response,dict) or response.get('ok') is not True:
-    raise SystemExit('Custody public readiness failed: request_rejected')
+   assert receive(connection).get('ok') is True
   print('Custody public readiness passed')
   break
- except (OSError,AssertionError,ValueError) as error:
-  last={FileNotFoundError:'socket_missing',ConnectionRefusedError:'socket_refused',
-        PermissionError:'socket_permission',TimeoutError:'socket_timeout'}.get(type(error),'transport_failure')
-  if time.monotonic()>=deadline: raise SystemExit('Custody public readiness failed: '+last)
+ except (OSError,AssertionError,ValueError):
+  if attempt==29: raise SystemExit('Custody public readiness failed')
   time.sleep(0.2)
 '''
-        try:
-            self.run('/usr/bin/sudo', '-H', '-u', agent, self.app / '.venv/bin/python', '-I', '-B', '-c', program,
-                     self.app / 'server', self.settings['socket_path'], str(self.settings['custody_uid']),
-                     timeout=75)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            self._startup_diagnostic()
-            if isinstance(error, subprocess.TimeoutExpired):
-                raise ValueError('Custody public readiness timed out; startup diagnostics were reported') from None
-            raise
-
-    def _startup_diagnostic(self):
-        """Print only fixed stage/error codes from this startup; never raw logs."""
-        stages = {'imports', 'runtime_permissions', 'state_permissions', 'application_config',
-                  'database', 'policy_recovery', 'listeners', 'ready'}
-        errors = {'PermissionError', 'FileNotFoundError', 'ModuleNotFoundError', 'ImportError',
-                  'ValueError', 'KeyError', 'TypeError', 'OperationalError', 'SystemExit', 'other', None}
-        try:
-            path = Path(self.settings['socket_path']).parent / 'startup-status.json'
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(descriptor, 'rb') as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.settings['custody_uid']
-                        or info.st_mode & 0o022 or info.st_size > 1024):
-                    raise ValueError
-                record = json.loads(stream.read(1025))
-            if (record.get('version') != 1 or type(record.get('at_ns')) is not int
-                    or record['at_ns'] < getattr(self, 'started_at_ns', time.time_ns())
-                    or record.get('stage') not in stages or record.get('error') not in errors):
-                raise ValueError
-            print('Custody startup diagnostic: stage=' + record['stage'] +
-                  ', error=' + (record['error'] or 'none'), flush=True)
-        except (OSError, ValueError, TypeError, AttributeError):
-            print('Custody startup diagnostic: unavailable (no valid current startup record)', flush=True)
+        self.run('/usr/bin/sudo', '-H', '-u', agent, self.app / '.venv/bin/python', '-I', '-c', program,
+                 self.app / 'server', self.settings['socket_path'], str(self.settings['custody_uid']),
+                 timeout=75)
 
     def _validate_tree(self, path):
         manifest(path, verify=self.owned)
@@ -335,8 +281,7 @@ print('Restricted workspace source access verified.')
         self._validate_tree(self.app / 'server')
         self._validate_tree(self.app / 'scripts')
         old_manifest = manifest(self.template, verify=self.owned)
-        if (not self.upgrade_dependencies and
-                (self.app / 'server/requirements-custody.lock').read_bytes() != (self.source / 'server/requirements-custody.lock').read_bytes()):
+        if (self.app / 'server/requirements-custody.lock').read_bytes() != (self.source / 'server/requirements-custody.lock').read_bytes():
             raise ValueError('Custody dependency changes require a separately reviewed runtime upgrade')
         history = self.root / 'source-history'
         if not history.exists():
@@ -375,62 +320,13 @@ print('Restricted workspace source access verified.')
             new_record = {**self.record, 'revision': new_revision, 'source_sha256': source_hash}
             # Exact old record bytes survive rollback, including consent fields.
             shutil.copy2(self.record_path, self.work / 'old-record.json')
-            if self.upgrade_dependencies:
-                self._prepare_runtime()
-            atomic_json(self.journal, {'version': 1, 'phase': 'prepared', 'new_record': new_record,
-                                      'runtime_upgrade': self.upgrade_dependencies})
+            atomic_json(self.journal, {'version': 1, 'phase': 'prepared', 'new_record': new_record})
         except BaseException:
             shutil.rmtree(self.work)
             raise
 
-    def _prepare_runtime(self):
-        """Build pinned wheels separately, before stopping the existing service."""
-        print('Preparing the separately approved custody runtime; the existing service is still running.', flush=True)
-        framework = Path('/Library/Frameworks/Python.framework/Versions/3.13/bin/python3')
-        spec = importlib.util.spec_from_file_location('runtime_installer', self.source / 'scripts/setup-custody-macos.py')
-        installer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(installer)
-        installer.runtime_plan(framework)
-        runtime = self.work / 'new-runtime'
-        env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': str(self.work),
-               'PIP_CONFIG_FILE': '/dev/null', 'PYTHONDONTWRITEBYTECODE': '1'}
-        self.run(framework, '-I', '-m', 'venv', '--copies', runtime, env=env, cwd='/', timeout=120)
-        python = runtime / 'bin/python'
-        self.run(python, '-I', '-m', 'pip', '--isolated', 'install', '--index-url', 'https://pypi.org/simple',
-                 '--disable-pip-version-check', '--no-cache-dir', '--require-hashes', '--only-binary=:all:',
-                 '-r', self.work / 'new-server/requirements-custody.lock', env=env, cwd='/', timeout=900)
-        self.run(python, '-I', '-m', 'pip', '--isolated', 'check', env=env, cwd='/', timeout=60)
-        # -I ignores PYTHONDONTWRITEBYTECODE. Use -B explicitly so this
-        # root-owned check cannot create mode-0700 caches in the public code
-        # after its permissions have been normalized for the custody UID.
-        self.run(python, '-I', '-B', '-c',
-                 'import sys; sys.path.insert(0,sys.argv[1]); '
-                 'from src.custody.runtime_check import check_identity_encoding; check_identity_encoding()',
-                 self.work / 'new-server', env=env, cwd='/', timeout=60)
-        # venv entry-point shebangs and activation scripts embed the build path.
-        # Only public runtime text is relocated; no installed state is read.
-        for path in (runtime / 'bin').iterdir():
-            if path.is_file() and not path.is_symlink():
-                data = path.read_bytes()
-                if b'\x00' not in data and str(runtime).encode() in data:
-                    path.write_bytes(data.replace(str(runtime).encode(), str(self.app / '.venv').encode()))
-        for path in [runtime, *runtime.rglob('*')]:
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise ValueError('New runtime contains an unsupported link or special file')
-            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
-            self.owned(path, 0)
-        print('Pinned runtime checks passed. Ready for the transactional software switch.', flush=True)
-
-    def _components(self):
-        result = [('server', self.app / 'server'), ('scripts', self.app / 'scripts'), ('template', self.template)]
-        # Recovery follows the durable transaction, not the next caller's flags.
-        transaction = json.loads(self.journal.read_text())
-        if transaction.get('runtime_upgrade') is True:
-            result.append(('runtime', self.app / '.venv'))
-        return result
-
     def _swap(self):
-        for name, destination in self._components():
+        for name, destination in (('server', self.app / 'server'), ('scripts', self.app / 'scripts'), ('template', self.template)):
             os.rename(destination, self.work / ('old-' + name))
             sync_directory(destination.parent)
             sync_directory(self.work)
@@ -439,7 +335,7 @@ print('Restricted workspace source access verified.')
             sync_directory(self.work)
 
     def _restore(self):
-        for name, destination in self._components():
+        for name, destination in (('server', self.app / 'server'), ('scripts', self.app / 'scripts'), ('template', self.template)):
             saved = self.work / ('old-' + name)
             if saved.exists():
                 if destination.exists():
@@ -466,7 +362,7 @@ print('Restricted workspace source access verified.')
     def recover(self):
         self.owned(self.work, 0, private=True)
         if not self.journal.exists():
-            allowed = {'new-server', 'new-scripts', 'new-template', 'new-runtime', 'old-record.json', '.cache'}
+            allowed = {'new-server', 'new-scripts', 'new-template', 'old-record.json'}
             if any(path.name not in allowed and not path.name.startswith('.custody-update-') for path in self.work.iterdir()):
                 raise ValueError('Incomplete update needs administrator inspection')
             shutil.rmtree(self.work)  # Preparation only: no old code was moved.
@@ -491,12 +387,6 @@ print('Restricted workspace source access verified.')
         shutil.rmtree(self.work)
 
     def apply(self, new_revision, source_hash):
-        with installation_lock(self.root, self.owned):
-            if (self.root / '.network-migration.json').exists():
-                raise ValueError('Resume the approved network migration before updating software')
-            return self._apply(new_revision, source_hash)
-
-    def _apply(self, new_revision, source_hash):
         revision(new_revision)
         if not isinstance(source_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', source_hash):
             raise ValueError('Invalid reviewed archive digest')

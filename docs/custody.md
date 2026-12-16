@@ -130,27 +130,6 @@ Python environment stays in place; a changed custody dependency lock refuses
 this update and requires a separately reviewed runtime upgrade. A public
 readiness check must pass before the update is recorded as complete.
 
-For a reviewed local candidate whose custody lock differs, the local installer
-reports the dependency changes before requesting administrator access. Use its
-`install --candidate PATH --sha256 DIGEST --upgrade-dependencies` option only
-after reviewing that exact candidate. It requires both `INSTALL` and the separate
-`UPGRADE RUNTIME` confirmation in the enrolled human Terminal. It builds a new
-environment from hash-pinned wheels with the existing protected Python framework,
-runs dependency and synthetic identity checks, and only then stops custody and
-switches the code and environment together. It does not replace the system Python
-framework, reset accounts, change networks, or touch wallet state. Build failures
-leave the running service in place. Interrupted switches and failed readiness
-restore both the old code and environment while retaining durable wallet events.
-No manual `sudo pip install`, lockfile downgrade, or custody deletion is needed.
-
-Startup publishes a small `startup-status.json` in the custody-owned socket
-directory. It contains only the process ID, timestamp and allowlisted stage/error
-codes, never exception messages, configuration, wallet records or keys. Failed
-update readiness prints the current startup codes before rollback, together with
-a bounded socket failure category. This record is diagnostic only: a successful
-authenticated socket request remains required for readiness. Stale, linked or
-invalid diagnostic files are ignored.
-
 A durable journal allows interrupted code swaps to recover. Failed readiness
 restores the previous code and installation record, never an older wallet
 state snapshot. Replaced code and configuration are retained in root-private
@@ -259,7 +238,7 @@ step. Wallet onboarding checks service readiness before offering mutations;
 legacy wallets are directed to human migration. Escrow onboarding checks backup,
 identity permission and payment-policy limits before requesting an identity
 signature. Reruns preserve the network, payer, budgets and pending-operation
-identities. Fresh production wallet-mode configuration selects Base Mainnet; local/development configuration selects its explicit network. An older
+identities. Fresh wallet-mode configuration defaults to Base Sepolia. An older
 custody daemon without the inspection operation needs an administrator upgrade;
 setup does not fall back to assuming it is ready.
 
@@ -340,7 +319,7 @@ selection prompt. Local developers opt in with `scripts/setup.sh --auth x402
    The agent processes independently approved setup requests in the background,
    so the installer Terminal is not needed for allowance or funding completion.
 
-Fresh production guided installation selects Base Mainnet and keeps payments disabled
+Fresh guided installation defaults to Base Sepolia and keeps payments disabled
 until the human reviews initial permissions in the separate approval window.
 Validated public MangroveAI service metadata is carried into the protected
 application. Setup mirrors the approved payment mode only after custody verifies
@@ -499,8 +478,8 @@ original checkout's credentials, database, master key, or wallet checkpoint.
 The source checkout must be committed and published. The new directory is owned
 by the restricted user. An existing unrelated directory is refused.
 
-Production installations use Base Mainnet only. Sepolia requires explicit
-local/development routing. Reruns preserve the existing network, port,
+Fresh installations default to Base Sepolia. Add `--network mainnet` only when
+real Base USDC payments are intended. Reruns preserve the existing network, port,
 credentials, payer, and budget; a conflicting network argument is refused.
 Use `--directory` to name a different new directory directly inside that user's
 home. Rerun the same launcher to resume an interrupted setup. It does not
@@ -1358,57 +1337,3 @@ launcher successfully. A missing or unsafe bundle does not fall back to the
 legacy Python dashboard. The separate Python private dialogs remain available
 through the authenticated desktop bridge. The local-candidate updater reopens
 this desktop entry after installation and restricted-agent synchronization.
-
-### Installed agent lifecycle
-
-Installed setup/resume and Open Claude serialize startup across the restricted
-account's three supported workspaces. They gracefully stop verified older
-workspace workers (same OS account, exact app directory, unchanged process start
-identity), then reuse the active workspace's matching healthy worker or let setup
-restart it when its source/configuration fingerprint changes. Missing PID files do
-not hide old workers. A shutdown timeout stops startup without force-killing a
-worker. Unrelated processes are not stopped.
-
-Each current installed worker also holds an account-wide lifetime lock before
-starting database recovery or background jobs. Custody checks the published
-installation revision, workspace and network on agent requests; a process pins
-its scope for its lifetime. Legacy metadata connection probes remain available,
-but unscoped or stale processes cannot change custody state. This public scope is
-coordination, not a spending credential: peer UID verification and protected
-payment policy still provide authorization. Human approval uses its independent
-channel. No lifecycle step deletes, resets or copies wallet databases, keys,
-approvals or pending deposit records. A previously failed funding request still
-requires normal recovery; reopening does not create a replacement deposit.
-
-### Fresh local installation through setup.sh
-
-A fresh local/development installation can use the normal `scripts/setup.sh`
-entry point even when its source contains uncommitted changes. The independent
-human Terminal asks for `BUILD LOCAL` before capturing public source and building
-its protected desktop bundle in a temporary directory. It excludes ignored and
-private state, rejects links and unsafe files, and checks for changes during
-capture. It does not reuse an old desktop binary. The final archive hash becomes
-its installation revision and is independently checked by root staging. `INSTALL`
-and administrator approval are still required; building grants no wallet or
-spending permission. Production routing retains the committed-release requirement.
-
-After a deliberate local uninstall, stale managed socket metadata may enter fresh
-setup when the installation and service definition are absent. A prior attempt
-that created only the expected accounts may resume after identity and home checks;
-root independently verifies groups, sudo authority and ownership before reuse.
-Existing installed private state remains refused by fresh setup. No account
-password, UID or wallet state is reset. Existing installed versions retain the
-existing update/recovery flow.
-
-macOS may assign a different UID from the role-account UID requested by setup.
-The installer validates the actual unique, non-root custody identity, its
-separation from the agent, staff group, non-login shell, /var/empty home, absence
-of privileged supplementary groups and lack of sudo authority. Policy and file
-ownership use that validated actual UID; no numeric UID is silently rewritten.
-
-For an existing local/development installation, `setup.sh` also offers
-`BUILD LOCAL` when the checkout has edits. After building the frozen public
-snapshot, it requires a separate `UPDATE` approval and uses the same transactional
-code updater and rollback checks. `CONTINUE` retains installed code. Network and
-spending-policy changes remain separate; dependency-lock changes still require
-the explicitly reviewed runtime-upgrade workflow.

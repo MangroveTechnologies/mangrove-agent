@@ -92,22 +92,6 @@ def inspect_runtime_tree(runtime):
     return needs_protection
 
 
-def validate_custody_account(custody, agent, name):
-    """Validate isolation properties, not macOS's requested UID hint."""
-    if (custody is None or custody.pw_name != name or custody.pw_uid <= 0
-            or custody.pw_uid == agent.pw_uid or custody.pw_gid != 20
-            or custody.pw_dir != '/var/empty'
-            or custody.pw_shell not in {'/usr/bin/false', '/sbin/nologin'}):
-        raise ValueError('Custody must be a distinct non-root, non-login account with home /var/empty and group staff.')
-    if any(item.pw_uid == custody.pw_uid and item.pw_name != name for item in pwd.getpwall()):
-        raise ValueError('Custody UID is shared with another account. Stop for inspection.')
-    import grp
-    forbidden = {'admin', 'wheel', 'sudo', 'docker', 'lxd', 'incus'}
-    groups = {grp.getgrgid(gid).gr_name for gid in os.getgrouplist(name, custody.pw_gid)}
-    if groups & forbidden:
-        raise ValueError('Custody account must lack administrative/container group membership.')
-
-
 def preflight(args):
     if sys.platform != 'darwin':
         raise ValueError('This entry point requires macOS. Use docs/custody.md for Linux.')
@@ -125,7 +109,8 @@ def preflight(args):
         check_ancestors(parent, allowed_owners={0})
     custody = account(args.custody_user)
     if custody:
-        validate_custody_account(custody, agent, args.custody_user)
+        if custody.pw_uid <= 0 or custody.pw_uid == agent.pw_uid or custody.pw_shell not in {'/usr/bin/false', '/sbin/nologin'}:
+            raise ValueError('Existing custody account must be a distinct non-root, non-login account.')
     elif not re.fullmatch(r'_[a-z][a-z0-9_]{0,29}', args.custody_user):
         raise ValueError('A new macOS role-account name must start with an underscore and contain lowercase letters/digits/underscores.')
     import grp
@@ -190,12 +175,8 @@ def install(args):
         run('/usr/sbin/sysadminctl', '-addUser', args.custody_user, '-fullName', 'Mangrove Custody',
             '-UID', str(role_uid), '-GID', '20', '-home', '/var/empty', '-shell', '/usr/bin/false', '-roleAccount')
         custody = account(args.custody_user)
-        validate_custody_account(custody, _agent, args.custody_user)
-        # sysadminctl can allocate a different unique UID despite -UID. Only
-        # validated actual identity is passed to policy and filesystem ownership.
-        low_level.require_no_sudo_authority(args.custody_user)
-        if custody.pw_uid != role_uid:
-            print('macOS assigned custody UID', custody.pw_uid, '(requested', str(role_uid) + '). Isolation checks passed.')
+        if custody is None or custody.pw_uid != role_uid or custody.pw_shell != '/usr/bin/false':
+            raise ValueError('macOS did not create the expected custody role account. Stop for inspection.')
     options = low_level.argument_parser('darwin').parse_args([
         '--custody-user', args.custody_user, '--agent-user', args.agent_user, '--python', str(python),
         '--human-user', operator,

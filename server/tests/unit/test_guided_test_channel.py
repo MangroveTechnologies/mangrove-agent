@@ -120,7 +120,6 @@ def test_agent_socket_cannot_select_a_test_channel(guide):
     from src.custody.daemon import Broker
     g, a = guide
     broker = object.__new__(Broker)
-    broker.settings = {}
     broker.policy = a.policy
     before = g.status()
     with pytest.raises(ValueError, match='not available to the agent'):

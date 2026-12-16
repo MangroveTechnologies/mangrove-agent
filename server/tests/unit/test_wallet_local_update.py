@@ -1,6 +1,5 @@
 """Local candidate packaging only; no sudo, services, or real installation."""
 import hashlib
-import io
 import importlib.util
 import json
 import tarfile
@@ -58,55 +57,8 @@ def test_install_refuses_nonhuman_terminal_before_reading_candidate(helper, tmp_
         helper.install(tmp_path, 'a'*64)
 
 
-@pytest.mark.parametrize('duplicate', [False, True])
-def test_dependency_preflight_compares_exact_candidate_and_installed_lock(helper, tmp_path, duplicate):
-    archive = tmp_path / 'source.tar'
-    old = tmp_path / 'installed.lock'
-    old.write_bytes(b'mangroveai==2.8.1 \\\n    --hash=sha256:old\n')
-    with tarfile.open(archive, 'w') as stream:
-        for _ in range(2 if duplicate else 1):
-            data = b'mangroveai==2.9.0 \\\n    --hash=sha256:new\n'
-            member = tarfile.TarInfo('server/requirements-custody.lock')
-            member.size = len(data)
-            stream.addfile(member, io.BytesIO(data))
-    if duplicate:
-        with pytest.raises(ValueError, match='one bounded'):
-            helper.dependency_changes(archive, old)
-    else:
-        assert helper.dependency_changes(archive, old) == ['mangroveai: 2.8.1 -> 2.9.0']
-
-
-@pytest.mark.parametrize('runtime', [False, True])
-def test_dependency_change_requires_opt_in_and_separate_confirmation_before_elevation(helper, tmp_path, monkeypatch, runtime):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-    archive = tmp_path / 'source.tar'
-    archive.write_bytes(b'synthetic')
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    monkeypatch.setattr(helper.sys, 'platform', 'darwin')
-    monkeypatch.setattr(helper.sys.stdin, 'isatty', lambda: True)
-    monkeypatch.setattr(helper.os, 'geteuid', lambda: 501)
-    bootstrap = SimpleNamespace(INSTALL=tmp_path, protected_record=lambda: {'human_uid': 501},
-                                stage_and_provision=Mock())
-    spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
-    monkeypatch.setattr(helper.importlib.util, 'spec_from_file_location', lambda *args: spec)
-    monkeypatch.setattr(helper.importlib.util, 'module_from_spec', lambda _: bootstrap)
-    monkeypatch.setattr(helper, 'dependency_changes', lambda *_: ['mangroveai: 2.8.1 -> 2.9.0'])
-    confirmation = Mock(side_effect=['INSTALL', ''])
-    monkeypatch.setattr('builtins.input', confirmation)
-    if runtime:
-        helper.install(tmp_path, digest, upgrade_dependencies=True)
-        assert confirmation.call_count == 2
-    else:
-        with pytest.raises(ValueError, match='separately approved'):
-            helper.install(tmp_path, digest)
-        confirmation.assert_not_called()
-    bootstrap.stage_and_provision.assert_not_called()
-
-
 @pytest.mark.parametrize('outcome', ['ready', 'failed', 'cancelled'])
-@pytest.mark.parametrize('runtime', [False, True])
-def test_installed_update_requires_restricted_agent_handoff(helper, tmp_path, monkeypatch, capsys, outcome, runtime):
+def test_installed_update_requires_restricted_agent_handoff(helper, tmp_path, monkeypatch, capsys, outcome):
     from types import SimpleNamespace
     from unittest.mock import Mock
     import subprocess
@@ -116,7 +68,7 @@ def test_installed_update_requires_restricted_agent_handoff(helper, tmp_path, mo
     monkeypatch.setattr(helper.sys, 'platform', 'darwin')
     monkeypatch.setattr(helper.sys.stdin, 'isatty', lambda: True)
     monkeypatch.setattr(helper.os, 'geteuid', lambda: 501)
-    monkeypatch.setattr('builtins.input', lambda prompt: 'UPGRADE RUNTIME' if 'UPGRADE RUNTIME' in prompt else 'INSTALL')
+    monkeypatch.setattr('builtins.input', lambda _: 'INSTALL')
     resume = Mock()
     if outcome == 'failed':
         resume.side_effect = subprocess.CalledProcessError(1, 'su')
@@ -125,21 +77,18 @@ def test_installed_update_requires_restricted_agent_handoff(helper, tmp_path, mo
     bootstrap = SimpleNamespace(
         protected_record=Mock(return_value={'human_uid': 501, 'revision': expected}),
         stage_and_provision=Mock(), resume_agent=resume, launch_human_approval=Mock(),
-        INSTALL=tmp_path,
         PYTHON=Path('/synthetic/python'))
-    monkeypatch.setattr(helper, 'dependency_changes', lambda *_: [])
     spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
     monkeypatch.setattr(helper.importlib.util, 'spec_from_file_location', lambda *args: spec)
     monkeypatch.setattr(helper.importlib.util, 'module_from_spec', lambda _: bootstrap)
     run = Mock()
     monkeypatch.setattr(helper.subprocess, 'run', run)
     if outcome == 'ready':
-        helper.install(tmp_path, expected, upgrade_dependencies=runtime)
+        helper.install(tmp_path, expected)
     else:
         with pytest.raises((subprocess.CalledProcessError, KeyboardInterrupt)):
-            helper.install(tmp_path, expected, upgrade_dependencies=runtime)
+            helper.install(tmp_path, expected)
     bootstrap.stage_and_provision.assert_called_once()
-    assert bootstrap.stage_and_provision.call_args.kwargs['operation'] == ('upgrade-runtime' if runtime else 'upgrade')
     resume.assert_called_once_with()
     assert bootstrap.launch_human_approval.call_count == (outcome == 'ready')
     run.assert_called_once_with(['/usr/bin/sudo', '-k'], check=False)

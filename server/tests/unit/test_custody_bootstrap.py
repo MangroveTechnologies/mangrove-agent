@@ -21,7 +21,6 @@ def guide(monkeypatch, tmp_path):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'ROOT', tmp_path / 'source')
     monkeypatch.setattr(module, 'INSTALL', tmp_path / 'installed')
-    monkeypatch.setattr(module, 'CUSTODY_PLIST', tmp_path / 'custody.plist')
     monkeypatch.setattr(module, 'INSTALL_LOG_DIR', tmp_path)
     monkeypatch.setattr(module, 'POLICY', tmp_path / 'installed/policy.json')
     monkeypatch.setattr(module, 'RECORD', tmp_path / 'installed/setup.json')
@@ -44,8 +43,8 @@ def test_public_routing_excludes_secrets_wallets_budgets_and_batch(guide):
            'X402_NETWORK': 'eip155:8453', 'X402_BATCH_ENABLED': True, 'X402_SPEND_CAP_USD': 999,
            'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}
     result = guide.routing(cfg)
-    assert result == {'X402_NETWORK': 'eip155:8453', 'X402_BATCH_ENABLED': False,
-                      'X402_USDC_CONTRACT': '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    assert result == {'X402_NETWORK': 'eip155:84532', 'X402_BATCH_ENABLED': False,
+                      'X402_USDC_CONTRACT': '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
                       'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': cfg['X402_MANGROVE_BASE_URL']}
     assert cfg['X402_BATCH_ENABLED'] is True
 
@@ -173,7 +172,6 @@ def test_reuse_revokes_admin_ticket_then_switches_via_su(guide, monkeypatch):
     guide.INSTALL.mkdir()
     monkeypatch.setattr(guide, 'protected_record', lambda **kw: {'agent_user': guide.AGENT})
     monkeypatch.setattr(guide, 'review_code_update', lambda record: record)
-    monkeypatch.setattr(guide, 'review_network_update', lambda record: record)
     monkeypatch.setattr(guide, 'launch_human_approval', Mock())
     guide.run.side_effect = None
     guide.human()
@@ -274,18 +272,14 @@ def test_resume_delegates_to_single_restricted_launcher(guide, monkeypatch, tmp_
     workspace = tmp_path / 'existing-workspace'
     launcher.prepare_installed.return_value = workspace
     launcher.start.return_value = 1 if startup_failure else 0
-    from contextlib import nullcontext
-    lifecycle = Mock()
-    lifecycle.coordinate.side_effect = lambda *args: nullcontext()
-    load = Mock(side_effect=[launcher, lifecycle])
+    load = Mock(return_value=launcher)
     monkeypatch.setattr(guide, 'module', load)
     if startup_failure:
         with pytest.raises(ValueError, match='startup failed'):
             guide.resume()
     else:
         guide.resume()
-    assert load.call_count == 2
-    lifecycle.coordinate.assert_called_once_with(guide.AGENT_HOME, guide.AGENT_HOME / 'MangroveAgent')
+    load.assert_called_once_with('payment_wallet_setup', guide.TEMPLATE / 'scripts/setup-payment-wallet.py')
     launcher.prepare_installed.assert_called_once_with(guide.POLICY, guide.TEMPLATE, record,
         owned=guide.owned, history=guide.INSTALL / 'source-history')
     launcher.start.assert_called_once_with(workspace, python=guide.PYTHON, quiet=True)
@@ -360,7 +354,7 @@ def test_connection_defaults_to_production_without_prompt_and_preserves_explicit
     before = dict(cfg)
     result = guide.choose_routing(cfg)
     assert result['X402_MANGROVE_ENVIRONMENT'] == environment
-    assert result['X402_NETWORK'] == ('eip155:8453' if environment == 'prod' else 'eip155:84532')
+    assert result['X402_NETWORK'] == 'eip155:84532'
     assert cfg == before
     guide.run.assert_not_called()
 
@@ -456,7 +450,7 @@ def test_https_pin_is_resolved_without_proxy_redirect_or_agent_endpoint(guide, m
     monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("HTTPS must not request a manual key")))
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32, 'chain_id': 84532, 'service_origin': 'https://service.example', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
     assert guide.receipt_public_key(public) == 'ab'*32
     args = guide.run.call_args.args
     assert args[-1] == 'https://service.example/api/v1/wallet-approvals/public-key?challenge=' + '01'*32
@@ -471,7 +465,7 @@ def test_bad_or_redirected_key_refuses_before_installation(guide, status, body):
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout=body+'\n'+status)
     with pytest.raises(ValueError):
-        guide.receipt_public_key({'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
     assert len(guide.run.call_args_list) == 1
 
 
@@ -481,7 +475,7 @@ def test_local_key_is_independent_human_input_not_untrusted_http(guide, monkeypa
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
         'chain_id': 84532, 'service_origin': 'http://127.0.0.1:5013', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
-    assert guide.receipt_public_key({'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}) == 'ab'*32
+    assert guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}) == 'ab'*32
     assert guide.run.call_count == 1
 
 
@@ -671,7 +665,7 @@ def test_service_network_or_origin_mismatch_refuses_without_mainnet_switch(guide
     guide.run.return_value = SimpleNamespace(stdout=json.dumps({
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
         'chain_id': chain, 'service_origin': origin})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1', 'X402_NETWORK': 'eip155:84532'}
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1', 'X402_NETWORK': 'eip155:84532'}
     with pytest.raises(ValueError, match='network or origin'):
         guide.receipt_public_key(public)
     assert public['X402_NETWORK'] == 'eip155:84532'
@@ -685,7 +679,7 @@ def test_loopback_metadata_cannot_replace_independent_pin(guide, monkeypatch):
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'cd'*32,
         'chain_id': 84532, 'service_origin': 'http://127.0.0.1:5013', 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 86400, 'signature': 'aa'*64})+'\n200')
     with pytest.raises(ValueError, match='independently supplied'):
-        guide.receipt_public_key({'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'})
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'})
 
 
 
@@ -695,7 +689,7 @@ def test_receivers_are_taken_from_service_metadata_not_example_defaults(guide):
         'version': 1, 'algorithm': 'Ed25519', 'challenge': '01'*32, 'public_key': 'ab'*32,
         'chain_id': 84532, 'service_origin': 'https://service.example',
         'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20, 'withdraw_delay_seconds': 900, 'signature': 'aa'*64})+'\n200')
-    public = {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+    public = {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
               'X402_PAY_TO': '0x'+'33'*20, 'X402_BATCH_WITHDRAW_DELAY': 86400}
     guide.receipt_public_key(public)
     protected = guide.routing(public)
@@ -720,41 +714,9 @@ def signed_routing():
                 'chain_id': 84532, 'service_origin': 'https://service.example',
                 'pay_to': '0x'+'11'*20, 'receiver_authorizer': '0x'+'22'*20,
                 'withdraw_delay_seconds': 900, 'signature': 'aa'*64}
-    return {'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
+    return {'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1',
             'X402_PAY_TO': metadata['pay_to'], 'X402_BATCH_RECEIVER_AUTHORIZER': metadata['receiver_authorizer'],
             'X402_BATCH_WITHDRAW_DELAY': 900, 'CUSTODY_SERVICE_METADATA': metadata}
-
-
-@pytest.mark.parametrize('network', ['eip155:8453', 'eip155:84532'])
-def test_local_configuration_proposes_reviewed_installed_network_switch(guide, monkeypatch, network, capsys):
-    old = 'eip155:84532' if network == 'eip155:8453' else 'eip155:8453'
-    cfg = {'X402_NETWORK': network, 'X402_MANGROVE_ENVIRONMENT': 'local',
-           'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}
-    record = {'routing': {**cfg, 'X402_NETWORK': old}}
-    result = {'routing': cfg}
-    monkeypatch.setattr(guide, 'module', lambda *_: SimpleNamespace(read_config=lambda _: cfg))
-    monkeypatch.setattr(guide, 'owned', lambda *_: None)
-    monkeypatch.setattr(guide, 'protected_record', lambda: result)
-    guide.run.side_effect = None
-    assert guide.review_network_update(record) == result
-    guide.run.assert_called_once_with('/usr/bin/sudo', '-p', 'Mac administrator password for %p: ',
-        guide.INSTALL / 'app/.venv/bin/python', '-I',
-        guide.INSTALL / 'app/scripts/custody-network.py', '--network',
-        'mainnet' if network == 'eip155:8453' else 'sepolia')
-    output = capsys.readouterr().out
-    assert 'Mac administrator login password' in output
-    assert 'not your mangrove-agent account password or a wallet key' in output
-    assert 'does not install software, transfer funds or approve spending' in output
-
-
-def test_production_testnet_override_is_rejected_before_server_lookup_or_elevation(guide):
-    cfg = {'X402_MANGROVE_ENVIRONMENT': 'prod', 'X402_NETWORK': 'eip155:84532',
-           'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'}
-    with pytest.raises(ValueError, match='Production'):
-        guide.routing(cfg)
-    with pytest.raises(ValueError, match='Production'):
-        guide.receipt_public_key(cfg)
-    guide.run.assert_not_called()
 
 
 def test_reviewed_signed_envelope_survives_protected_and_workspace_routing(guide):
@@ -784,7 +746,7 @@ def test_metadata_replay_or_missing_nonce_is_refused_before_install(guide, chall
     metadata['challenge'] = challenge
     guide.run.return_value = SimpleNamespace(stdout=json.dumps(metadata)+'\n200')
     with pytest.raises(ValueError, match='not fresh'):
-        guide.receipt_public_key({'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
     assert guide.run.call_count == 1
 
 
@@ -945,7 +907,6 @@ def test_restricted_start_failure_keeps_ui_handoff_incomplete(guide, monkeypatch
     guide.INSTALL.mkdir()
     monkeypatch.setattr(guide, 'protected_record', lambda **kw: {'agent_user': guide.AGENT})
     monkeypatch.setattr(guide, 'review_code_update', lambda record: record)
-    monkeypatch.setattr(guide, 'review_network_update', lambda record: record)
     launch = Mock()
     monkeypatch.setattr(guide, 'launch_human_approval', launch)
     guide.run.side_effect = [None, subprocess.CalledProcessError(1, 'synthetic restricted setup')]
@@ -1156,7 +1117,7 @@ def test_approval_key_failure_reports_safe_diagnostic(guide, code, output, reaso
     guide.run.side_effect = guide.subprocess.CalledProcessError(
         code, ['curl', 'private-command'], output=output, stderr='sensitive stderr')
     with pytest.raises(ValueError) as result:
-        guide.receipt_public_key({'X402_MANGROVE_ENVIRONMENT': 'dev', 'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
+        guide.receipt_public_key({'X402_MANGROVE_BASE_URL': 'https://service.example/api/v1'})
     message = str(result.value)
     assert reason in message
     assert 'No installation was started' in message
@@ -1255,10 +1216,7 @@ def test_dirty_update_can_keep_verified_installation_only(guide, monkeypatch, an
         with pytest.raises(KeyboardInterrupt):
             guide.review_code_update(record)
     staged.assert_not_called()
-    output = capsys.readouterr().out
-    assert 'Wallet software is already installed on this Mac.' in output
-    assert 'does not mean a newer release is available' in output
-    assert 'scripts/wallet-local-update.py' in output
+    assert 'installed version' in capsys.readouterr().out
 
 
 def test_dirty_update_cannot_skip_pending_recovery(guide, monkeypatch):
@@ -1325,142 +1283,3 @@ def test_runtime_protection_flag_is_not_accepted_for_other_actions(guide, monkey
         guide.main()
     assert error.value.code == 2
     offer.assert_not_called()
-
-@pytest.mark.parametrize('environment,answer,allowed', [
-    ('local', 'BUILD LOCAL', True), ('dev', 'BUILD LOCAL', True),
-    ('local', '', False), ('local', 'INSTALL', False), ('prod', 'BUILD LOCAL', False),
-])
-def test_fresh_dirty_source_requires_explicit_developer_build(guide, monkeypatch, environment, answer, allowed):
-    def dirty():
-        raise guide.UncommittedSourceError('uncommitted')
-    monkeypatch.setattr(guide, 'clean_revision', dirty)
-    prompt = Mock(return_value=answer)
-    monkeypatch.setattr('builtins.input', prompt)
-    if allowed:
-        assert guide.review_fresh_source({'X402_MANGROVE_ENVIRONMENT': environment}) is None
-    else:
-        with pytest.raises((KeyboardInterrupt, guide.UncommittedSourceError)):
-            guide.review_fresh_source({'X402_MANGROVE_ENVIRONMENT': environment})
-    if environment == 'prod':
-        prompt.assert_not_called()
-    guide.run.assert_not_called()
-
-
-def test_fresh_clean_release_needs_no_developer_prompt(guide, monkeypatch):
-    monkeypatch.setattr(guide, 'clean_revision', lambda: 'a'*40)
-    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No developer prompt')))
-    assert guide.review_fresh_source({'X402_MANGROVE_ENVIRONMENT': 'prod'}) == 'a'*40
-
-
-@pytest.mark.parametrize('remaining', ['none', 'install', 'home', 'agent', 'custody', 'prod'])
-def test_stale_connector_only_ignored_after_complete_local_removal(guide, monkeypatch, tmp_path, remaining):
-    home = tmp_path / 'agent-home'
-    monkeypatch.setattr(guide, 'AGENT_HOME', home)
-    monkeypatch.setattr(guide, 'account', lambda name: SimpleNamespace(pw_name='wrong') if (
-        remaining == 'agent' and name == guide.AGENT or remaining == 'custody' and name == '_mangrove_custody') else None)
-    if remaining == 'install':
-        guide.INSTALL.mkdir()
-    if remaining == 'home':
-        home.mkdir()
-    assert guide.fresh_local_install({'X402_MANGROVE_ENVIRONMENT': 'prod' if remaining == 'prod' else 'local'}) is (remaining == 'none')
-
-
-@pytest.mark.parametrize('record', [
-    {'revision': 'a'*40, 'source_sha256': 'a'*40, 'routing': {'X402_MANGROVE_ENVIRONMENT': 'local'}},
-    {'revision': 'b'*64, 'source_sha256': 'a'*64, 'routing': {'X402_MANGROVE_ENVIRONMENT': 'local'}},
-    {'revision': 'a'*64, 'source_sha256': 'a'*64, 'routing': {'X402_MANGROVE_ENVIRONMENT': 'prod'}},
-])
-def test_local_wait_rejects_wrong_protected_candidate(guide, monkeypatch, record):
-    monkeypatch.setattr(guide, 'protected_record', lambda: record)
-    with pytest.raises(ValueError, match='reviewed local source'):
-        guide.verify_installation(guide.LOCAL_SOURCE_REVISION)
-    guide.run.assert_not_called()
-
-@pytest.mark.parametrize('approve', [True, False])
-def test_fresh_local_build_stages_exact_archive_only_after_install_approval(guide, monkeypatch, approve):
-    import hashlib
-    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
-    monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
-    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
-    config = {'X402_MANGROVE_ENVIRONMENT': 'local', 'X402_NETWORK': 'eip155:8453',
-              'X402_MANGROVE_BASE_URL': 'http://127.0.0.1:5013/api/v1'}
-    build = Mock(side_effect=lambda root, revision, snapshot, **kw: snapshot.write_bytes(b'local reviewed archive'))
-    monkeypatch.setattr(guide, 'module', lambda name, path: SimpleNamespace(read_config=lambda _: config)
-                        if name == 'bootstrap_setup' else SimpleNamespace(build_archive=build))
-    monkeypatch.setattr(guide, 'review_fresh_source', lambda _: None)
-    def receipt(public):
-        public.update(X402_PAY_TO='0x'+'1'*40, X402_BATCH_WITHDRAW_DELAY=86400)
-        return 'a'*64
-    monkeypatch.setattr(guide, 'receipt_public_key', receipt)
-    monkeypatch.setattr(guide, 'prepare_runtime', lambda _: None)
-    monkeypatch.setattr(guide, 'approve_installation', lambda details: approve)
-    staged = Mock()
-    monkeypatch.setattr(guide, 'stage_and_provision', staged)
-    monkeypatch.setattr(guide, 'protected_record', lambda: {'revision': 'new'})
-    launch = Mock()
-    monkeypatch.setattr(guide, 'launch_human_approval', launch)
-    monkeypatch.setattr(guide, 'resume_agent', Mock())
-    guide.run.side_effect = None
-    guide.human()
-    assert build.call_args.kwargs == {'install_tools': True, 'local_source': True}
-    if approve:
-        digest = hashlib.sha256(b'local reviewed archive').hexdigest()
-        assert staged.call_args.args[1] == staged.call_args.args[3] == digest
-        launch.assert_called_once()
-    else:
-        staged.assert_not_called()
-        launch.assert_not_called()
-
-
-def test_account_only_local_retry_keeps_existing_accounts(guide, monkeypatch, tmp_path):
-    home = tmp_path / 'agent-home'
-    monkeypatch.setattr(guide, 'AGENT_HOME', home)
-    agent = SimpleNamespace(pw_name=guide.AGENT, pw_uid=502, pw_dir=str(home), pw_shell='/bin/zsh')
-    custody = SimpleNamespace(pw_name='_mangrove_custody', pw_uid=503, pw_gid=20,
-                              pw_dir='/var/empty', pw_shell='/usr/bin/false')
-    monkeypatch.setattr(guide.os, 'getuid', lambda: 501)
-    monkeypatch.setattr(guide, 'account', lambda name: agent if name == guide.AGENT else custody)
-    assert guide.fresh_local_install({'X402_MANGROVE_ENVIRONMENT': 'local'})
-    custody.pw_uid = 502
-    assert not guide.fresh_local_install({'X402_MANGROVE_ENVIRONMENT': 'local'})
-    guide.run.assert_not_called()
-
-
-@pytest.mark.parametrize('answer', ['UPDATE', ''])
-def test_local_update_builds_then_requires_separate_install_consent(guide, monkeypatch, answer):
-    import hashlib
-    record = {'revision': 'a'*64, 'routing': {'X402_MANGROVE_ENVIRONMENT': 'local'}}
-    def dirty():
-        raise guide.UncommittedSourceError('uncommitted')
-    monkeypatch.setattr(guide, 'clean_revision', dirty)
-    guide.run.side_effect = None
-    guide.run.return_value = SimpleNamespace(stdout='b'*40)
-    build = Mock(side_effect=lambda root, revision, archive, **kw: archive.write_bytes(b'local update'))
-    monkeypatch.setattr(guide, 'module', lambda *args: SimpleNamespace(build_archive=build))
-    monkeypatch.setattr('builtins.input', Mock(side_effect=['BUILD LOCAL', answer]))
-    stage = Mock()
-    monkeypatch.setattr(guide, 'stage_and_provision', stage)
-    updated = {'revision': hashlib.sha256(b'local update').hexdigest()}
-    monkeypatch.setattr(guide, 'protected_record', lambda: updated)
-    result = guide.review_code_update(record)
-    assert build.call_args.kwargs == {'install_tools': True, 'local_source': True}
-    if answer == 'UPDATE':
-        assert result == updated
-        assert stage.call_args.args[1] == stage.call_args.args[3] == updated['revision']
-        assert stage.call_args.kwargs == {'operation': 'upgrade'}
-        assert stage.call_args.args[4] == record['routing']
-    else:
-        assert result is record
-        stage.assert_not_called()
-
-
-def test_local_update_wait_accepts_reviewed_candidate_or_retained_version(guide, managed_offer, monkeypatch):
-    cfg, _, _ = managed_offer
-    cfg['X402_MANGROVE_ENVIRONMENT'] = 'local'
-    guide.protected_record.return_value = {'human_uid': 501, 'revision': 'a'*64}
-    def dirty():
-        raise guide.UncommittedSourceError('uncommitted')
-    monkeypatch.setattr(guide, 'clean_revision', dirty)
-    monkeypatch.setattr('builtins.input', lambda _: 'y')
-    assert guide.offer() == 20
-    guide.wait_for_installation.assert_called_once_with((guide.LOCAL_SOURCE_REVISION, 'a'*64))

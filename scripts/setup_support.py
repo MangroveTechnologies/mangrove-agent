@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
-import importlib.util
 import ipaddress
 import json
 import os
@@ -685,16 +684,6 @@ def configure_reconciliation(cfg):
     cfg['X402_RECONCILIATION_RPC_URLS'] = urls
 
 
-def resolve_payment_network(cfg, requested=None):
-    # Load only for wallet configuration; status/auth helpers need no custody
-    # application resources or installed Python dependencies.
-    spec = importlib.util.spec_from_file_location('setup_network_policy',
-        Path(__file__).resolve().parents[1] / 'server/src/custody/network_policy.py')
-    policy = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(policy)
-    return policy.resolve(cfg.get('X402_MANGROVE_ENVIRONMENT'), requested or cfg.get('X402_NETWORK'))
-
-
 def configure(args):
     exists = CONFIG.exists()
     cfg = read_config(CONFIG if exists else EXAMPLE)
@@ -754,11 +743,9 @@ def configure(args):
     cfg['MANGROVE_API_KEY'] = key or ''
     cfg['MANGROVE_ACCESS_MODE'] = mode
     if mode == 'x402':
-        try:
-            chain, token, _ = resolve_payment_network(cfg)
-        except ValueError as error:
-            raise SetupError(str(error)) from None
-        cfg.update(X402_NETWORK=chain, X402_USDC_CONTRACT=token)
+        if not exists:
+            cfg['X402_NETWORK'] = 'eip155:84532'
+            cfg['X402_USDC_CONTRACT'] = '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
         configure_reconciliation(cfg)
     raw = cfg.get('API_KEYS', '')
     if raw is None:

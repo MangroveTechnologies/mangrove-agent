@@ -92,7 +92,6 @@ def test_watch_releases_signing_lock_and_wakes_on_selection(selected, monkeypatc
     g, a = selected
     broker = daemon.Broker.__new__(daemon.Broker)
     broker.policy = a.policy
-    broker.settings = {}
     broker.selection_changed = threading.Condition()
     broker.selection_generation = 0
     token = selection.current(a.policy)['token']
