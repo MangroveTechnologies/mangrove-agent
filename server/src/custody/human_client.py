@@ -120,6 +120,10 @@ class RemoteApprovals:
                        check=True, timeout=10, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def refund_action(self, action, channel_id, expected_token, identifier=None, expected_digest=None):
+        return self.client.call('refund_action', dict(action=action, channel_id=channel_id,
+            expected_token=expected_token, identifier=identifier, expected_digest=expected_digest))
+
     def guided_status(self):
         return self.client.call('guided_status', {})
 

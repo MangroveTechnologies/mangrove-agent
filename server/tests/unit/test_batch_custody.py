@@ -195,3 +195,27 @@ def test_withdrawal_requires_exact_human_approval_and_fixed_recipient(channel, t
     validate_withdrawal(**final)
     with pytest.raises(ValueError, match='Unsupported'):
         withdrawal_data(config, 'arbitrary', 0)
+
+
+def test_human_return_blocks_new_channel_spend_but_preserves_refund_and_other_channels(channel, tmp_path):
+    from src.custody.refund_requests import RefundRequests
+    p = policy(channel, tmp_path)
+    args = voucher(channel, 1000)
+    old = p.sign('sign_batch_payment', args, lambda: signed(channel[0], args))
+    earlier = voucher(channel, 1500)
+    previous_signature = p.sign('sign_batch_payment', earlier, lambda: signed(channel[0], earlier))
+    queue = RefundRequests(p)
+    record = dict(id='approved-return', wallet=channel[0].address.lower(), chainId=84532,
+                  channel=args['message']['channelId'].lower(), state='approved', charged='1000')
+    queue._save(record)
+    assert p.sign('sign_batch_payment', args, lambda: pytest.fail('Refund ceiling replay signed again')) == old
+    assert p.sign('sign_batch_payment', earlier, lambda: pytest.fail('Previously signed request was re-signed')) == previous_signature
+    increased = voucher(channel, 1600)
+    with pytest.raises(ValueError, match='original return'):
+        p.sign('sign_batch_payment', increased, lambda: pytest.fail('Increased authority signed during return'))
+    with pytest.raises(ValueError, match='original return'):
+        p.sign('sign_batch_payment', deposit(channel), lambda: pytest.fail('Deposit signed during return'))
+    other = (channel[0], {**channel[1], 'salt': '0x'+'77'*32})
+    different = voucher(other, 1000)
+    assert p.sign('sign_batch_payment', different, lambda: signed(other[0], different))
+    assert p.db.execute("SELECT amount FROM usage WHERE scope='x402'").fetchone()[0] == '2500'

@@ -69,6 +69,11 @@ class HumanBroker:
                            guided_new_channel=guide.new_channel, guided_select_channel=guide.select_channel,
                            guided_balance=guide.balance, guided_plan=guide.plan, guided_budget_plan=guide.budget_plan,
                            guided_approve=guide.approve, guided_retry=guide.retry, guided_cancel=guide.cancel)
+        if request['operation'] == 'refund_action':
+            from src.custody.refund_requests import RefundRequests
+            result = RefundRequests(self.broker.policy).human(**request['arguments'])
+            self.broker.notify_selection()
+            return result
         if request['operation'] == 'wallet_launch_check':
             from src.custody.wallet_selection import require_launch_context
             return require_launch_context(self.broker.policy, **request['arguments'])

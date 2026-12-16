@@ -64,6 +64,15 @@ impl WalletInput {
     deny_unknown_fields
 )]
 pub enum ManageInput {
+    Refund {
+        wallet: String,
+        chain_id: u64,
+        token: String,
+        action: String,
+        channel: String,
+        id: Option<String>,
+        digest: Option<String>,
+    },
     AuditRetry {
         wallet: String,
         chain_id: u64,
@@ -384,7 +393,12 @@ mod management_tests {
         assert!(request(Action::Manage(launch))
             .unwrap_err()
             .contains("disabled"));
+        let refund: ManageInput = serde_json::from_str(
+            r#"{"operation":"refund","wallet":"w","chainId":8453,"token":"t","action":"approve","channel":"c","id":"original","digest":"review"}"#,
+        ).unwrap();
+        assert!(request(Action::Manage(refund)).unwrap_err().contains("disabled"));
         for invalid in [
+            r#"{"operation":"refund","wallet":"w","chainId":8453,"token":"t","action":"approve","channel":"c","id":"original","digest":"review","privateKey":"x"}"#,
             r#"{"operation":"claude","wallet":"w","chainId":84532,"token":"t","command":"sh"}"#,
             r#"{"operation":"read","wallet":"w","chainId":84532,"token":"t","secret":"x"}"#,
             r#"{"operation":"sign","wallet":"w","chainId":84532,"token":"t"}"#,

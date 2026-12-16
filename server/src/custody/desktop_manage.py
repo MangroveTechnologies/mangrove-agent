@@ -132,12 +132,16 @@ def review(controller, current, kind, identifier):
 
 def dispatch(controller, request):
     fields = {'history': {'kind', 'before'}, 'audit_retry': set(), 'read': set(), 'claude': set(), 'review': {'kind', 'id'}, 'decide': {'kind', 'id', 'digest', 'decision'},
-              'channel': {'id', 'channel'}}
+              'channel': {'id', 'channel'}, 'refund': {'action', 'channel', 'id', 'digest'}}
     if (not isinstance(request, dict) or request.get('operation') not in fields
             or set(request) != fields[request['operation']] | {'operation', 'wallet', 'chainId', 'token'}):
         raise ValueError('Unsupported management request')
     current = context(controller, request)
     op = request['operation']
+    if op == 'refund':
+        result = controller.refund_action(request['action'], request['channel'], request['token'],
+                                          request['id'], request['digest'])
+        return {'records': [], 'review': None, 'refund': result}
     if op == 'history' and request['kind'] not in {'spending', 'deposit'}:
         raise ValueError('Unsupported history kind')
     if op == 'audit_retry':

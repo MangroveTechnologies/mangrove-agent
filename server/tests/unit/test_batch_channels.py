@@ -973,3 +973,67 @@ def test_confirmed_deposit_recovers_original_receipt_without_resubmission(storag
     assert len(calls) == 1
     with spend_service._budget_transaction() as conn:
         assert conn.execute('SELECT state FROM x402_batch_deposits WHERE id=?', (identifier,)).fetchone()[0] == 'confirmed'
+
+
+@pytest.mark.parametrize('prepare_first', [False, True])
+def test_native_refund_cancel_fences_late_prepare_preserving_original_rows(storage, terms, monkeypatch, prepare_first):
+    import uuid
+    from src.services import batch_payment_service as service
+    storage.reconcile(*terms)
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '4670000', 'canAuthorize': True}
+    monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    identifier = str(uuid.uuid4())
+    if prepare_first:
+        assert service.prepare_refund(terms[2]['channelId'], requested_refund_id=identifier)['refundId'] == identifier
+    assert service.cancel_native_refund(identifier, terms[2]['channelId'])['state'] == 'cancelled'
+    assert service.cancel_native_refund(identifier, terms[2]['channelId'])['state'] == 'cancelled'
+    with pytest.raises(ChannelUnavailable, match='cancelled'):
+        service.prepare_refund(terms[2]['channelId'], requested_refund_id=identifier)
+    if prepare_first:
+        with spend_service._budget_transaction() as conn:
+            row = conn.execute('SELECT state,payload,request FROM x402_batch_refunds WHERE id=?', (identifier,)).fetchone()
+            assert row['state'] == 'cancelled' and row['payload'] is None and row['request']
+        with pytest.raises(ChannelUnavailable, match='cancelled'):
+            service.submit_refund(identifier)
+    replacement = str(uuid.uuid4())
+    assert service.prepare_refund(terms[2]['channelId'], requested_refund_id=replacement)['refundId'] == replacement
+
+
+def test_native_refund_cannot_cancel_after_local_signing_admission(storage, terms, monkeypatch):
+    import uuid
+    from src.services import batch_payment_service as service
+    storage.reconcile(*terms)
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '4670000', 'canAuthorize': True}
+    monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
+    monkeypatch.setattr(service, '_deposit_terms', lambda *_, **kwargs: ({'amount': '0'}, terms[1], terms[2]['channelId']))
+    identifier = str(uuid.uuid4())
+    service.prepare_refund(terms[2]['channelId'], requested_refund_id=identifier)
+    def sign(**_):
+        assert service.cancel_native_refund(identifier, terms[2]['channelId'])['state'] == 'review'
+        raise ValueError('Synthetic interrupted signature')
+    monkeypatch.setattr(service.wallet_manager, 'sign_batch_payment', sign)
+    with pytest.raises(ValueError, match='interrupted'):
+        service.submit_refund(identifier)
+    assert service.cancel_native_refund(identifier, terms[2]['channelId'])['state'] == 'review'
+
+
+def test_native_cancellation_between_read_and_insert_fences_late_worker(storage, terms, monkeypatch):
+    import uuid
+    from src.services import batch_payment_service as service
+    storage.reconcile(*terms)
+    monkeypatch.setattr(service, '_identity', lambda: (terms[1]['payer'], terms[0]))
+    entry = {**terms[2], 'channelConfig': terms[1], 'availableAmount': '4670000', 'canAuthorize': True}
+    monkeypatch.setattr(service, 'status', lambda: {'channels': [entry]})
+    identifier = str(uuid.uuid4())
+    def quote(*_, **kwargs):
+        service.cancel_native_refund(identifier, terms[2]['channelId'])
+        return {'amount': '0'}, terms[1], terms[2]['channelId']
+    monkeypatch.setattr(service, '_deposit_terms', quote)
+    with pytest.raises(ChannelUnavailable, match='cancelled'):
+        service.prepare_refund(terms[2]['channelId'], requested_refund_id=identifier)
+    with spend_service._budget_transaction() as conn:
+        assert conn.execute('SELECT 1 FROM x402_batch_refunds WHERE id=?', (identifier,)).fetchone() is None
+        assert conn.execute('SELECT 1 FROM x402_native_refund_cancellations WHERE id=?', (identifier,)).fetchone()

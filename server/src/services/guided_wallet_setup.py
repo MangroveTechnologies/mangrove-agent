@@ -287,6 +287,17 @@ def _progress_locked():
     plan = snapshot.get('plan') or {}
     from src.services import batch_payment_service as batch
     failure_code = 'SETUP_POLICY_UNAVAILABLE'
+    return_mirrored = None
+    if snapshot.get('return_work_pending') is True:
+        # An older funding plan must not starve an independently approved return
+        # or its unsigned cancellation. Share the existing process fence.
+        from src.services.guided_refunds import progress as progress_refund
+        try:
+            return_mirrored = _mirror(snapshot)
+            if return_mirrored:
+                progress_refund(snapshot)
+        except Exception:
+            logging.getLogger(__name__).warning('Original return recovery unavailable; other wallet work retained')
     try:
         if plan.get('state') == 'needs_review' and plan.get('error_code') == 'FUNDING_REVIEW_REQUIRED' and plan.get('deposit_id'):
             # Synchronize the exact protected decision before any new preparation.
@@ -299,7 +310,7 @@ def _progress_locked():
                 from src.services.deposit_expiry_recovery import recover
                 recover(plan, _report)
                 return status()
-        mirrored = _mirror(snapshot)
+        mirrored = return_mirrored if return_mirrored is not None else _mirror(snapshot)
         # Idle acknowledgement must not renew accounting every minute. Observe
         # billing only while progressing an approved funding operation; ordinary
         # payments obtain their own signed receipt at admission.

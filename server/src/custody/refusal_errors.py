@@ -7,6 +7,7 @@ REASONS = {
     "CUSTODY_WALLET_MISMATCH": "The request wallet differs from the selected wallet. Synchronize the agent before making a new request.",
     "CUSTODY_PAYMENT_POLICY": "The payment wallet, network, recipient, amount or validity does not match the approved policy.",
     "CUSTODY_IDENTITY_POLICY": "The requested wallet identity, network or service is not approved.",
+    "CUSTODY_RETURN_PENDING": "Recover the original return before new payments on this escrow channel.",
     "CUSTODY_CHANNEL_POLICY": "The escrow channel terms do not match the approved wallet and service policy.",
     "CUSTODY_DEPOSIT_LIMIT": "The deposit exceeds its approved limit.",
     "CUSTODY_DEPOSIT_APPROVAL": "The deposit requires its original exact human approval.",

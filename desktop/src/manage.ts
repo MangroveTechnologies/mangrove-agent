@@ -3,6 +3,33 @@ const kind = z.enum(["spending", "deposit", "plan"]);
 const id = z.string().regex(/^[a-zA-Z0-9-]{1,128}$/);
 export const ManageSchema = z
   .object({
+    refund: z
+      .object({
+        id,
+        digest: id,
+        wallet: z.string().regex(/^0x[0-9a-f]{40}$/),
+        chainId: z.number().int().positive(),
+        channel: z.string().regex(/^0x[0-9a-f]{64}$/),
+        amount: z.string().regex(/^[1-9][0-9]*$/),
+        state: z.enum([
+          "draft",
+          "approved",
+          "submitted",
+          "needs_review",
+          "cancel_requested",
+          "confirmed",
+          "cancelled",
+        ]),
+        transaction: z
+          .string()
+          .regex(/^0x[0-9a-f]{64}$/)
+          .nullable(),
+        errorCode: z.enum(["RETURN_REVIEW_REQUIRED"]).nullable(),
+        canCancel: z.boolean().default(false),
+      })
+      .strict()
+      .nullable()
+      .optional(),
     pages: z
       .object({
         spending: z.number().int().positive().nullable(),
@@ -74,4 +101,11 @@ export type ManageRequest = {
       decision: string;
     }
   | { operation: "channel"; id: string; channel: string }
+  | {
+      operation: "refund";
+      action: "read" | "prepare" | "approve" | "cancel" | "retry";
+      channel: string;
+      id: string | null;
+      digest: string | null;
+    }
 );
