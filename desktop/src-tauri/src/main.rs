@@ -3,7 +3,7 @@ mod bridge;
 
 #[tauri::command]
 fn desktop_mode() -> &'static str {
-    if cfg!(feature = "installed-custody") {
+    if cfg!(all(feature = "installed-custody", target_os = "macos", not(debug_assertions))) {
         "protected"
     } else {
         "demo"
@@ -35,6 +35,14 @@ async fn wallet_action(request: bridge::WalletInput) -> Result<serde_json::Value
     run(bridge::Action::Wallet(request)).await
 }
 #[tauri::command]
+async fn private_wallet_action(window: tauri::WebviewWindow, request: bridge::PrivateInput) -> Result<serde_json::Value, String> {
+    let url = window.url().map_err(|_| "Protected window unavailable.".to_string())?;
+    if window.label() != "main" || url.scheme() != "tauri" || url.host_str() != Some("localhost") {
+        return Err("Private actions require the installed wallet window.".into());
+    }
+    run(bridge::Action::Private(request)).await
+}
+#[tauri::command]
 async fn wallet_manage(request: bridge::ManageInput) -> Result<serde_json::Value, String> {
     run(bridge::Action::Manage(request)).await
 }
@@ -55,6 +63,7 @@ fn main() {
             open_protected_ui,
             wallet_setup,
             wallet_action,
+            private_wallet_action,
             wallet_manage
         ])
         .run(tauri::generate_context!())

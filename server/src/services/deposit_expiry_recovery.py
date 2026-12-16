@@ -22,7 +22,7 @@ def recover(plan, report, *, now=None):
         return
     with spend_service._budget_transaction() as conn:
         row = conn.execute('SELECT request,state FROM x402_batch_deposits WHERE id=?', (identifier,)).fetchone()
-        if row is None or row['state'] not in {'signed', 'submitted', 'review', 'expired'}:
+        if row is None or row['state'] not in {'approval_required', 'signed', 'submitted', 'review', 'expired'}:
             return
         original = payment_operations.unseal(row['request'])
         deadline = int(original['approval']['arguments']['message']['validBefore'])

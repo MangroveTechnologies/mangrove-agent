@@ -77,7 +77,7 @@ def test_custody_failure_retries_local_expired_record(saved):
     assert expire.call_count == 2
 
 
-@pytest.mark.parametrize('state', ['confirmed', 'cancelled', 'approval_required'])
+@pytest.mark.parametrize('state', ['confirmed', 'cancelled'])
 def test_terminal_or_unsigned_record_not_recovered(saved, state):
     plan, expire, report, transaction = saved
     with transaction() as conn:
@@ -98,3 +98,15 @@ def test_backoff_capped_at_fifteen_minutes(saved):
         assert next_check == now + expected
         now = next_check
     report.assert_not_called()
+
+
+def test_missing_local_signature_still_requires_finalized_expiry_proof(saved):
+    plan, expire, report, transaction = saved
+    with transaction() as conn:
+        conn.execute("UPDATE x402_batch_deposits SET state='approval_required'")
+    expire.side_effect = ValueError('nonce outcome uncertain')
+    recovery.recover(plan, report, now=2000)
+    expire.assert_called_once_with('original')
+    report.assert_not_called()
+    with transaction() as conn:
+        assert conn.execute('SELECT state FROM x402_batch_deposits').fetchone()[0] == 'approval_required'

@@ -33,10 +33,19 @@
     "committed": null,
     "unallocated": null,
     "escrow": null,
-    "unknownHolds": null
+    "unknownHolds": null,
+    "remaining": null
   },
   "blockingReasons": [],
   "channels": [],
   "history": [],
-  "selectionToken": null
+  "selectionToken": null,
+  "recovery": {
+    "state": "not_checked",
+    "checkedAt": null,
+    "expiresAt": null,
+    "permissionRequired": false,
+    "errorCode": null,
+    "channels": []
+  }
 }

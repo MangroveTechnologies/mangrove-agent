@@ -442,3 +442,114 @@ def test_desktop_wallet_selection_requires_current_context_token(guide):
     assert result['selected_wallet'] == a.wallet.lower()
     assert result['limits'] == before['limits']
     assert a.posted == []
+
+
+def test_duplicate_prepared_report_and_late_failure_do_not_regress_progress(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'prepared', record['identifier'])
+    g.check_funding_approval(record['identifier'], record['revision'])
+    ActionRequests(a.policy).mark_escrow(record['identifier'], record['revision'], 'approved')
+    g.report(plan['id'], 'submitted', record['identifier'])
+    assert g.status()['plan']['state'] == 'funding_submitting'
+    result = g.report(plan['id'], 'prepared', record['identifier'])
+    assert result['plan']['state'] == 'funding_submitting'
+    result = g.report(plan['id'], 'error', error_code='DEPOSIT_REVIEW_STATE_CONFLICT', expected_state='funding_requested')
+    assert result['plan']['state'] == 'funding_submitting'
+    assert result['plan']['deposit_id'] == record['identifier']
+    assert g.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+def test_original_review_links_after_failure_without_approval_or_replacement(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    g.report(plan['id'], 'error', error_code='DEPOSIT_REVIEW_STATE_CONFLICT', expected_state='funding_requested')
+    recovered = g.retry(plan['id'])
+    assert recovered['plan']['id'] == plan['id']
+    result = g.report(plan['id'], 'prepared', record['identifier'])
+    assert result['plan']['deposit_id'] == record['identifier']
+    assert result['plan']['funding_request']['state'] == 'pending'
+    assert g.db.execute('SELECT count(*) FROM escrow_review_requests').fetchone()[0] == 1
+    assert g.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
+
+
+def test_protected_cancelled_report_clears_only_linked_plan_and_keeps_history(guide):
+    g, a = guide
+    plan = start(g, 5_000_000)
+    record = deposit(g, a)
+    identifier = record['identifier']
+    g.report(plan['id'], 'prepared', identifier)
+    queue = ActionRequests(a.policy)
+    with pytest.raises(ValueError, match='Protected cancellation'):
+        g.report(plan['id'], 'cancelled', identifier)
+    assert g.status()['plan']['id'] == plan['id']
+    queue.cancel(identifier, record['revision'])
+    with pytest.raises(ValueError, match='original deposit'):
+        g.report(plan['id'], 'cancelled', str(uuid.uuid4()))
+    assert g.report(plan['id'], 'cancelled', identifier)['plan'] is None
+    assert queue.get_escrow(identifier)['state'] == 'cancelled'
+    assert queue.get_escrow(identifier)['request'] == record['request']
+    assert g.status()['selected_wallet'] == a.wallet.lower()
+
+
+def test_identical_fresh_enrollment_has_distinct_durable_installation_identity(guide, tmp_path):
+    from src.custody.policy import Policy
+    from src.custody.wallet_enrollment import Enrollment
+    g, a = guide
+    base = {'approval_receipt_public_key': a.policy._base_settings['approval_receipt_public_key']}
+    (tmp_path / 'first').mkdir()
+    (tmp_path / 'second').mkdir()
+    first = Policy(base, tmp_path / 'first')
+    second = Policy(base, tmp_path / 'second')
+    try:
+        old = Enrollment(first).review(a.wallet, 1_000_000, 10_000_000)
+        again = Enrollment(first).review(a.wallet, 1_000_000, 10_000_000)
+        fresh = Enrollment(second).review(a.wallet, 1_000_000, 10_000_000)
+        assert old == again
+        assert old['installation_nonce'] != fresh['installation_nonce']
+        assert old['review_digest'] != fresh['review_digest']
+        assert {k:v for k,v in old.items() if k not in {'installation_nonce','review_digest'}} == {
+            k:v for k,v in fresh.items() if k not in {'installation_nonce','review_digest'}}
+    finally:
+        first.db.close()
+        second.db.close()
+    restarted = Policy(base, tmp_path / 'first')
+    try:
+        assert Enrollment(restarted).review(a.wallet, 1_000_000, 10_000_000) == old
+    finally:
+        restarted.db.close()
+
+
+def test_nonce_upgrade_preserves_legacy_approved_enrollment_crash_identity(guide, monkeypatch):
+    import json
+    import uuid
+    from src.custody.policy import canonical, digest
+    from src.custody.spending_approvals import SpendingApprovals
+    g, a = guide
+    a.policy._base_settings.pop('x402')
+    a.policy._base_settings.pop('x402_batch')
+    original = SpendingApprovals.propose
+    draft = g.plan(25_000_000, 0)['plan']
+    monkeypatch.setattr(SpendingApprovals, 'propose', lambda *a: (_ for _ in ()).throw(OSError('stopped')))
+    with pytest.raises(OSError):
+        g.approve(draft['id'], draft['review_digest'])
+    # Synthetic pre-upgrade durable records, before any request/signature exists.
+    raw = a.policy.db.execute('SELECT review FROM wallet_enrollment WHERE id=1').fetchone()[0]
+    legacy = json.loads(raw)
+    legacy.pop('installation_nonce')
+    a.policy.db.execute('UPDATE wallet_enrollment SET review=? WHERE id=1', (canonical(legacy),))
+    a.policy.db.commit()
+    value = g._load()
+    plan = value['plan']
+    plan['enrollment'] = {**legacy, 'review_digest': digest(legacy)}
+    original_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'mangrove-enrollment:' + digest(legacy)))
+    plan['approval_id'] = original_id
+    g._save(value)
+    monkeypatch.setattr(SpendingApprovals, 'propose', original)
+    done = g.retry(draft['id'])
+    assert done['plan']['state'] == 'ready'
+    assert done['plan']['approval_id'] == original_id
+    assert len(a.posted) == 1
+    assert a.posted[0]['approval']['approval_id'] == original_id

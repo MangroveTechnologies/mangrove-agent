@@ -40,6 +40,11 @@ def approvals(tmp_path, monkeypatch):
     posted = []
 
     def post(url, json, timeout_seconds):
+        if url.endswith('/head'):
+            import time
+            body = dict(version=1, **json, revision=None, checked_at=int(time.time()))
+            body['signature'] = key.sign(('Mangrove approval head v1\n' + canonical(body)).encode()).hex()
+            return httpx.Response(200, json=body, request=httpx.Request('POST', url))
         posted.append(json)
         recovered = Account.recover_message(encode_defunct(text=DOMAIN + canonical(json['approval'])), signature=json['signature'])
         assert recovered.lower() == account.address.lower()
@@ -219,7 +224,12 @@ def test_initial_enrollment_never_grants_spending_without_server_ack(approvals, 
     a.policy._base_settings.pop('x402_batch')
     monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:84532')
     monkeypatch.setattr(app_config, 'X402_PAY_TO', '0x' + '22' * 20)
-    monkeypatch.setattr(receipt_transport, 'post_json', lambda url, _envelope, **kw: httpx.Response(503, json={}, request=httpx.Request('POST', url)))
+    original_post = receipt_transport.post_json
+    def unavailable_receipt(url, envelope, **kwargs):
+        if url.endswith('/head'):
+            return original_post(url, envelope, **kwargs)
+        return httpx.Response(503, json={}, request=httpx.Request('POST', url))
+    monkeypatch.setattr(receipt_transport, 'post_json', unavailable_receipt)
     enrollment = Enrollment(a.policy)
     review = enrollment.review(a.wallet, 1_000_000, 25_000_000)
     result = enrollment.approve(review['review_digest'], a.wallet, 1_000_000, 25_000_000)
@@ -259,7 +269,12 @@ def test_spoofed_local_service_cannot_choose_enrollment_recipient(approvals, mon
 def test_automatic_delivery_stops_for_review_and_manual_retry_preserves_receipt(approvals, monkeypatch):
     a = approvals
     original = receipt_transport.post_json
-    monkeypatch.setattr(receipt_transport, 'post_json', lambda url, _envelope, **kw: httpx.Response(503, json={}, request=httpx.Request('POST', url)))
+    original_post = receipt_transport.post_json
+    def unavailable_receipt(url, envelope, **kwargs):
+        if url.endswith('/head'):
+            return original_post(url, envelope, **kwargs)
+        return httpx.Response(503, json={}, request=httpx.Request('POST', url))
+    monkeypatch.setattr(receipt_transport, 'post_json', unavailable_receipt)
     request = propose(a)
     a.store.approve(request['approval_id'], request['revision'])
     for _ in range(4):

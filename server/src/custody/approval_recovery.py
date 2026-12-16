@@ -28,7 +28,7 @@ def previous_revision(store, wallet, chain, local_revision):
     body = json.loads(row[2])
     if body['service_origin'] != store._destination()[0] or body['wallet_address'] != wallet or body['chain_id'] != chain:
         return local_revision
-    return body['revision']
+    return body['revision'] if body['revision'] is not None else local_revision
 
 
 def recover(store, identifier):
@@ -43,9 +43,27 @@ def recover(store, identifier):
     request = record['request']
     wallet, chain = request['wallet_address'], request['chain_id']
     store._terms(wallet, chain)  # Existing independent wallet/network policy is still required.
-    origin, endpoint = store._destination()
-    if origin != request['service_origin']:
+    if store._destination()[0] != request['service_origin']:
         raise ValueError('Approval destination changed; review protected configuration')
+    return _recover_head(store, wallet, chain)
+
+
+def recover_for_enrollment(store, wallet, chain):
+    """Read ordering metadata before first local approval, never old consent."""
+    runtime.require()
+    wallet = wallet.lower()
+    store._terms(wallet, chain)
+    if store._active(wallet, chain):
+        return None
+    if store.db.execute("SELECT 1 FROM spending_requests WHERE state='approved_pending_sync' "
+                        "OR (state='pending' AND json_extract(request,'$.expires_at')>?) LIMIT 1",
+                        (int(time.time()),)).fetchone():
+        raise ValueError('Resolve the original approval before recovering enrollment history')
+    return _recover_head(store, wallet, chain, allow_absent=True)
+
+
+def _recover_head(store, wallet, chain, *, allow_absent=False):
+    origin, endpoint = store._destination()
     active = store._active(wallet, chain)
     local_revision = active['revision'] if active else digest(store.policy.approval_base_settings)
     base_revision = digest(store.policy.approval_base_settings)
@@ -64,7 +82,8 @@ def recover(store, identifier):
                 or body['wallet_address'] != wallet or type(body['chain_id']) is not int or body['chain_id'] != chain
                 or body['service_origin'] != origin or body['challenge'] != challenge
                 or type(body['checked_at']) is not int or not -30 <= int(time.time()) - body['checked_at'] <= 120
-                or not isinstance(body['revision'], str) or not re.fullmatch(r'[0-9a-f]{64}', body['revision'])
+                or not ((allow_absent and body['revision'] is None)
+                        or (isinstance(body['revision'], str) and re.fullmatch(r'[0-9a-f]{64}', body['revision'])))
                 or not isinstance(envelope['signature'], str) or not re.fullmatch(r'[0-9a-f]{128}', envelope['signature'])):
             raise ValueError('Invalid or absent approval history')
         store._receipt_key().verify(bytes.fromhex(envelope['signature']), (DOMAIN + canonical(body)).encode('ascii'))

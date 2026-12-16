@@ -53,7 +53,7 @@ def test_human_core_does_not_register_future_operations(monkeypatch, operation):
     ('guided_setup_report', 'report', {}),
     ('guided_accounting_report', 'report_accounting', {}),
     ('propose_escrow_review', 'propose_escrow', {}),
-    ('escrow_review_status', 'get_escrow', {}),
+    ('escrow_review_status', 'reconcile_status', {}),
 ])
 def test_agent_guided_routes_preserve_implementation_guards(approvals, monkeypatch, operation, method, arguments):  # noqa: F811
     from src.custody import action_requests, guided_setup

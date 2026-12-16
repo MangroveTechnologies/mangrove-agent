@@ -142,7 +142,7 @@ def test_agent_socket_cannot_restore_channel_and_human_notifies(funded):
     from src.custody.daemon import Broker
     from src.custody.human_channel import HumanBroker
     g,a,receipt,_=funded
-    broker=object.__new__(Broker);broker.policy=a.policy
+    broker=object.__new__(Broker);broker.settings={};broker.policy=a.policy
     broker.settings={};broker.notify_selection=Mock()
     request={'operation':'guided_select_channel','arguments':dict(identifier=str(uuid.uuid4()),
              channel_id=receipt['body']['channels'][1]['channelId'],expected_token=g.status()['wallet_selection']['token'])}

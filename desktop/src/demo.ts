@@ -37,6 +37,7 @@ export function fixture(
       restricted: "0",
     },
     limits: {
+      remaining: newWallet ? "0" : "7500000",
       total: newWallet ? "0" : "10000000",
       perPayment: "100000",
       spent: zero ? "0" : "2500000",

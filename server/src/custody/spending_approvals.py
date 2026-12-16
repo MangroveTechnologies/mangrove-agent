@@ -83,7 +83,8 @@ class SpendingApprovals:
         # ceiling. Guided enrollment grants wallet-specific permission.
         if ('enrollment_revision' not in self.policy.approval_base_settings
                 and any(self.policy._base_settings.get(k) for k in ('x402', 'x402_batch'))):
-            return self.policy._global_budget_usage('x402')
+            from src.custody.allocation import Allocation
+            return max(self.policy._global_budget_usage('x402'), Allocation(self.policy).usage(wallet, chain))
         from src.custody.allocation import Allocation
         return Allocation(self.policy).usage(wallet, chain)
 

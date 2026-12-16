@@ -41,6 +41,10 @@ def correction(approvals, monkeypatch):  # noqa: F811
                     X402_BATCH_RECEIVER_AUTHORIZER='0x'+'22'*20, X402_BATCH_WITHDRAW_DELAY=86400).items():
         monkeypatch.setattr(app_config, k, v)
     def post(url, envelope, timeout_seconds):
+        if url.endswith('/head'):
+            body = dict(version=1, **envelope, revision=None, checked_at=int(time.time()))
+            body['signature'] = key.sign(('Mangrove approval head v1\n' + canonical(body)).encode()).hex()
+            return httpx.Response(200, json=body, request=httpx.Request('POST', url))
         a.posted.append(envelope)
         body = dict(approval_id=envelope['approval']['approval_id'], revision=digest(envelope['approval']),
                     status='recorded', recorded_at='2026-12-02T00:00:00+00:00')

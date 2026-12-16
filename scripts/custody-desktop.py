@@ -15,7 +15,7 @@ from src.custody.transport import MAX_FRAME
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
-    parser.add_argument('--action', choices=('snapshot', 'refresh', 'open-approvals', 'setup', 'wallet', 'private-wallet', 'manage'), required=True)
+    parser.add_argument('--action', choices=('snapshot', 'refresh', 'open-approvals', 'setup', 'wallet', 'private-wallet', 'native-wallet', 'manage'), required=True)
     args = parser.parse_args()
     try:
         controller = initialize(args.config)
@@ -30,7 +30,7 @@ def main():
                            check=True, timeout=10, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             result = {'opened': True}
-        elif args.action in {'wallet', 'private-wallet'}:
+        elif args.action in {'wallet', 'private-wallet', 'native-wallet'}:
             from src.custody.desktop_wallet import dispatch, open_private
             payload = sys.stdin.buffer.read(4097)
             if len(payload) > 4096:
@@ -41,7 +41,13 @@ def main():
                 with private_dialog_lock():
                     open_private(controller, request)
                 return  # Never serialize even a private dialog result.
-            result = dispatch(controller, request)
+            if args.action == 'native-wallet':
+                from src.custody.desktop_wallet import dispatch_private
+                from src.custody.private_session import private_dialog_lock
+                with private_dialog_lock():
+                    result = dispatch_private(controller, request)
+            else:
+                result = dispatch(controller, request)
         elif args.action in {'setup', 'manage'}:
             if args.action == 'manage':
                 from src.custody.desktop_manage import dispatch

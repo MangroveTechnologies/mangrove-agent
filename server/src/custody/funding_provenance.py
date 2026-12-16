@@ -19,6 +19,8 @@ def verified(allocation, parts, body):
     """Display attribution only; callers must independently enforce freshness."""
     result = {}
     for item in body['channels']:
+        if item.get('state') == 'unavailable':
+            continue
         channel = item['channelId'].lower()
         row = allocation.db.execute('SELECT amount FROM allowance_external_provenance WHERE channel_id=?',
                                     (channel,)).fetchone()

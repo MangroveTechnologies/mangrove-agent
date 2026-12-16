@@ -8,6 +8,9 @@ import {
 } from "./model";
 import { fixture } from "./demo";
 import {
+  PrivateWalletResultSchema,
+  type PrivateWalletAction,
+  type PrivateWalletResult,
   WalletResultSchema,
   type WalletAction,
   type WalletResult,
@@ -21,6 +24,9 @@ import {
 } from "./setup";
 export interface DesktopAPI {
   mode: Mode;
+  privateWalletAction?(
+    request: PrivateWalletAction,
+  ): Promise<PrivateWalletResult>;
   openClaude?(wallet: string, chainId: number, token: string): Promise<void>;
   manage?(request: ManageRequest): Promise<Management>;
   read(): Promise<Snapshot>;
@@ -368,11 +374,29 @@ export async function connect(): Promise<DesktopAPI> {
     const next = tail.then(() =>
       args ? invoke<T>(command, args) : invoke<T>(command),
     );
-    tail = next.catch(() => undefined);
+    // The queue must not retain the last resolved private response.
+    tail = next.then(() => undefined, () => undefined);
     return next;
   };
   return {
     mode: "protected",
+    async privateWalletAction(request) {
+      try {
+        const result = PrivateWalletResultSchema.parse(
+          await native("private_wallet_action", { request }),
+        );
+        if ((request.operation === "backup") !== ("secret" in result)) {
+          if ("secret" in result) result.secret = "";
+          throw new Error("Unexpected private response");
+        }
+        return result;
+      } catch {
+        // Do not propagate native or schema errors containing private input.
+        throw new Error("Private wallet action could not be confirmed.");
+      } finally {
+        if (request.operation === "import") request.secret = "";
+      }
+    },
     async openClaude(wallet, chainId, token) {
       ManageSchema.parse(
         await native("wallet_manage", {

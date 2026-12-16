@@ -43,6 +43,9 @@ class HumanClient:
             send(connection, {'operation': operation, 'arguments': arguments})
             response = receive(connection, timeout_seconds=25)
         if response.get('ok') is not True:
+            if operation == 'wallet_launch_check':
+                from src.custody.launch_eligibility import LaunchRefused
+                raise LaunchRefused(response.get('launch_code'))
             if operation in {'guided_plan', 'guided_budget_plan'}:
                 from src.custody.plan_errors import PlanRefused
                 raise PlanRefused(response.get('plan_code'), response.get('amounts'))

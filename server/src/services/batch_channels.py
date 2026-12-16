@@ -99,6 +99,11 @@ class ClientChannelStorage:
             raise ChannelUnavailable('Invalid channel accounting snapshot.')
         if amount(values['chargedCumulativeAmount']) < amount(values['totalClaimed']):
             raise ChannelUnavailable('Server accounting is behind confirmed chain charges.')
+        recovered_ceiling = snapshot.get('recoveredSignedMaxClaimable')
+        if recovered_ceiling is not None:
+            recovered_ceiling = amount(recovered_ceiling)
+            if recovered_ceiling < amount(values['chargedCumulativeAmount']) + amount(values['reservedAmount']):
+                raise ChannelUnavailable('Recovered signing evidence is behind recorded commitments.')
         with spend_service._budget_transaction() as conn:
             row = conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()
             if row:
@@ -111,9 +116,12 @@ class ClientChannelStorage:
                 conn.execute('UPDATE x402_batch_channels SET context=?,observed_at=?,state=?,updated_at=? WHERE channel_id=?',
                              (payment_operations.seal(values), int(time.time()), state, spend_service._now(), key))
             else:
-                conn.execute('INSERT INTO x402_batch_channels(channel_id,network,config_json,context,observed_at,state,updated_at) '
-                             'VALUES(?,?,?,?,?,?,?)', (key, network, json.dumps(config, sort_keys=True),
-                             payment_operations.seal(values), int(time.time()), state, spend_service._now()))
+                if recovered_ceiling is not None:
+                    values['signedMaxClaimable'] = str(recovered_ceiling)
+                conn.execute('INSERT INTO x402_batch_channels(channel_id,network,config_json,context,observed_at,state,updated_at,signed_high_water) '
+                             'VALUES(?,?,?,?,?,?,?,?)', (key, network, json.dumps(config, sort_keys=True),
+                             payment_operations.seal(values), int(time.time()), state, spend_service._now(),
+                             str(recovered_ceiling or 0)))
         return key
 
     def acquire(self, key, operation_id, request_amount):

@@ -1,6 +1,6 @@
-"""Typed public wallet actions and a separate human-only private dialog.
+"""Public wallet selection and dedicated human-only private wallet operations.
 
-No secret enters the desktop request/response, WebView, command line or stdout.
+Native secrets use a separate bounded pipe; never public projections or argv.
 """
 from src.custody.desktop_view import address, snapshot
 from src.custody.human_approvals import NETWORKS
@@ -53,7 +53,7 @@ def dispatch(controller, payload):
 
 
 def perform_private(controller, payload, *, secret=None):
-    """Called only by the native dialog after its independent human confirmation."""
+    """Called by protected human interfaces after explicit user confirmation."""
     network, wallet = validate(controller, payload)
     operation = payload['operation']
     if operation == 'create':
@@ -69,6 +69,33 @@ def perform_private(controller, payload, *, secret=None):
             controller.confirm_backup(wallet.address)
         return wallet.address
     raise ValueError('Unsupported private action')
+
+
+def dispatch_private(controller, payload):
+    """Dedicated protected-app pipe; never called by public wallet/agent APIs.
+
+    Only the enrolled human UID can initialize this controller. The immutable
+    native app collects the explicit action. Secrets are neither argv nor files.
+    """
+    controller.require_role()
+    if not isinstance(payload, dict):
+        raise ValueError('Invalid private request')
+    request = dict(payload)
+    secret = request.pop('secret', None)
+    operation = request.get('operation')
+    if operation not in {'create', 'import', 'backup', 'confirm'}:
+        raise ValueError('Invalid private operation')
+    if (operation == 'import') != ('secret' in payload):
+        raise ValueError('Unexpected secret field')
+    result = perform_private(controller, request, secret=secret)
+    if operation == 'backup':
+        if not isinstance(result, str) or not result or len(result) > 4096:
+            raise ValueError('Invalid recovery response')
+        return {'state': 'completed', 'secret': result}
+    target = address(result)
+    if not target:
+        raise ValueError('Invalid wallet response')
+    return {'state': 'completed', 'address': target}
 
 
 def open_private(controller, payload):

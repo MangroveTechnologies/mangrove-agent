@@ -87,3 +87,30 @@ it("binds a native wallet selection to the displayed token", async () => {
     vi.mocked(invoke).mock.calls.some(([name]) => name === "wallet_action"),
   ).toBe(false);
 });
+
+it("scrubs private imports and replaces secret-bearing errors with fixed text", async () => {
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("protected")
+    .mockRejectedValueOnce(new Error("synthetic-secret-marker"));
+  const api = await connect();
+  const request = {
+    operation: "import" as const,
+    chainId: 8453,
+    secret: "synthetic-secret-marker",
+  };
+  await expect(api.privateWalletAction!(request)).rejects.toThrow(
+    "Private wallet action could not be confirmed.",
+  );
+  expect(request.secret).toBe("");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === "private_wallet_action"),
+  ).toHaveLength(1);
+});
+
+it("rejects a recovery response to an import operation", async () => {
+  vi.mocked(invoke).mockResolvedValueOnce("protected").mockResolvedValueOnce({ state: "completed", secret: "synthetic-marker" });
+  const api = await connect();
+  await expect(api.privateWalletAction!({ operation: "import", chainId: 8453, secret: "synthetic-import" })).rejects.toThrow("Private wallet action could not be confirmed.");
+});

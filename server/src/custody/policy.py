@@ -320,7 +320,9 @@ class Policy:
         # A failed/partially charged call can make the next requested ceiling
         # smaller. Signing less authority is safe; the old larger authority
         # stays counted by the slot's high-water mark and is never revoked here.
-        if (amount - reserved > integer(rule.get("max_payment_micro_usd", 0))
+        from src.custody.wallet_recovery import payment_baseline
+        baseline = max(reserved, payment_baseline(self, config['payer'], chain, channel_id))
+        if (amount - baseline > integer(rule.get("max_payment_micro_usd", 0))
                 or amount > integer(rule.get("max_channel_micro_usd", 0))):
             raise PolicyRefused("CUSTODY_VOUCHER_LIMIT", "Batch voucher exceeds independent payment or channel policy")
         return slot, [("x402", amount, integer(rule.get("lifetime_micro_usd", 0)))]

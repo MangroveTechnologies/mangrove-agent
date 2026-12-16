@@ -232,7 +232,7 @@ request identity, revision and expiry before accepting a human decision.
 
 ## Separate human decisions
 
-1. Create or import a wallet in the human app. The default is Base Sepolia.
+1. Create or import a wallet on the protected active network. Production and dev use Base Mainnet only; a local backend starts on Base Sepolia.
 2. Display/save the backup and separately confirm it. Secrets travel only over
    the authenticated human socket into the human app; they never enter chat,
    the agent API, server audit records, command arguments or exception output.
@@ -354,8 +354,8 @@ Python and script, for example on Linux:
 /opt/mangrove-custody/.venv/bin/python -I /opt/mangrove-custody/scripts/custody-human.py --config /etc/mangrove-custody/policy.json create
 ```
 
-`create` defaults to Base Sepolia; `--mainnet` requires a separately confirmed
-mainnet creation. The command displays the network before asking for confirmation.
+`create` follows the protected active network. `--mainnet` refuses a Sepolia
+profile rather than switching it. The command displays the network before confirmation.
 It returns only the public address. Save and confirm its backup through the
 existing independent custody administrator `backup ADDRESS` and
 `confirm-backup ADDRESS` commands documented in [custody](custody.md). Import
