@@ -100,7 +100,7 @@ jobs:
           printf '%s  %s\n' 3053592af66128269efab37fe7851a4894920b27c442aeec99ce4d34d17c07e3 "$RUNNER_TEMP/custody-python.pkg" | shasum -a 256 -c -
           pkgutil --check-signature "$RUNNER_TEMP/custody-python.pkg"
           sudo installer -pkg "$RUNNER_TEMP/custody-python.pkg" -target /
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Build complete protected desktop release as unprivileged runner
