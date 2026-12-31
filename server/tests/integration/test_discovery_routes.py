@@ -176,6 +176,7 @@ def test_discovery_endpoints_do_not_require_api_key(client):
 
 def test_oauth_status_does_not_initialize_sdk_or_make_catalog_reads(client, monkeypatch):
     from unittest.mock import Mock
+
     from src.api.routes import discovery
     from src.config import app_config
 
@@ -196,7 +197,6 @@ def test_oauth_status_does_not_initialize_sdk_or_make_catalog_reads(client, monk
 
 @pytest.mark.parametrize("mode", ["oauth", "api-key"])
 def test_status_excludes_unrelated_wallet_budget(client, monkeypatch, mode):
-    from src.api.routes import discovery
     from src.config import app_config
 
     monkeypatch.setattr(app_config, "MANGROVE_ACCESS_MODE", mode, raising=False)
@@ -204,22 +204,22 @@ def test_status_excludes_unrelated_wallet_budget(client, monkeypatch, mode):
     def unexpected_budget_read():
         pytest.fail("Non-wallet status must not read the x402 ledger")
 
-    monkeypatch.setattr(discovery, "_x402_spend_status", unexpected_budget_read)
+    monkeypatch.setattr("src.services.spend_service.get_status", unexpected_budget_read)
     body = client.get("/api/v1/agent/status").json()
     assert body["access_mode"] == mode
     assert body["x402_spend"] is None
 
 
 def test_status_reports_active_wallet_budget(client, monkeypatch):
-    from src.api.routes import discovery
     from src.config import app_config
 
     monkeypatch.setattr(app_config, "MANGROVE_ACCESS_MODE", "x402", raising=False)
     budget = {"remaining_usd": 4.70, "exhausted": False}
-    monkeypatch.setattr(discovery, "_x402_spend_status", lambda: budget)
+    monkeypatch.setattr("src.services.spend_service.get_status", lambda: budget)
     body = client.get("/api/v1/agent/status").json()
     assert body["access_mode"] == "x402"
-    assert body["x402_spend"] == budget
+    assert body["x402_spend"]["remaining_usd"] == budget["remaining_usd"]
+    assert body["x402_spend"]["exhausted"] is False
 
 
 @pytest.mark.parametrize("key,expected", [("saved-key", "api-key"), (None, "x402")])
@@ -235,6 +235,7 @@ def test_status_resolves_legacy_authentication_mode(client, monkeypatch, key, ex
 
 def test_oauth_failure_is_visible_in_status_and_catalog(client, monkeypatch):
     from unittest.mock import AsyncMock
+
     from src.config import app_config
     from src.services import mangrove_oauth
     monkeypatch.setattr(app_config, 'MANGROVE_ACCESS_MODE', 'oauth')
@@ -257,6 +258,7 @@ def test_oauth_failure_is_visible_in_status_and_catalog(client, monkeypatch):
 async def test_oauth_status_keeps_event_loop_responsive(client, monkeypatch):
     import asyncio
     import threading
+
     from src.api.routes import discovery
     from src.config import app_config
     from src.services import mangrove_oauth
@@ -328,3 +330,57 @@ def test_corrupt_oauth_store_keeps_status_available(client, monkeypatch, tmp_pat
         'connected': False, 'revocation_pending': None, 'reason': 'credential_store_unavailable',
         'action': mangrove_oauth.STORE_UNAVAILABLE_ACTION,
     }
+
+
+def test_first_free_status_refreshes_custody_without_exposing_identity(client, monkeypatch):
+    from src.config import app_config
+    from src.custody import client as custody_client
+    from src.custody import runtime
+    address = '0x' + 'a' * 40
+    calls = []
+    monkeypatch.setattr(app_config, 'MANGROVE_ACCESS_MODE', 'x402')
+    monkeypatch.setattr(app_config, 'X402_PAYER_WALLET', address)
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:8453')
+    monkeypatch.setattr(app_config, 'X402_SPEND_CAP_USD', 25)
+    monkeypatch.setattr(runtime, '_active', False)
+    monkeypatch.setattr(custody_client, 'configured', lambda: True)
+
+    def unsigned(operation, arguments):
+        calls.append(operation)
+        if operation == 'list_wallets':
+            return [{'address': address, 'chain': 'evm', 'network': 'mainnet', 'chain_id': 8453,
+                     'created_at': '2026-01-01T00:00:00+00:00', 'label': 'PRIVATE_LABEL'}]
+        assert operation == 'spending_limit_status'
+        return {'active_approval_id': 'PRIVATE_APPROVAL', 'revision': 'a' * 64,
+                'remaining_micro_usd': 5_000_000, 'total_limit_micro_usd': 5_000_000,
+                'policy_valid': True}
+
+    monkeypatch.setattr(custody_client, 'call', unsigned)
+    response = client.get('/api/v1/agent/status')
+    body = response.json()
+    assert body['wallets_count'] == 1
+    assert body['wallets_status'] == 'loaded'
+    assert body['x402_spend']['cap_usd'] == 5
+    assert body['x402_spend']['cap_source'] == 'authorized'
+    assert calls == ['list_wallets', 'spending_limit_status']
+    assert not any(private in response.text for private in (address, 'PRIVATE_LABEL', 'PRIVATE_APPROVAL'))
+    def outage(*_):
+        raise OSError('PRIVATE_ERROR')
+    monkeypatch.setattr(custody_client, 'call', outage)
+    body = client.get('/api/v1/agent/status').json()
+    assert body['wallets_count'] == 1
+    assert body['wallets_status'] == 'unavailable'
+    assert body['x402_spend']['remaining_usd'] == 5
+    assert body['x402_spend']['policy_status'] == 'unavailable'
+    assert 'PRIVATE_ERROR' not in str(body)
+
+
+def test_free_status_redacts_payment_wallets(client, monkeypatch):
+    from src.config import app_config
+    from src.services import spend_service
+    monkeypatch.setattr(app_config, 'MANGROVE_ACCESS_MODE', 'x402')
+    spend_service.reserve(value=5000, wallet_address='PRIVATE_PAYER')
+    response = client.get('/api/v1/agent/status')
+    assert response.json()['x402_spend']['reserved_usd'] == .005
+    assert 'PRIVATE_PAYER' not in response.text
+    assert 'unresolved_payments' not in response.json()['x402_spend']

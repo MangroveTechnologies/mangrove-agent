@@ -5,10 +5,11 @@ and a verified server acknowledgment activate it; the legacy reset returns 410.
 """
 from __future__ import annotations
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.services import payment_identity, spend_service, spending_approval_service
+from src.services import spend_service, spending_approval_service, wallet_status_service
 from src.shared.auth.dependency import require_api_key
 
 
@@ -35,7 +36,8 @@ router = APIRouter(
 @router.get("", summary="Outbound x402 spend budget")
 async def get_spend_status() -> dict:
     """Agent-wide budget and configured default payer (authenticated metadata)."""
-    return {**spend_service.get_status(), "payer": payment_identity.get_status(), "budget_scope": "agent"}
+    snapshot = await anyio.to_thread.run_sync(wallet_status_service.get_snapshot)
+    return {**snapshot['budget'], "payer": snapshot['payer'], "budget_scope": "agent"}
 
 
 @router.get("/payments", summary="Outbound x402 payment ledger")

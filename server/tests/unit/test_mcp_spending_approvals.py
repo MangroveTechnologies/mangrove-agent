@@ -71,3 +71,38 @@ async def test_custody_failure_is_structured(server, monkeypatch):
     result = await call(server, 'x402_spending_limit_status', api_key='test-key-1')
     assert result['error'] is True
     assert result['message'] == 'Custody unavailable'
+
+
+async def test_spend_status_first_read_uses_shared_unsigned_snapshot(server, tmp_path, monkeypatch):
+    from src.config import app_config
+    from src.custody import client, runtime
+    from src.shared.db import sqlite
+    address = '0x' + 'c' * 40
+    monkeypatch.setattr(app_config, 'DB_PATH', str(tmp_path / 'mcp-status.db'))
+    monkeypatch.setattr(app_config, 'X402_PAYER_WALLET', address)
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:8453')
+    monkeypatch.setattr(runtime, '_active', False)
+    monkeypatch.setattr(client, 'configured', lambda: True)
+    sqlite.reset_connection()
+    sqlite.init_db()
+    calls = []
+    def unsigned(operation, arguments):
+        calls.append(operation)
+        if operation == 'list_wallets':
+            return [{'address': address, 'chain': 'evm', 'network': 'mainnet', 'chain_id': 8453,
+                     'created_at': '2026-01-01T00:00:00+00:00'}]
+        assert operation == 'spending_limit_status'
+        return {'active_approval_id': 'active', 'revision': 'c' * 64,
+                'remaining_micro_usd': 5_000_000, 'total_limit_micro_usd': 5_000_000,
+                'policy_valid': True, 'pending_total_limit_micro_usd': 90_000_000}
+    monkeypatch.setattr(client, 'call', unsigned)
+    try:
+        result = await call(server, 'x402_spend_status', api_key='test-key-1')
+        assert result['payer']['selection_status'] == 'configured'
+        assert result['payer']['address'].lower() == address
+        assert result['budget']['cap_usd'] == 5
+        assert result['budget']['custody_allowance']['total_limit_micro_usd'] == 5_000_000
+        assert result['payments'] == []
+        assert calls == ['list_wallets', 'spending_limit_status']
+    finally:
+        sqlite.reset_connection()
