@@ -268,6 +268,7 @@ if [ -t 1 ]; then "$PY" "$SUPPORT" banner || true; fi
 # Serialize setup; recover dead owners or a verified orphaned desktop waiter.
 mkdir -p agent-data
 chmod 700 agent-data
+"$PY" "$SCRIPT_DIR/setup_lock.py" --check-human || fail "Finish or cancel the existing administrator setup window first."
 LOCK_DIR="agent-data/.setup.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   "$PY" "$SCRIPT_DIR/setup_lock.py" || fail "Setup could not safely resume."
@@ -312,7 +313,7 @@ ok "Configuration saved"
 # Unattended/API-key/OAuth setup continues without provisioning custody.
 if [ "$MODE" = bare ] && [ "$ASSUME_YES" = no ] && [ -t 0 ]; then
   CUSTODY_HANDOFF=0
-  "$PY" -I "$SCRIPT_DIR/custody_bootstrap.py" offer || CUSTODY_HANDOFF=$?
+  "$PY" -I "$SCRIPT_DIR/custody_bootstrap.py" offer --managed-wait || CUSTODY_HANDOFF=$?
   case "$CUSTODY_HANDOFF" in
     0) ;;
     20) exit 0 ;;

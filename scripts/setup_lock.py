@@ -6,9 +6,8 @@ wallet processes and processes whose identity cannot be established are preserve
 from __future__ import annotations
 
 import fcntl
+import importlib.util
 import os
-import re
-import shlex
 import signal
 import stat
 import subprocess
@@ -21,17 +20,42 @@ class LockBusy(ValueError):
     pass
 
 
+_spec = importlib.util.spec_from_file_location('setup_agent_lifecycle', Path(__file__).with_name('agent_lifecycle.py'))
+_lifecycle = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_lifecycle)
+
+
+def process_cwd(pid):
+    if sys.platform.startswith('linux'):
+        return Path(os.readlink(f'/proc/{pid}/cwd')).resolve()
+    if sys.platform == 'darwin':
+        result = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-F0n'],
+                                capture_output=True, check=False, timeout=5)
+        names = [field[1:] for field in result.stdout.split(b'\0') if field.startswith(b'n')]
+        if result.returncode == 0 and len(names) == 1:
+            return Path(os.fsdecode(names[0])).resolve()
+    raise LockBusy('Cannot verify the setup working directory; nothing was stopped.')
+
+
 def process(pid):
-    result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'ppid=,uid=,lstart=,command='],
-                            capture_output=True, text=True, check=False)
+    result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'ppid=,uid=,lstart='],
+                            capture_output=True, text=True, check=False, timeout=5)
     if result.returncode == 1 and not result.stdout.strip():
         return None
-    if result.returncode:
-        raise LockBusy('Cannot verify the previous setup process; it was left running.')
-    fields = result.stdout.strip().split(None, 7)
-    if len(fields) != 8:
+    fields = result.stdout.strip().split()
+    if result.returncode or len(fields) != 7:
         raise LockBusy('Previous setup identity could not be verified.')
-    return (int(fields[0]), int(fields[1]), ' '.join(fields[2:7]), tuple(shlex.split(fields[7])))
+    if int(fields[1]) != os.getuid():
+        return (int(fields[0]), int(fields[1]), ' '.join(fields[2:7]), (), None)
+    try:
+        argv = _lifecycle.process_arguments(pid)
+        script_index = 2 if len(argv) > 2 and argv[1] == '-I' else 1
+        cwd = process_cwd(pid) if len(argv) > script_index and not Path(argv[script_index]).is_absolute() else None
+    except ProcessLookupError:
+        return None
+    except (OSError, ValueError) as error:
+        raise LockBusy('Cannot verify the previous setup process; it was left running.') from error
+    return (int(fields[0]), int(fields[1]), ' '.join(fields[2:7]), argv, cwd)
 
 
 def matches(record, script, *, action=None, shell=False):
@@ -39,15 +63,40 @@ def matches(record, script, *, action=None, shell=False):
         return False
     argv = record[3]
     if shell:
-        # Only an absolute script path is enough to identify a legacy shell.
-        return (len(argv) >= 2 and Path(argv[0]).name == 'bash'
-                and argv[1] == str(script))
-    return (len(argv) == 4 and Path(argv[0]).name.lower().startswith('python')
-            and argv[1:] == ('-I', str(script), action))
+        if len(argv) < 2 or Path(argv[0]).name != 'bash':
+            return False
+        candidate = argv[1]
+    else:
+        if (len(argv) < 4 or not Path(argv[0]).name.lower().startswith('python')
+                or argv[1] != '-I' or argv[3] != action):
+            return False
+        # Current waiters own bounded attempt channels. Only legacy orphaned
+        # waiters are eligible for recovery; never race a new Terminal launch.
+        if len(argv) != 4 and not (action == 'human' and len(argv) == 8
+                                  and argv[4] == '--attempt' and argv[6] == '--attempt-token'):
+            return False
+        candidate = argv[2]
+    path = Path(candidate)
+    if not path.is_absolute():
+        cwd = record[4] if len(record) > 4 else None
+        if cwd is None:
+            raise LockBusy('Cannot verify a relative setup path; finish or cancel its Terminal window first.')
+        path = cwd / path
+    return path.resolve() == Path(script).resolve()
+
+
+def ensure_no_human(root):
+    script = Path(root).resolve() / 'scripts/custody_bootstrap.py'
+    # Candidate search is broad enough for legacy relative invocations. Actual
+    # argv, UID and canonical checkout identity are the authority, never ps text.
+    for candidate in find_pids('-f', 'custody_bootstrap[.]py'):
+        if matches(process(candidate), script, action='human'):
+            raise LockBusy('Setup is open in the administrator Terminal. Finish or cancel that window first; '
+                           'Ctrl-C in the waiting window only stops waiting.')
 
 
 def find_pids(*args):
-    result = subprocess.run(['/usr/bin/pgrep', *args], capture_output=True, text=True, check=False)
+    result = subprocess.run(['/usr/bin/pgrep', *args], capture_output=True, text=True, check=False, timeout=5)
     if result.returncode not in (0, 1):
         raise LockBusy('Cannot verify other setup processes; nothing was stopped.')
     try:
@@ -118,14 +167,14 @@ def recover(root):
             raise LockBusy('A live setup or another process owns this lock; nothing was stopped.')
         children = find_pids('-P', str(pid))
         if len(children) != 1:
-            raise LockBusy('Setup is still working. It was not interrupted.')
+            raise LockBusy('Setup is still working. Use its waiting Terminal, or press Ctrl-C there to stop waiting. '
+                           'Finish or cancel any administrator setup window separately.')
         child_pid = children[0]
         child = process(child_pid)
         if not matches(child, script, action='offer') or child[0] != pid:
-            raise LockBusy('Setup is still working. It was not interrupted.')
-        for candidate in find_pids('-f', re.escape(str(script))):
-            if matches(process(candidate), script, action='human'):
-                raise LockBusy('Setup is open in the administrator Terminal. Finish or cancel that window first.')
+            raise LockBusy('Setup is still working. Use its waiting Terminal, or press Ctrl-C there to stop waiting. '
+                           'Finish or cancel any administrator setup window separately.')
+        ensure_no_human(root)
         # Verify both full command identities and start times immediately before
         # signaling only the orphaned, unprivileged handoff helper.
         if process(pid) != parent or process(child_pid) != child:
@@ -148,7 +197,10 @@ def recover(root):
 
 if __name__ == '__main__':
     try:
-        recover(Path(__file__).resolve().parents[1])
-    except (OSError, ValueError) as error:
+        if sys.argv[1:] == ['--check-human']:
+            ensure_no_human(Path(__file__).resolve().parents[1])
+        else:
+            recover(Path(__file__).resolve().parents[1])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

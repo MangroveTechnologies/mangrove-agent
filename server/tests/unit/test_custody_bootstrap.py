@@ -28,6 +28,7 @@ def guide(monkeypatch, tmp_path):
     monkeypatch.setattr(module, 'TEMPLATE', tmp_path / 'installed/template')
     monkeypatch.setattr(module, 'run', Mock(side_effect=AssertionError('No real subprocess')))
     monkeypatch.setattr(module.secrets, 'token_hex', lambda count: '01'*count)
+    monkeypatch.setattr(module.signal, 'signal', Mock())
     return module
 
 
@@ -77,7 +78,7 @@ def test_offer_only_opens_independent_terminal_after_consent(guide, monkeypatch,
     assert guide.offer() == expected
     assert waiting.call_count == bool(expected)
     if expected:
-        guide.run.assert_called_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
+        assert guide.run.call_args.args[:4] == ('/usr/bin/git', '-C', guide.ROOT, 'rev-parse')
     else:
         guide.run.assert_not_called()
 
@@ -272,6 +273,8 @@ def test_resume_delegates_to_single_restricted_launcher(guide, monkeypatch, tmp_
     monkeypatch.setattr(guide, 'protected_record', lambda: record)
     launcher = Mock()
     workspace = tmp_path / 'existing-workspace'
+    (workspace / 'server/src/config').mkdir(parents=True)
+    (workspace / 'server/src/config/local-config.json').write_text(json.dumps({'LOCAL_AGENT_URL': 'http://127.0.0.1:9082'}))
     launcher.prepare_installed.return_value = workspace
     launcher.start.return_value = 1 if startup_failure else 0
     from contextlib import nullcontext
@@ -292,7 +295,8 @@ def test_resume_delegates_to_single_restricted_launcher(guide, monkeypatch, tmp_
     guide.run.assert_not_called()
 
 
-def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path):
+@pytest.mark.parametrize('handoff_status,expected', [(20, 0), (1, 1), (130, 130)])
+def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path, handoff_status, expected):
     """Use the actual shell entry point; all Python/OS work is intercepted."""
     import subprocess
 
@@ -308,7 +312,7 @@ def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path):
     # accepts those and returns the documented handoff status for the helper.
     python = binary / 'python3.13'
     python.write_text('#!/bin/bash\n'
-                      'case "$*" in *custody_bootstrap.py*) echo handoff >> "$EVENTS"; exit 20;; esac\n'
+                      f'case "$*" in *custody_bootstrap.py*) echo handoff >> "$EVENTS"; exit {handoff_status};; esac\n'
                       'if [ \"$1\" = - ]; then cat >/dev/null; fi\nexit 0\n')
     python.chmod(0o755)
     # stdin must be a PTY to exercise the interactive branch, but no real helper
@@ -320,7 +324,7 @@ def test_shell_handoff_exits_before_starting_agent_in_admin_checkout(tmp_path):
                                 env={**os.environ, 'PATH': str(binary) + ':/usr/bin:/bin', 'EVENTS': str(events)},
                                 stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = proc.communicate(timeout=15)
-        assert proc.returncode == 0, (stdout, stderr)
+        assert proc.returncode == expected, (stdout, stderr)
         assert events.read_text() == 'handoff\n'
         assert not (repo / '.venv').exists()
         assert not (repo / 'agent-data/.setup.lock').exists()
@@ -821,36 +825,72 @@ def test_terminal_launcher_preserves_failure_and_shows_recovery(tmp_path):
     assert 'run scripts/setup.sh again' in result.stderr
 
 
-def test_handoff_automatically_checks_until_verified(guide, monkeypatch, capsys):
-    monkeypatch.setattr('builtins.input', Mock(side_effect=AssertionError('No completion prompt')))
-    verify = Mock(side_effect=[ValueError('not ready'), None])
+def fake_attempt(guide, monkeypatch, outcomes, *, started=True):
+    attempt = Mock(started=started)
+    attempt.outcome.side_effect = outcomes
+    attempt.__enter__ = Mock(return_value=attempt)
+    attempt.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(guide, 'SetupAttempt', Mock(return_value=attempt))
+    return attempt
+
+
+def test_handoff_automatically_checks_current_success_then_protected_state(guide, monkeypatch, capsys):
+    fake_attempt(guide, monkeypatch, [None, 'success'])
+    verify = Mock()
     monkeypatch.setattr(guide, 'verify_installation', verify)
-    sleep = Mock()
-    monkeypatch.setattr(guide.time, 'sleep', sleep)
+    monkeypatch.setattr(guide.time, 'sleep', Mock())
     guide.wait_for_installation('reviewed-revision')
-    assert verify.call_count == 2
-    verify.assert_called_with('reviewed-revision')
-    sleep.assert_called_once_with(2)
+    verify.assert_called_once_with('reviewed-revision')
     output = capsys.readouterr().out
     assert 'running custody service verified' in output
     assert 'independent approval window' in output
+    assert '9083' not in output
     guide.run.assert_not_called()
 
 
+@pytest.mark.parametrize('outcome', ['failed', 'cancelled'])
+def test_old_ready_install_cannot_complete_failed_current_attempt(guide, monkeypatch, outcome):
+    fake_attempt(guide, monkeypatch, [outcome])
+    verify = Mock()
+    monkeypatch.setattr(guide, 'verify_installation', verify)
+    with pytest.raises(ValueError, match=outcome):
+        guide.wait_for_installation()
+    verify.assert_not_called()
+
+
+def test_public_success_cannot_replace_protected_verification(guide, monkeypatch):
+    attempt = fake_attempt(guide, monkeypatch, [])
+    attempt.outcome.side_effect = None
+    attempt.outcome.return_value = 'success'
+    monkeypatch.setattr(guide.time, 'monotonic', Mock(side_effect=[0, 0, 0, 0, 0, 31]))
+    monkeypatch.setattr(guide, 'verify_installation', Mock(side_effect=ValueError('wrong owner')))
+    with pytest.raises(ValueError, match='protected readiness was not verified'):
+        guide.wait_for_installation()
+
+
 def test_handoff_interrupt_does_not_confirm_completion(guide, monkeypatch, capsys):
-    monkeypatch.setattr(guide, 'verify_installation', Mock(side_effect=ValueError('pending')))
+    attempt = fake_attempt(guide, monkeypatch, [None])
     monkeypatch.setattr(guide.time, 'sleep', Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         guide.wait_for_installation()
+    attempt.__exit__.assert_called_once()
     assert 'service verified' not in capsys.readouterr().out
     guide.run.assert_not_called()
 
 
 def test_handoff_timeout_does_not_claim_success(guide, monkeypatch):
-    monkeypatch.setattr(guide.time, 'monotonic', Mock(side_effect=[0, 0, 1801]))
+    fake_attempt(guide, monkeypatch, [])
+    monkeypatch.setattr(guide.time, 'monotonic', Mock(side_effect=[0, 0, 0, 1801]))
     with pytest.raises(ValueError, match='not verified'):
         guide.wait_for_installation()
     guide.run.assert_not_called()
+
+
+def test_handoff_launch_is_bounded(guide, monkeypatch):
+    fake_attempt(guide, monkeypatch, [None], started=False)
+    monkeypatch.setattr(guide.time, 'monotonic', Mock(side_effect=[0, 0, 0, 61, 61]))
+    with pytest.raises(ValueError, match='did not start within 60 seconds'):
+        guide.wait_for_installation()
 
 
 @pytest.mark.parametrize('fault', ['none', 'identity', 'socket', 'service', 'desktop'])
@@ -882,6 +922,10 @@ def test_interrupted_setup_has_normal_message_and_interrupt_status(guide, monkey
         -2 if failure == 'child_signal' else 130, 'synthetic-child')
     monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'human'])
     monkeypatch.setattr(guide, 'human', Mock(side_effect=error))
+    guide.ROOT.mkdir()
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
+    guide.run.side_effect = None
+    guide.run.return_value = SimpleNamespace(stdout='drwx------ user staff agent-data\n')
     assert guide.main() == 130
     output = capsys.readouterr().err
     assert 'Setup flow interrupted' in output
@@ -1046,7 +1090,7 @@ def test_managed_socket_enters_normal_setup_handoff_only_after_consent(guide, ma
     connector.connect.assert_not_called()
     guide.protected_record.assert_called_once_with(allow_pending=True)
     if consent == 'y':
-        guide.run.assert_called_with('/usr/bin/open', '-a', 'Terminal', guide.ROOT / 'scripts/custody-setup.command')
+        assert guide.run.call_args.args[:4] == ('/usr/bin/git', '-C', guide.ROOT, 'rev-parse')
         guide.wait_for_installation.assert_called_once_with('reviewed-revision')
     else:
         guide.run.assert_not_called()
@@ -1401,7 +1445,11 @@ def test_fresh_local_build_stages_exact_archive_only_after_install_approval(guid
     monkeypatch.setattr(guide, 'launch_human_approval', launch)
     monkeypatch.setattr(guide, 'resume_agent', Mock())
     guide.run.side_effect = None
-    guide.human()
+    if approve:
+        guide.human()
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            guide.human()
     assert build.call_args.kwargs == {'install_tools': True, 'local_source': True}
     if approve:
         digest = hashlib.sha256(b'local reviewed archive').hexdigest()
@@ -1464,3 +1512,124 @@ def test_local_update_wait_accepts_reviewed_candidate_or_retained_version(guide,
     monkeypatch.setattr('builtins.input', lambda _: 'y')
     assert guide.offer() == 20
     guide.wait_for_installation.assert_called_once_with((guide.LOCAL_SOURCE_REVISION, 'a'*64))
+
+
+@pytest.mark.parametrize('result', ['success', 'failed', 'cancelled'])
+def test_attempt_socket_delivers_public_terminal_outcome(guide, monkeypatch, result):
+    guide.run.side_effect = None  # Do not open Terminal.
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
+    with guide.SetupAttempt() as attempt:
+        address = attempt.directory / 'outcome'
+        assert len(os.fsencode(address)) < 104
+        assert attempt.directory.stat().st_mode & 0o777 == 0o700
+        assert address.stat().st_mode & 0o777 == 0o600
+        launcher = (attempt.directory / 'Setup.command').read_text()
+        assert str(guide.ROOT / 'scripts/custody-setup.command') in launcher
+        try:
+            with guide.human_attempt(address, attempt.token):
+                assert attempt.outcome() is None
+                assert attempt.started
+                if result == 'failed':
+                    raise ValueError('synthetic failure')
+                if result == 'cancelled':
+                    raise KeyboardInterrupt
+        except (ValueError, KeyboardInterrupt):
+            pass
+        assert attempt.outcome() == result
+    assert not address.parent.exists()
+
+
+@pytest.mark.parametrize('fault', ['closed', 'wrong_token', 'wrong_root', 'malformed', 'oversized', 'success_before_start'])
+def test_attempt_rejects_closed_stale_or_invalid_channel(guide, fault):
+    guide.run.side_effect = None
+    with guide.SetupAttempt() as attempt:
+        client = guide.socket.socket(guide.socket.AF_UNIX, guide.socket.SOCK_STREAM)
+        try:
+            client.connect(str(attempt.directory / 'outcome'))
+            message = {'token': attempt.token, 'root': str(guide.ROOT), 'status': 'started'}
+            if fault == 'closed':
+                client.close()
+            else:
+                if fault == 'wrong_token':
+                    message['token'] = 'old-attempt'
+                elif fault == 'wrong_root':
+                    message['root'] = '/other-checkout'
+                elif fault == 'success_before_start':
+                    message['status'] = 'success'
+                payload = json.dumps(message).encode() + b'\n'
+                if fault == 'malformed':
+                    payload = b'not-json\n'
+                elif fault == 'oversized':
+                    payload = b'x' * 2049
+                client.sendall(payload)
+            with pytest.raises(ValueError):
+                attempt.outcome()
+        finally:
+            client.close()
+
+
+def test_parent_disconnect_does_not_cancel_child_or_mask_success(guide, monkeypatch):
+    guide.run.side_effect = None
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
+    completed = []
+    attempt = guide.SetupAttempt().__enter__()
+    with guide.human_attempt(attempt.directory / 'outcome', attempt.token):
+        attempt.outcome()
+        attempt.__exit__(None, None, None)
+        completed.append(True)
+    assert completed == [True]
+
+
+def test_missing_parent_channel_preserves_independent_child(guide, tmp_path):
+    completed = []
+    with guide.human_attempt(tmp_path / 'missing/outcome', 'token'):
+        completed.append(True)
+    assert completed == [True]
+
+
+@pytest.mark.parametrize('port', [9082, 9083, 9097])
+def test_ready_summary_uses_successfully_started_workspace_port(guide, monkeypatch, tmp_path, capsys, port):
+    from contextlib import nullcontext
+    workspace = tmp_path / 'workspace'
+    config = workspace / 'server/src/config/local-config.json'
+    config.parent.mkdir(parents=True)
+    endpoint = f'http://127.0.0.1:{port}'
+    config.write_text(json.dumps({'LOCAL_AGENT_URL': endpoint, 'API_KEYS': 'must-not-display'}))
+    launcher = SimpleNamespace(prepare_installed=lambda *a, **kw: workspace, start=lambda *a, **kw: 0)
+    lifecycle = SimpleNamespace(coordinate=lambda *a: nullcontext())
+    monkeypatch.setattr(guide, 'protected_record', lambda: {})
+    monkeypatch.setattr(guide, 'module', lambda name, path: lifecycle if name == 'agent_lifecycle' else launcher)
+    guide.resume()
+    output = capsys.readouterr().out
+    assert 'Local agent: ' + endpoint in output
+    assert 'must-not-display' not in output
+
+
+def test_concurrent_human_setup_guard_blocks_second_installer(guide, monkeypatch):
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: True)
+    guide.ROOT.mkdir()
+    monkeypatch.setattr(guide, 'owned', lambda *a, **kw: None)
+    with guide.human_setup_lock():
+        with pytest.raises(ValueError, match='Another administrator'):
+            with guide.human_setup_lock():
+                pytest.fail('second installer started')
+    with guide.human_setup_lock():
+        pass  # Retry reuses the persistent owned guard inode.
+
+
+def test_success_waits_briefly_for_protected_app_to_start(guide, monkeypatch):
+    fake_attempt(guide, monkeypatch, ['success', 'success'])
+    verify = Mock(side_effect=[ValueError('starting'), None])
+    monkeypatch.setattr(guide, 'verify_installation', verify)
+    monkeypatch.setattr(guide.time, 'sleep', Mock())
+    guide.wait_for_installation('revision')
+    assert verify.call_count == 2
+
+
+def test_noninteractive_human_guard_refuses_before_creating_state(guide, monkeypatch):
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: False)
+    with pytest.raises(ValueError, match='independent human'):
+        with guide.human_setup_lock():
+            pytest.fail('noninteractive human setup started')
+    assert not guide.ROOT.exists()

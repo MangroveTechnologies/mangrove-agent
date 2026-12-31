@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 
 BUNDLE = Path('scripts/desktop/Mangrove Wallet.app')
@@ -68,6 +69,43 @@ def download_tool(url, expected, destination):
         raise ValueError('Build tool download failed SHA-256 verification; nothing was installed')
 
 
+NORMAL_TOOL_TIMEOUT = 30
+FIRST_START_TIMEOUT = 180
+PENDING_VALIDATION = '.pending-validation'
+
+
+class ToolCheckTimeout(ValueError):
+    """A slow tool is not evidence of a missing or corrupt installation."""
+
+
+def probe_tool(command, env, *, first_start=False):
+    timeout = FIRST_START_TIMEOUT if first_start else NORMAL_TOOL_TIMEOUT
+    stopped = threading.Event()
+
+    def progress():
+        while not stopped.wait(15):
+            print(f'Still checking {Path(command).name}; allowing up to {timeout} seconds.', flush=True)
+
+    thread = threading.Thread(target=progress, daemon=True)
+    thread.start()
+    try:
+        subprocess.run([str(command), '--version'], env=env, check=True,
+                       capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolCheckTimeout(f'{Path(command).name} version check timed out after {timeout} seconds. '
+                               'Installed files were preserved. Run setup again to retry validation; '
+                               'a timeout does not authorize reinstalling tools.') from None
+    finally:
+        stopped.set()
+        thread.join()
+
+
+def validate_tools(prefix, commands, *, first_start=False, env=None):
+    env = env or {'HOME': str(Path.home()), 'PATH': str(prefix / 'bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'}
+    for command in commands:
+        probe_tool(prefix / 'bin' / command, env, first_start=first_start)
+
+
 def install_tool(name, package, home):
     stem, url, expected = package
     destination = home / stem
@@ -97,11 +135,15 @@ def install_tool(name, package, home):
                            env={'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
                            check=True, timeout=600)
         prefix.chmod(0o700)
-        verify_env = {'HOME': str(Path.home()), 'PATH': str(prefix / 'bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'}
-        for command in (('node', 'npm') if name == 'Node/npm' else ('cargo', 'rustc')):
-            subprocess.run([str(prefix / 'bin' / command), '--version'], env=verify_env,
-                           check=True, capture_output=True, text=True, timeout=30)
-        # Publish only a complete installation; failed downloads/installers leave no target.
+        commands = ('node', 'npm') if name == 'Node/npm' else ('cargo', 'rustc')
+        try:
+            validate_tools(prefix, commands, first_start=True)
+        except ToolCheckTimeout:
+            # Extraction/installation completed; preserve it without claiming validation.
+            (prefix / PENDING_VALIDATION).touch(mode=0o600)
+            os.rename(prefix, destination)
+            raise
+        # Failed downloads/installers/nonzero checks never publish a target.
         os.rename(prefix, destination)
 
 
@@ -162,6 +204,15 @@ def build_environment(root, *, install=False):
             directory = home / stem
             if directory.exists() or directory.is_symlink():
                 checked_tool_directory(directory)
+                pending = directory / PENDING_VALIDATION
+                if pending.exists() or pending.is_symlink():
+                    info = pending.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size != 0):
+                        raise ValueError('Unsafe pending build tool validation marker')
+                    commands = ('node', 'npm') if name == 'Node/npm' else ('cargo', 'rustc')
+                    validate_tools(directory, commands, first_start=True)
+                    pending.unlink(missing_ok=True)
                 prepend(directory / 'bin')
 
     # Terminal.app does not necessarily inherit the launching shell's PATH.
@@ -193,8 +244,7 @@ def build_environment(root, *, install=False):
         if name in missing:
             continue
         try:
-            subprocess.run([locate(name), '--version'], env=env, check=True,
-                           capture_output=True, text=True, timeout=30)
+            probe_tool(locate(name), env)
         except (OSError, subprocess.SubprocessError):
             if install:
                 missing.append(name)
@@ -204,6 +254,9 @@ def build_environment(root, *, install=False):
     try:
         subprocess.run(['/usr/bin/xcrun', '--find', 'clang'], env=env, check=True,
                        capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ToolCheckTimeout('Apple Command Line Tools check timed out after 30 seconds. '
+                               'Run setup again to retry; existing tools were preserved.') from None
     except (OSError, subprocess.SubprocessError):
         if install:
             missing.append('Apple Command Line Tools')

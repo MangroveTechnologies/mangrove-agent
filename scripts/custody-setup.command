@@ -48,7 +48,7 @@ trap finish EXIT
 cd "$(dirname "$0")/.."
 for candidate in python3.13 python3.12 python3.11 python3; do
   if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
-    "$candidate" -I scripts/custody_bootstrap.py human
+    "$candidate" -I "$PWD/scripts/custody_bootstrap.py" human "$@"
     exit 0
   fi
 done

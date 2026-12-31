@@ -8,6 +8,7 @@ and spending-policy changes are deliberately absent.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -17,13 +18,15 @@ import pwd
 import secrets
 import shlex
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -264,7 +267,6 @@ def offer():
         # The human may explicitly keep the installed version during review.
         # Both outcomes still require all protected installation checks below.
         expected = (expected, installed_revision)
-    run('/usr/bin/open', '-a', 'Terminal', ROOT / 'scripts/custody-setup.command')
     print('Continue installation in the separate Terminal window. Completion will be detected automatically.')
     wait_for_installation(expected)
     return 20
@@ -310,24 +312,198 @@ def verify_installation(expected_revision=None):
         raise ValueError('The independent approval app has not started yet.')
 
 
-def wait_for_installation(expected_revision=None):
-    print('Waiting for protected setup and the approval app. No further answer is needed here; Ctrl-C stops waiting.')
-    deadline = time.monotonic() + 1800
-    next_notice = time.monotonic() + 30
-    while time.monotonic() < deadline:
+class SetupAttempt:
+    """Public completion only; never installation authority or terminal capture."""
+
+    def __enter__(self):
+        # Darwin AF_UNIX paths are limited to 104 bytes; its default TMPDIR can
+        # already consume most of that. mkdtemp creates a private owned directory.
+        self.temporary = tempfile.TemporaryDirectory(prefix='mg-setup-', dir='/tmp')
+        self.directory = Path(self.temporary.name)
+        self.token = secrets.token_hex(32)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.connection = None
+        self.buffer = b''
+        self.started = False
+        self.status = None
         try:
-            verify_installation(expected_revision)
-        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            address = self.directory / 'outcome'
+            self.listener.bind(str(address))
+            address.chmod(0o600)
+            self.listener.listen(1)
+            self.listener.setblocking(False)
+            launcher = self.directory / 'Setup.command'
+            launcher.write_text('#!/bin/bash\nexec ' + shlex.join([
+                '/bin/bash', str(ROOT / 'scripts/custody-setup.command'),
+                '--attempt', str(address), '--attempt-token', self.token]) + '\n')
+            launcher.chmod(0o700)
+            run('/usr/bin/open', '-a', 'Terminal', launcher, timeout=15)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        if self.connection is not None:
+            self.connection.close()
+        self.listener.close()
+        self.temporary.cleanup()
+
+    def outcome(self):
+        if self.status:
+            return self.status
+        if self.connection is None:
+            try:
+                self.connection, _ = self.listener.accept()
+            except BlockingIOError:
+                return None
+            if sys.platform == 'darwin':
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                uid_value, gid_value = ctypes.c_uint(), ctypes.c_uint()
+                if libc.getpeereid(self.connection.fileno(), ctypes.byref(uid_value), ctypes.byref(gid_value)):
+                    raise ValueError('Cannot verify the setup completion peer')
+                uid = uid_value.value
+            elif sys.platform.startswith('linux'):
+                import struct
+                _, uid, _ = struct.unpack('3i', self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            else:
+                raise ValueError('Cannot verify the setup completion peer')
+            if uid != os.getuid():
+                raise ValueError('Unexpected setup completion peer')
+            self.connection.setblocking(False)
+        try:
+            data = self.connection.recv(2049)
+        except BlockingIOError:
+            return None
+        if not data:
+            raise ValueError('The administrator setup window closed before completion. Run scripts/setup.sh again.')
+        self.buffer += data
+        if len(self.buffer) > 2048:
+            raise ValueError('Invalid setup completion message')
+        while b'\n' in self.buffer:
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            try:
+                message = json.loads(line)
+            except (ValueError, UnicodeError):
+                raise ValueError('Invalid setup completion message') from None
+            if (not isinstance(message, dict) or message.get('token') != self.token
+                    or message.get('root') != str(ROOT)):
+                raise ValueError('Setup completion belongs to a different attempt')
+            status = message.get('status')
+            if not self.started and status == 'started':
+                self.started = True
+            elif self.started and self.status is None and status in {'success', 'failed', 'cancelled'}:
+                self.status = status
+            else:
+                raise ValueError('Invalid setup completion sequence')
+        if self.status and self.buffer:
+            raise ValueError('Invalid trailing setup completion data')
+        return self.status
+
+
+def wait_for_installation(expected_revision=None):
+    print('Waiting for protected setup and the approval app. Ctrl-C stops waiting only; the administrator window stays independent.')
+    with SetupAttempt() as attempt:
+        deadline = time.monotonic() + 1800
+        launch_deadline = time.monotonic() + 60
+        next_notice = time.monotonic() + 30
+        ready_deadline = None
+        while time.monotonic() < deadline:
+            status = attempt.outcome()
+            if status in {'failed', 'cancelled'}:
+                raise ValueError(f'Administrator setup {status}. Review that window, then run scripts/setup.sh again.')
+            if not attempt.started and time.monotonic() >= launch_deadline:
+                raise ValueError('The administrator setup window did not start within 60 seconds. Run scripts/setup.sh again.')
+            if status == 'success':
+                # A public success message cannot replace root-owned readiness.
+                if ready_deadline is None:
+                    ready_deadline = time.monotonic() + 30
+                try:
+                    verify_installation(expected_revision)
+                except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                    if time.monotonic() >= ready_deadline:
+                        raise ValueError('Administrator setup completed, but protected readiness was not verified '
+                                         'within 30 seconds. Check the administrator window and rerun setup.') from None
+                    time.sleep(0.2)
+                    continue
+                print('Protected installation and running custody service verified.')
+                print('Next: continue wallet setup in the independent approval window. The local agent URL is shown in the administrator Terminal.')
+                print('Wallet creation, backup and spending still need their separate approvals there.')
+                return
             if time.monotonic() >= next_notice:
-                print('Still waiting. Complete any prompt or review any error in the administrator window. No approval is assumed here.')
+                print('Still waiting. Complete any prompt in the administrator window. No approval is assumed here.')
                 next_notice = time.monotonic() + 30
-            time.sleep(2)
-            continue
-        print('Protected installation and running custody service verified.')
-        print('Next: continue wallet setup in the independent approval window. The restricted agent uses port 9083.')
-        print('Wallet creation, backup and spending still need their separate approvals there.')
-        return
+            time.sleep(0.2)
     raise ValueError('Setup completion was not verified within 30 minutes. Check the administrator window; no wallet action was authorized.')
+
+
+@contextmanager
+def human_attempt(address=None, token=None):
+    """Keep the child independent if the waiting parent exits or disconnects."""
+    channel = None
+
+    def report(status):
+        if channel is not None:
+            try:
+                channel.sendall((json.dumps({'token': token, 'root': str(ROOT), 'status': status}) + '\n').encode())
+            except OSError:
+                pass  # Completion reporting must never cancel or mask installation.
+
+    try:
+        if address:
+            address = Path(address)
+            try:
+                owned(address.parent, os.getuid(), private=True)
+                info = address.lstat()
+            except FileNotFoundError:
+                yield
+                return
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError('Unsafe setup completion channel')
+            channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            channel.settimeout(1)
+            try:
+                channel.connect(str(address))
+            except OSError:
+                channel.close()
+                channel = None
+        report('started')
+        try:
+            yield
+        except (KeyboardInterrupt, EOFError):
+            report('cancelled')
+            raise
+        except BaseException as error:
+            cancelled = isinstance(error, subprocess.CalledProcessError) and error.returncode in {-2, 130}
+            report('cancelled' if cancelled else 'failed')
+            raise
+        else:
+            report('success')
+    finally:
+        if channel is not None:
+            channel.close()
+
+
+@contextmanager
+def human_setup_lock():
+    require_human_terminal()
+    data = ROOT / 'agent-data'
+    data.mkdir(mode=0o700, exist_ok=True)
+    owned(data, os.getuid(), private=True)
+    fd = os.open(data / '.custody-human.guard', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size != 0):
+            raise ValueError('Unsafe administrator setup guard')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Another administrator setup window is active. Finish or cancel that window first.') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def clean_revision():
@@ -788,9 +964,13 @@ def review_network_update(record):
     return updated
 
 
-def human():
+def require_human_terminal():
     if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty():
         raise ValueError('Open guided setup in the independent human macOS Terminal, without sudo.')
+
+
+def human():
+    require_human_terminal()
     print('SET UP MANGROVE\n')
     print('Administrator approval - use your own Terminal.')
     if INSTALL.exists() or INSTALL.is_symlink():
@@ -837,7 +1017,7 @@ def human():
                 'Background behavior': 'Closing hides the wallet window; Quit stops desktop notifications. Previously approved synchronization continues in custody.',
             }
             if not approve_installation(details):
-                return
+                raise KeyboardInterrupt
             stage_and_provision(snapshot, expected, package, revision, public, receipt_key)
         record = protected_record()
     # Never launch a coding client through sudo or leave a cached sudo ticket in
@@ -1016,7 +1196,15 @@ def resume():
         code = launcher.start(workspace, python=PYTHON, quiet=True)
         if code:
             raise ValueError('Restricted agent startup failed. Resume setup after resolving the displayed error; existing state was preserved.')
-    print('Restricted agent ready.', flush=True)
+    config = json.loads((workspace / 'server/src/config/local-config.json').read_text())
+    from urllib.parse import urlsplit
+    endpoint = config.get('LOCAL_AGENT_URL', '')
+    parsed = urlsplit(endpoint)
+    if (parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or not parsed.port
+            or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+            or endpoint != f'http://127.0.0.1:{parsed.port}'):
+        raise ValueError('The started local agent URL is invalid')
+    print('Restricted agent ready. Local agent: ' + endpoint, flush=True)
 
 
 def claude_terminal():
@@ -1063,6 +1251,9 @@ def claude_session():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['offer', 'human', 'provision', 'upgrade', 'upgrade-runtime', 'resume', 'claude', 'claude-session'])
+    parser.add_argument('--managed-wait', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--attempt', type=Path)
+    parser.add_argument('--attempt-token')
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--snapshot-sha256')
@@ -1073,11 +1264,21 @@ def main():
     args = parser.parse_args()
     if args.protect_python_framework and args.action != 'provision':
         parser.error('--protect-python-framework is only valid with provision')
+    if args.managed_wait and args.action != 'offer':
+        parser.error('--managed-wait is only valid for the setup waiter')
+    if bool(args.attempt) != bool(args.attempt_token) or (args.attempt and args.action != 'human'):
+        parser.error('Completion channel is only valid for a human setup attempt')
+    if args.action in {'offer', 'human'}:
+        def interrupted(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGHUP, interrupted)
     try:
         if args.action == 'offer':
             return offer()
         if args.action == 'human':
-            human()
+            with human_attempt(args.attempt, args.attempt_token), human_setup_lock():
+                human()
         elif args.action == 'provision':
             provision(args.snapshot, args.revision, json.loads(args.routing), args.snapshot_sha256, args.approval_receipt_public_key,
                       protect_python_framework=args.protect_python_framework)
@@ -1090,10 +1291,10 @@ def main():
             claude_session()
         else:
             resume()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print('\nSetup flow interrupted. Installation completion has not been confirmed.', file=sys.stderr)
         return 130
-    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and error.returncode in {-2, 130}:
             print('\nSetup flow interrupted. Installation completion has not been confirmed.', file=sys.stderr)
             return 130

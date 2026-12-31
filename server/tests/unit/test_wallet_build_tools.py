@@ -278,3 +278,130 @@ def test_broken_existing_tools_are_detected_before_approval(tools, monkeypatch, 
     with pytest.raises(ValueError, match='human declined'):
         tools.build_environment(tmp_path, install=True)
     installer.assert_called_once_with(['cargo'])
+
+
+@pytest.mark.parametrize('group,commands', [('Node/npm', ('node', 'npm')), ('Rust', ('cargo', 'rustc'))])
+def test_simulated_40_second_first_start_publishes_once(tools, monkeypatch, group, commands):
+    home = tools.tools_home()
+    home.mkdir(mode=0o700)
+    package = tools.tool_packages()[group]
+    downloads = Mock(side_effect=lambda url, checksum, path: synthetic_archive(path, package[0]))
+    monkeypatch.setattr(tools, 'download_tool', downloads)
+    seen = []
+    def run(args, **kwargs):
+        if args[0] == '/bin/sh':
+            prefix = Path(next(arg.removeprefix('--prefix=') for arg in args if arg.startswith('--prefix=')))
+            (prefix / 'bin').mkdir(parents=True)
+            for command in commands:
+                (prefix / 'bin' / command).write_text('synthetic')
+            return SimpleNamespace(stdout='installed')
+        seen.append(Path(args[0]).name)
+        if kwargs['timeout'] < 40:
+            raise tools.subprocess.TimeoutExpired(args, kwargs['timeout'])
+        return SimpleNamespace(stdout='version')
+    tools.subprocess.run.side_effect = run
+    tools.install_tool(group, package, home)
+    assert seen == list(commands)
+    assert (home / package[0]).is_dir()
+    tools.subprocess.run.side_effect = None
+    monkeypatch.setattr(tools.shutil, 'which', lambda name, **kw: str(home / package[0] / 'bin' / name))
+    installer = Mock(side_effect=AssertionError('completed tool must be reused'))
+    monkeypatch.setattr(tools, 'install_missing_tools', installer)
+    tools.build_environment(home, install=True)
+    downloads.assert_called_once()
+    installer.assert_not_called()
+
+
+def test_timed_out_complete_candidate_is_revalidated_without_download(tools, monkeypatch):
+    home = tools.tools_home()
+    home.mkdir(mode=0o700)
+    package = tools.tool_packages()['Node/npm']
+    downloads = Mock(side_effect=lambda url, checksum, path: synthetic_archive(path, package[0]))
+    monkeypatch.setattr(tools, 'download_tool', downloads)
+    tools.subprocess.run.side_effect = tools.subprocess.TimeoutExpired('node', 180)
+    with pytest.raises(tools.ToolCheckTimeout, match='180 seconds'):
+        tools.install_tool('Node/npm', package, home)
+    target = home / package[0]
+    assert (target / 'bin/node').is_file()
+    assert (target / tools.PENDING_VALIDATION).stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(tools.shutil, 'which', lambda name, **kw: str(target / 'bin' / name))
+    installer = Mock(side_effect=AssertionError('never reinstall timed out tools'))
+    monkeypatch.setattr(tools, 'install_missing_tools', installer)
+    tools.subprocess.run.side_effect = None
+    tools.build_environment(home, install=True)
+    assert not (target / tools.PENDING_VALIDATION).exists()
+    assert [call.kwargs['timeout'] for call in tools.subprocess.run.call_args_list[:3]] == [180, 180, 180]
+    downloads.assert_called_once()
+    installer.assert_not_called()
+
+
+def test_slow_existing_tool_never_requests_reinstallation(tools, monkeypatch, tmp_path):
+    monkeypatch.setattr(tools.shutil, 'which', lambda name, **kw: '/tools/' + name)
+    tools.subprocess.run.side_effect = tools.subprocess.TimeoutExpired('node', 30)
+    installer = Mock()
+    monkeypatch.setattr(tools, 'install_missing_tools', installer)
+    with pytest.raises(tools.ToolCheckTimeout, match='30 seconds'):
+        tools.build_environment(tmp_path, install=True)
+    installer.assert_not_called()
+
+
+def test_pending_candidate_must_validate_before_build_environment_is_returned(tools, monkeypatch, tmp_path):
+    home = tools.tools_home()
+    home.mkdir(mode=0o700)
+    target = home / tools.tool_packages()['Rust'][0]
+    target.mkdir(mode=0o700)
+    pending = target / tools.PENDING_VALIDATION
+    pending.touch(mode=0o600)
+    tools.subprocess.run.side_effect = tools.subprocess.TimeoutExpired('cargo', 180)
+    with pytest.raises(tools.ToolCheckTimeout):
+        tools.build_environment(tmp_path, install=True)
+    assert pending.exists()
+    assert tools.subprocess.run.call_args.kwargs['timeout'] == 180
+
+
+@pytest.mark.parametrize('fault', ['symlink', 'writable', 'contents', 'hardlink'])
+def test_unsafe_pending_validation_marker_is_refused(tools, monkeypatch, tmp_path, fault):
+    home = tools.tools_home()
+    home.mkdir(mode=0o700)
+    target = home / tools.tool_packages()['Rust'][0]
+    target.mkdir(mode=0o700)
+    pending = target / tools.PENDING_VALIDATION
+    if fault == 'symlink':
+        pending.symlink_to(tmp_path / 'other')
+    else:
+        pending.touch(mode=0o600)
+        if fault == 'writable':
+            pending.chmod(0o666)
+        elif fault == 'contents':
+            pending.write_text('unexpected')
+        else:
+            (target / 'alias').hardlink_to(pending)
+    with pytest.raises(ValueError, match='Unsafe pending'):
+        tools.build_environment(tmp_path)
+    tools.subprocess.run.assert_not_called()
+
+
+def test_hung_probe_is_bounded_and_kills_only_owned_child(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import time
+    module = load_release()
+    module.NORMAL_TOOL_TIMEOUT = 1
+    command = tmp_path / 'hung-tool'
+    pidfile = tmp_path / 'child.pid'
+    command.write_text('#!' + sys.executable + '\nimport os,time\n'
+                       + 'open(' + repr(str(pidfile)) + ', "w").write(str(os.getpid()))\ntime.sleep(60)\n')
+    command.chmod(0o700)
+    unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    started = time.monotonic()
+    try:
+        with pytest.raises(module.ToolCheckTimeout):
+            module.probe_tool(command, os.environ.copy())
+        assert time.monotonic() - started < 3
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+        assert unrelated.poll() is None
+    finally:
+        unrelated.terminate()
+        unrelated.wait(timeout=3)
