@@ -221,8 +221,19 @@ versioned directories. Downloads use HTTPS and must match the hashes in source
 before extraction or execution. Rust uses its standalone installer, with no
 additional installer downloads or shell profile changes. Completed managed tools
 take precedence for this build only; existing installations are not overwritten.
-An exclusive installation lock prevents concurrent installs. Failed attempts
-remove temporary files and leave existing completed tools available for rerun.
+An exclusive installation lock prevents concurrent installs. Newly installed
+Node/npm and Rust commands each get a bounded 180-second first-start version
+check; ordinary checks allow 30 seconds. Neutral progress appears every 15 seconds
+while a check is pending. A slow launch does not prove macOS scanning is responsible.
+
+Failed downloads, installers and nonzero version checks remove their temporary
+files. If a completed, checksum-verified installation reaches the version-check
+timeout, setup preserves its directory with a private `.pending-validation` marker.
+The next run rechecks all commands with the first-start grace before using that
+candidate; a timeout is never treated as validation. Completed tools are reused
+without another download or approval. Slow existing tools stop with retry guidance
+instead of requesting replacement installation. Rerun `scripts/setup.sh` from the
+same checkout; do not remove the tools to retry a slow check.
 
 Missing Apple Command Line Tools opens Apple's installer after that same approval
 and stops setup. Complete the system dialog, then rerun `scripts/setup.sh`; setup

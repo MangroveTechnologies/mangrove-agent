@@ -57,6 +57,15 @@ administrator Terminal. That flow creates or validates the restricted agent and
 custody identities, verifies the runtime/source, and starts the protected service.
 The coding agent must never receive administrator credentials or type approvals.
 
+The original window waits for this attempt's result. Failure, cancellation or a
+closed administrator window ends that wait and releases its setup lock promptly.
+Read the error in the administrator window, close it, then rerun the same command
+from the same checkout. Ctrl-C in the **original waiting window** leaves the
+independent administrator installation running; finish or cancel that window
+before starting another setup. Do not delete locks or reinstall tools to clear a
+slow version check: newly installed tools get up to 180 seconds, and completed
+candidates are preserved for validation on retry. See [setup recovery](custody.md#start-from-setupsh-on-macos).
+
 The restricted payment launcher owns client configuration and startup. The
 administrator-reviewed snapshot adapter keeps existing `~/MangroveAgent`
 installations and their manifest-based upgrades. A standalone invocation of
@@ -67,6 +76,8 @@ to convert a working installation into Git. Unrelated directories are refused.
 
 Fresh client installations choose a free loopback port from 9082 through 9102;
 reruns retain their existing port, network, credentials, payer and history.
+After successful startup, the administrator Terminal prints the actual configured
+local URL; it does not assume port 9083.
 The restricted agent starts before the independent human approval app opens.
 Continue in that app to:
 

@@ -122,23 +122,26 @@ def test_unrelated_or_reused_process_never_signaled(lock_case, monkeypatch, chan
     m.os.kill.assert_not_called()
 
 
-def test_real_synthetic_waiter_exits_and_unrelated_process_survives(tmp_path):
+@pytest.mark.parametrize('variant', ['absolute', 'relative', 'alias'])
+def test_real_synthetic_waiter_exits_and_unrelated_process_survives(tmp_path, variant):
     import shlex
     import subprocess
     import sys
     import time
-    root = tmp_path / 'synthetic'
+    root = tmp_path / "synthetic user's checkout"
     scripts = root / 'scripts'
     scripts.mkdir(parents=True)
     lock = root / 'agent-data/.setup.lock'
     lock.mkdir(parents=True)
     (scripts / 'custody_bootstrap.py').write_text('import time\ntime.sleep(60)\n')
     shell = scripts / 'setup.sh'
+    child_path = str(scripts / 'custody_bootstrap.py') if variant == 'absolute' else './scripts/custody_bootstrap.py'
+    shell_path = str(shell) if variant == 'absolute' else ('scripts/setup.sh' if variant == 'relative' else './scripts/../scripts/setup.sh')
     shell.write_text('set -e\nprintf "%s" "$$" > ' + shlex.quote(str(lock / 'pid'))
                      + '\ntrap ' + shlex.quote('rm -f ' + shlex.quote(str(lock / 'pid')) + '; rmdir ' + shlex.quote(str(lock)))
-                     + ' EXIT\n' + shlex.join([sys.executable, '-I', str(scripts / 'custody_bootstrap.py'), 'offer']) + '\nexit 0\n')
+                     + ' EXIT\n' + shlex.join([sys.executable, '-I', child_path, 'offer']) + '\nexit 0\n')
     unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-    previous = subprocess.Popen(['/bin/bash', str(shell)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    previous = subprocess.Popen(['/bin/bash', shell_path], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -187,4 +190,46 @@ def test_unsafe_guard_preserves_lock_and_never_signals(lock_case, monkeypatch, v
         m.recover(root)
     assert (lock / 'pid').read_text() == '12345'
     assert guard.exists()
+    m.os.kill.assert_not_called()
+
+
+@pytest.mark.parametrize('relative', ['scripts/setup.sh', './scripts/setup.sh', 'scripts/../scripts/setup.sh'])
+def test_relative_parent_uses_verified_process_cwd(lock_case, relative):
+    m, root, _ = lock_case
+    record = (1, os.getuid(), 'start', ('/bin/bash', relative), root)
+    assert m.matches(record, root / 'scripts/setup.sh', shell=True)
+    assert not m.matches((*record[:4], root / 'other'), root / 'scripts/setup.sh', shell=True)
+
+
+def test_relative_human_blocks_recovery_even_with_attempt_arguments(lock_case, monkeypatch):
+    m, root, _ = lock_case
+    records = active(m, root, monkeypatch, human=True)
+    records[34567] = (1, os.getuid(), 'start', ('python3', '-I', './scripts/custody_bootstrap.py', 'human',
+                                            '--attempt', '/tmp/outcome', '--attempt-token', 'token'), root)
+    with pytest.raises(m.LockBusy, match='administrator Terminal'):
+        m.recover(root)
+    m.os.kill.assert_not_called()
+
+
+def test_unverifiable_relative_process_fails_closed(lock_case):
+    m, root, _ = lock_case
+    with pytest.raises(m.LockBusy, match='relative setup path'):
+        m.matches((1, os.getuid(), 'start', ('bash', 'scripts/setup.sh')), root / 'scripts/setup.sh', shell=True)
+
+
+def test_absolute_aliases_with_spaces_and_apostrophes_match(lock_case):
+    m, root, _ = lock_case
+    root = root / "user's checkout"
+    script = root / 'scripts/setup.sh'
+    record = (1, os.getuid(), 'start', ('/bin/bash', str(root / 'scripts/../scripts/setup.sh')))
+    assert m.matches(record, script, shell=True)
+
+
+def test_current_attempt_waiter_is_not_killed_during_terminal_launch(lock_case, monkeypatch):
+    m, root, _ = lock_case
+    records = active(m, root, monkeypatch)
+    child = records[23456]
+    records[23456] = (*child[:3], (*child[3], '--managed-wait'))
+    with pytest.raises(m.LockBusy, match='still working'):
+        m.recover(root)
     m.os.kill.assert_not_called()

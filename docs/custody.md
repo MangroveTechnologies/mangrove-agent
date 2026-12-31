@@ -274,12 +274,23 @@ administrator installation and migration requirements below still apply.
 Run `./scripts/setup.sh` interactively and select wallet/x402 access. When the
 default custody installation is missing, setup offers to open its guided
 installer in a separate macOS Terminal window. The original setup stays open
-with automatic read-only verification every two seconds; no completion answer
-is required. It checks the requested installed revision, custody service and
-running approval app before finishing. Ctrl-C stops waiting without cancelling
-the independent installation, and an unverified wait times out after 30 minutes.
+until that specific administrator attempt reports completion; no completion answer
+is required. A previous ready installation cannot complete a new attempt. After
+success, read-only checks verify the requested installed revision, custody service
+and running approval app (with up to 30 seconds for startup). A failed, cancelled
+or closed administrator window promptly ends the parent wait and releases its owned
+setup lock, even while the error window is waiting for Return. If Terminal never
+starts the helper, the parent stops after 60 seconds. The full wait is bounded at
+30 minutes.
+
+Ctrl-C in the original window stops waiting **only**; the independent administrator
+installation continues. Finish or cancel that administrator window before retrying
+`./scripts/setup.sh` from the same checkout. A live independent installer blocks a
+second attempt, even if its original parent has exited. Do not delete lock files
+or stop unrelated processes. The administrator Terminal displays the configured
+local agent URL only after restricted startup succeeds; reruns retain its port.
 A rerun automatically removes a verified dead setup owner's lock. It can also
-stop an orphaned, unprivileged setup waiter when the exact checkout, user,
+stop a legacy orphaned, unprivileged setup waiter when the exact checkout, user,
 process start time and helper command match and no administrator setup window
 is running. It never signals an agent server, Claude, custody service, another
 checkout, or an active installation. Unverifiable or actively working sessions
