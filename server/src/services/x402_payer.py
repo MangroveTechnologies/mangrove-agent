@@ -370,7 +370,8 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
         400 <= status <= 599 if raw.isError else 200 <= status <= 299
     )
     status = status if valid_status else (502 if raw.isError else 200)
-    reason, correlation = _safe_uncertain_metadata(structured)
+    diagnostics = _safe_uncertain_metadata(structured, readable=raw.structuredContent is None or isinstance(raw.structuredContent, dict))
+    diagnostics["upstream_status"] = status
     receipt = metadata.get(MCP_PAYMENT_RESPONSE_META_KEY)
     settlement = None
     if reservations and not _batch_receipt(receipt) and valid_settlement(receipt, payer=payer, network=get_network()):
@@ -398,15 +399,13 @@ def mcp_payment_result(raw, *, payer: str, reservations: list[str], resource: st
     try:
         _reconcile_budget(SimpleNamespace(reservations=reservations), result, settlement=settlement, url=resource)
     except X402PaymentUncertain as error:
-        error.upstream_status = status
-        error.upstream_error = reason
-        if correlation is not None:
-            error.correlation_id = correlation
+        for key, value in diagnostics.items():
+            if key != "correlation_id" or value is not None:
+                setattr(error, key, value)
         raise
     recovery = metadata.get("mangrove/payment")
     if isinstance(recovery, dict) and recovery.get("state") == "pending":
-        error = X402PaymentUncertain(reservation_ids=reservations, upstream_status=status,
-                                     upstream_error=reason, correlation_id=correlation)
+        error = X402PaymentUncertain(reservation_ids=reservations, **diagnostics)
         error.payment_state = "settled" if settlement else "unresolved"
         raise error
     return result
@@ -738,9 +737,12 @@ async def pay(
             result.payment_scheme, result.payment_state = 'batch-settlement', 'pending'
             return result
 
-    _reconcile_budget(signer, result, settlement=settlement, url=safe_url)
+    try:
+        _reconcile_budget(signer, result, settlement=settlement, url=safe_url)
+    except X402PaymentUncertain:
+        raise unconfirmed_response_error(response, signer.reservations) from None
     if response.headers.get("X-Payment-Operation-State") == "pending":
-        error = X402PaymentUncertain(reservation_ids=signer.reservations)
+        error = unconfirmed_response_error(response, signer.reservations)
         error.payment_state = "settled" if settlement else "unresolved"
         raise error
 
@@ -1036,23 +1038,19 @@ def decode_settlement(response: httpx.Response, *, payer: str | None = None,
     return {key: decoded[key] for key in ("success", "transaction", "payer", "network")}
 
 
-def _safe_uncertain_metadata(body: dict, correlation_id: str | None = None) -> tuple[str | None, str | None]:
+def _safe_uncertain_metadata(body: dict, correlation_id: str | None = None, *, readable=True) -> dict:
     """Share the REST/MCP allowlist; never expose arbitrary payment response text."""
-    reason = body.get("error")
-    if not isinstance(reason, str) or reason not in {"payment_settlement_unconfirmed", "payment_verification_failed",
-                      "payment_temporarily_unavailable", "payment_identity_unavailable"}:
-        reason = None
-    correlation = correlation_id or body.get("correlation_id")
-    try:
-        correlation = str(uuid.UUID(correlation)) if isinstance(correlation, str) else None
-    except ValueError:
-        correlation = None
-    return reason, correlation
+    from src.shared.errors import payment_diagnostics
+    return payment_diagnostics(upstream_error=body.get("error"), upstream_reason=body.get("reason"),
+        upstream_error_status=None if readable else "unreadable",
+        upstream_reason_status=None if readable else "unreadable",
+        correlation_id=correlation_id or body.get("correlation_id"))
 
 
 def unconfirmed_response_error(response: httpx.Response, reservations) -> X402PaymentUncertain:
     """Retain only allowlisted error metadata from a discarded uncertain response."""
     body = {}
+    readable = False
     try:
         raw = bytearray()
         if response.is_stream_consumed:
@@ -1066,6 +1064,7 @@ def unconfirmed_response_error(response: httpx.Response, reservations) -> X402Pa
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 body = parsed
+                readable = True
     except (ValueError, httpx.HTTPError, httpx.StreamError, RecursionError) as error:
         # Best effort by design: this response is already being discarded as
         # uncertain, and an unparseable body must not mask that outcome. Only
@@ -1074,9 +1073,9 @@ def unconfirmed_response_error(response: httpx.Response, reservations) -> X402Pa
         # through with an empty `body` yields no reason and no correlation id,
         # which is the correct "we could not tell" answer.
         _log.debug("x402.payment.unconfirmed_body_undecodable", error_type=type(error).__name__)
-    reason, correlation = _safe_uncertain_metadata(body, response.headers.get("X-Correlation-Id"))
-    return X402PaymentUncertain(reservation_ids=reservations, upstream_status=response.status_code,
-                                upstream_error=reason, correlation_id=correlation)
+    diagnostics = _safe_uncertain_metadata(body, response.headers.get("X-Correlation-Id"), readable=readable)
+    diagnostics["upstream_status"] = response.status_code
+    return X402PaymentUncertain(reservation_ids=reservations, **diagnostics)
 
 
 def _decode_body(response: httpx.Response) -> Any:

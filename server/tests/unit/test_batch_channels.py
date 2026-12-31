@@ -640,7 +640,7 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
                 @payment_operations.tracked_payment
                 async def request(resource, name='get_market_data', arguments=None, session=None, operation_id=None):
                     pytest.fail('Recovery must not create a new signature')
-            for code, body, count in [(503, {}, 0), (401, {}, 0), (404, {}, 0),
+            for code, body, count in [(503, {'error': 'batch_admission_paused', 'reason': 'SYNTHETIC_SECRET'}, 0), (401, {}, 0), (404, {}, 0),
                                       (200, {'state': 'pending'}, 0),
                                       (404, {'state': 'not_found'}, 1)]:
                 monkeypatch.setattr(batch_payment_service, 'request', lambda *a, **k: (code, body))
@@ -648,6 +648,17 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
                 result = asyncio.run(request(url, operation_id=operation['id'], **kwargs))
                 assert result.payment_state == 'pending'
                 assert len(posts) == count
+                if code == 503:
+                    sqlite.reset_connection()
+                    diagnostic = next(row for row in payment_operations.pending_status() if row['id'] == operation['id'])
+                    assert diagnostic['diagnostics']['upstream_status'] == 503
+                    assert diagnostic['diagnostics']['upstream_error'] == 'batch_admission_paused'
+                    assert diagnostic['diagnostics']['upstream_reason_status'] == 'redacted'
+                    assert diagnostic['channel_id'] == key
+                    assert diagnostic['channel_blocked'] is True
+                    assert diagnostic['charged_micro_usd'] == 0
+                    assert diagnostic['uncertain_reserved_micro_usd'] == 1000
+                    assert 'SYNTHETIC_SECRET' not in str(diagnostic)
                 with spend_service._budget_transaction() as conn:
                     assert conn.execute('SELECT pending_operation FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()[0] == operation['id']
                     assert conn.execute('SELECT payment_headers FROM x402_operations WHERE id=?', (operation['id'],)).fetchone()[0] == original_headers
@@ -680,6 +691,29 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
             assert payment['state'] == 'authorized'  # exposure retained, not falsely called on-chain settled
         assert storage.get(key).charged_cumulative_amount == ('0' if failure == 'zero_charge' else '1000')
         assert x402_payer.settlement_payment_state(accepted) == ('not_charged' if failure == 'zero_charge' else 'charged')
+        status = spend_service.get_status()
+        assert status['batch']['charged_usd'] == (0 if failure == 'zero_charge' else .001)
+        assert status['reserved_usd'] == status['batch']['signed_exposure_usd'] == .001
+        assert status['uncertain_reserved_usd'] == 0
+        pending = next(row for row in payment_operations.pending_status() if row['id'] == operation['id'])
+        assert pending['charged_micro_usd'] == (0 if failure == 'zero_charge' else 1000)
+        assert pending['uncertain_reserved_micro_usd'] == 0
+        if failure in {'none', 'zero_charge'}:
+            from concurrent.futures import ThreadPoolExecutor
+            response = {'content': [{'type': 'text', 'text': 'saved result'}]}
+            monkeypatch.setattr(batch_payment_service, 'request', lambda *a, **k: (
+                200, {'state': 'complete', 'receipt': receipt, 'response': response}))
+            batch_payer.recover_channel_operation(key, operation_id=operation['id'])
+            signing_count = len(calls)
+            sqlite.reset_connection()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                recovered = list(pool.map(lambda _: payment_operations.begin('synthetic-request', operation['id']), range(8)))
+            assert all(row['id'] == operation['id'] and not fresh for row, fresh in recovered)
+            assert len(calls) == signing_count
+            status = spend_service.get_status()
+            assert status['payment_count'] == 1
+            assert status['batch']['charged_usd'] == (0 if failure == 'zero_charge' else .001)
+            assert status['uncertain_reserved_usd'] == 0
         if failure in {'replay', 'mcp_replay'}:
             response = {'content': [{'type': 'text', 'text': 'saved BTC result'}]} if failure == 'mcp_replay' else {
                 'status': 200, 'content_type': 'application/json', 'body': base64.b64encode(b'{}').decode()}
@@ -689,10 +723,36 @@ def test_real_sdk_voucher_and_receipt_do_not_require_a_per_call_transaction(stor
             assert not fresh and recovered['response'] is not None
             assert recovered['id'] == operation['id']
             assert len(posts) == 1  # Completion polling never re-executes the tool.
+            from concurrent.futures import ThreadPoolExecutor
+            sqlite.reset_connection()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                recovered = list(pool.map(lambda _: payment_operations.begin(digest, operation['id']), range(8)))
+            assert all(row['id'] == operation['id'] and not fresh for row, fresh in recovered)
+            assert len(posts) == 1
+            assert len(calls) == signing_calls_before_replay
+            assert spend_service.get_status()['batch']['charged_usd'] == .001
         receipt['extra']['chargedAmount'] = '1001'
         assert batch_payer.accept_receipt(receipt, reservation_ids=parent.reservations) is None
         receipt['extra']['chargedAmount'] = '1000'
         assert batch_payer.accept_receipt(receipt, operation_id='other-operation') is None
+        if failure == 'zero_charge':
+            # A new independent request can reserve existing channel authority
+            # while adding zero incremental signing exposure.
+            next_operation, _ = payment_operations.begin('independent-after-zero-charge')
+            next_token = payment_operations.current_operation.set(next_operation['id'])
+            try:
+                next_signer = x402_payer.CustodialSigner(account.address, resource='https://mangrove.example/mcp')
+                next_client = x402_payer.build_sync_payment_client(account.address, signer=next_signer)
+                next_client.create_payment_payload(challenge)
+            finally:
+                payment_operations.current_operation.reset(next_token)
+            status = spend_service.get_status()
+            assert status['batch']['signed_exposure_usd'] == status['reserved_usd'] == .001
+            assert status['batch']['charged_usd'] == 0
+            assert status['uncertain_reserved_usd'] == .001
+            next_pending = next(row for row in payment_operations.pending_status() if row['id'] == next_operation['id'])
+            assert next_pending['pending_micro_usd'] == 0
+            assert next_pending['uncertain_reserved_micro_usd'] == 1000
         if old_row is not None:
             with spend_service._budget_transaction() as conn:
                 assert dict(conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (old_key,)).fetchone()) == old_row
@@ -1037,3 +1097,85 @@ def test_native_cancellation_between_read_and_insert_fences_late_worker(storage,
     with spend_service._budget_transaction() as conn:
         assert conn.execute('SELECT 1 FROM x402_batch_refunds WHERE id=?', (identifier,)).fetchone() is None
         assert conn.execute('SELECT 1 FROM x402_native_refund_cancellations WHERE id=?', (identifier,)).fetchone()
+
+
+@pytest.mark.parametrize('path', ['recover', 'replay', 'retire'])
+@pytest.mark.parametrize('status', [200, 503])
+@pytest.mark.parametrize('failure', ['html', 'nonobject', 'oversized', 'deadline'])
+@pytest.mark.parametrize('prior_diagnostic', [False, True])
+def test_recovery_transport_unreadable_response_retains_status_and_holds(
+        storage, terms, monkeypatch, path, status, failure, prior_diagnostic):
+    import base64
+    import httpx
+    from types import SimpleNamespace
+    from src.services import batch_payer, batch_payment_service, wallet_manager
+    from src.shared.errors import X402PaymentUncertain
+
+    key = storage.reconcile(*terms)
+    operation, _ = payment_operations.begin('unreadable-recovery')
+    oid = operation['id']
+    storage.acquire(key, oid, '5000')
+    rid = spend_service.reserve(value=5000, wallet_address=terms[1]['payer'], operation_id=oid)
+    prepared = payment_operations.seal({'funding': False})
+    with spend_service._budget_transaction() as conn:
+        conn.execute('INSERT INTO x402_batch_authorizations(operation_id,channel_id,reservation_id,base_cumulative,'
+                     'requested_amount,signed_ceiling,prepared,state,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (oid, key, rid, '330000', '5000', '335000', prepared, 'pending', spend_service._now()))
+    proof = {'payload': {'type': 'voucher', 'voucher': {'channelId': key}}}
+    payment_operations.save_headers(oid, {'headers': {'PAYMENT-SIGNATURE': base64.b64encode(json.dumps(proof).encode()).decode()}})
+    if prior_diagnostic:
+        payment_operations.record_uncertainty(X402PaymentUncertain(operation_id=oid, upstream_status=500,
+            upstream_error='batch_admission_paused'))
+    with spend_service._budget_transaction() as conn:
+        original = dict(conn.execute('SELECT * FROM x402_operations WHERE id=?', (oid,)).fetchone())
+        channel = dict(conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone())
+
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if path == 'retire':
+            assert request.method == 'POST' and request.url.path.endswith('/operation-retire')
+            assert json.loads(request.content)['operation_id'] == oid
+        else:
+            assert request.method == 'GET' and request.url.path.endswith('/operation-status')
+            assert request.url.params['operation_id'] == oid
+        assert request.headers['X-Payment-Recovery-Token']
+        content = {'html': b'<html>SYNTHETIC_SECRET</html>', 'nonobject': b'["SYNTHETIC_SECRET"]',
+                   'oversized': b'x' * 1_048_577, 'deadline': b'{}'}[failure]
+        return httpx.Response(status, content=content)
+    original_client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
+    monkeypatch.setattr(batch_payment_service, '_endpoint', lambda name: 'https://payments.test/' + name)
+    monkeypatch.setattr(batch_payment_service, 'build_siwx_header', lambda _: 'synthetic-identity')
+    monkeypatch.setattr(wallet_manager, 'sign_batch_payment', lambda **kwargs: pytest.fail('Recovery signed again'))
+    for _ in range(2):
+        if failure == 'deadline':
+            times = iter([0, 16])
+            monkeypatch.setattr(batch_payment_service, 'time', SimpleNamespace(monotonic=lambda: next(times)))
+        with pytest.raises(ChannelUnavailable) as caught:
+            if path == 'recover':
+                batch_payer.recover_channel_operation(key, operation_id=oid)
+            elif path == 'retire':
+                batch_payer.retire_missing_channel_operation(key, oid, payment_operations.identity_headers(oid))
+            else:
+                batch_payer.funded_replay_ready(oid)
+        assert 'SYNTHETIC_SECRET' not in str(caught.value.to_dict())
+        sqlite.reset_connection()
+        row = payment_operations.pending_status()[0]
+        assert row['id'] == oid
+        assert row['diagnostics']['upstream_status'] == status
+        assert row['diagnostics']['upstream_error_status'] == 'unreadable'
+        assert row['diagnostics']['upstream_reason_status'] == 'unreadable'
+        assert row['diagnostics']['upstream_error'] is None
+        assert row['diagnostics']['upstream_reason'] is None
+        assert row['channel_blocked'] is True
+        assert row['charged_micro_usd'] == 0
+        assert row['uncertain_reserved_micro_usd'] == 5000
+        with spend_service._budget_transaction() as conn:
+            assert dict(conn.execute('SELECT * FROM x402_operations WHERE id=?', (oid,)).fetchone()) == original
+            assert dict(conn.execute('SELECT * FROM x402_batch_channels WHERE channel_id=?', (key,)).fetchone()) == channel
+            assert conn.execute('SELECT state FROM x402_payments WHERE id=?', (rid,)).fetchone()[0] == 'authorized'
+            assert conn.execute('SELECT count(*) FROM x402_batch_authorizations').fetchone()[0] == 1
+            assert conn.execute('SELECT count(*) FROM x402_batch_deposits').fetchone()[0] == 0
+            assert 'SYNTHETIC_SECRET' not in conn.execute('SELECT metadata FROM x402_operation_diagnostics').fetchone()[0]
+    assert len(calls) == 2

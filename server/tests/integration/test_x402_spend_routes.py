@@ -202,3 +202,26 @@ def test_mcp_spend_status_includes_the_same_authoritative_payer(client, payer_wa
     assert body['payments'] == []
     denied = asyncio.run(tool.fn(api_key='wrong-key'))
     assert payer_wallets[1] not in denied
+
+
+def test_spend_routes_expose_safe_original_operation_diagnostics(client):
+    from src.services import payment_operations, spend_service
+    from src.shared.errors import X402PaymentUncertain
+
+    operation, _ = payment_operations.begin('route-diagnostics')
+    spend_service.reserve(value=5000, wallet_address='synthetic-payer', operation_id=operation['id'])
+    payment_operations.record_uncertainty(X402PaymentUncertain(operation_id=operation['id'], upstream_status=503,
+        upstream_error='batch_admission_paused', upstream_reason='SYNTHETIC_SECRET'))
+    response = client.get('/api/v1/agent/x402/spend', headers=_AUTH)
+    assert response.status_code == 200
+    status = response.json()
+    pending = status['pending_operations'][0]
+    assert pending['id'] == operation['id']
+    assert pending['diagnostics']['upstream_error'] == 'batch_admission_paused'
+    assert pending['diagnostics']['upstream_reason_status'] == 'redacted'
+    assert pending['recovery_action'] == 'recover_original_operation'
+    assert status['uncertain_reserved_usd'] == .005
+    assert status['settled_usd'] == 0
+    assert 'SYNTHETIC_SECRET' not in response.text
+    ledger = client.get('/api/v1/agent/x402/spend/payments', headers=_AUTH).json()
+    assert ledger['payments'][0]['operation_id'] == operation['id']

@@ -336,6 +336,15 @@ def get_status() -> dict:
         "spent_usd": _to_usd(spent),
         "settled_usd": _to_usd(max(0, spent - reserved)),
         "reserved_usd": _to_usd(reserved),
+        # Completed batch vouchers retain signed exposure but are no longer
+        # unresolved tool reservations. Keep legacy reserved_usd unchanged.
+        "uncertain_reserved_usd": _to_usd(int(get_connection().execute(
+            "SELECT COALESCE(SUM(CASE WHEN a.state IN ('pending','review') THEN CAST(a.requested_amount AS INTEGER) "
+            "WHEN a.operation_id IS NULL THEN p.amount_micro_usd ELSE 0 END),0) FROM x402_payments p "
+            "LEFT JOIN x402_batch_authorizations a ON a.reservation_id=p.id "
+            "WHERE p.period_id=? AND p.state='authorized'",
+            (state['period_id'],),
+        ).fetchone()[0])),
         "batch": {"signed_exposure_usd": _to_usd(batch['signed_exposure']),
                   "charged_usd": _to_usd(batch['charged']), "pending_operations": batch['pending'],
                   "collection_status": "reported_separately_by_channel"},
@@ -408,7 +417,7 @@ def list_payments(*, limit: int = 50, period_id: int | None = None) -> list[dict
     """The payment ledger, newest first. The audit trail behind the total."""
     limit = max(1, min(int(limit), 500))
     sql = (
-        "SELECT id, period_id, state, amount_micro_usd, wallet_address, payee, "
+        "SELECT id, operation_id, period_id, state, amount_micro_usd, wallet_address, payee, "
         "network, resource, transaction_hash, valid_before, release_reason, "
         "authorization_nonce, asset, valid_after, "
         "created_at, updated_at "
@@ -423,6 +432,7 @@ def list_payments(*, limit: int = 50, period_id: int | None = None) -> list[dict
     return [
         {
             "id": r["id"],
+            "operation_id": r["operation_id"],
             "period_id": r["period_id"],
             "state": r["state"],
             "amount_usd": _to_usd(int(r["amount_micro_usd"])),

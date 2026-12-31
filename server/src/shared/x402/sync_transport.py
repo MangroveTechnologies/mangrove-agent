@@ -71,6 +71,13 @@ class X402SyncTransport(httpx.BaseTransport):
         self._transport = transport if transport is not None else httpx.HTTPTransport(trust_env=False)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            return self._handle_request(request)
+        except X402PaymentUncertain as error:
+            payment_operations.record_uncertainty(error)
+            raise
+
+    def _handle_request(self, request: httpx.Request) -> httpx.Response:
         if _origin(request.url) not in self._origins or request.url.userinfo:
             raise ValidationError("Refusing x402 request outside the configured origins or with URL credentials.")
         if any(name in request.headers for name in _FORBIDDEN_HEADERS):
@@ -217,6 +224,11 @@ class X402SyncTransport(httpx.BaseTransport):
             if settlement is None and paid_response.headers.get('X-Payment-Operation-State') == 'pending':
                 from src.services.batch_payer import pending_authorization
                 if pending_authorization(operation_id=operation['id']):
+                    if paid_response.status_code >= 400:
+                        paid_response.read()
+                        error = x402_payer.unconfirmed_response_error(paid_response, signer.reservations)
+                        error.operation_id = operation['id']
+                        payment_operations.record_uncertainty(error)
                     return paid_response  # Accepted background job; preserve pending payment recovery.
             spend_service.reconcile(
                 signer.reservations,
@@ -229,7 +241,8 @@ class X402SyncTransport(httpx.BaseTransport):
                 error.operation_id = operation["id"]
                 raise error
             if paid_response.headers.get("X-Payment-Operation-State") == "pending":
-                error = X402PaymentUncertain(operation_id=operation["id"], reservation_ids=signer.reservations)
+                error = x402_payer.unconfirmed_response_error(paid_response, signer.reservations)
+                error.operation_id = operation["id"]
                 error.payment_state = "settled" if settlement else "unresolved"
                 raise error
             paid_response.read()
