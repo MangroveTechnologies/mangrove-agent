@@ -107,19 +107,26 @@ def request(method, path, *, headers=None, params=None, json_body=None):
     with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
         with client.stream(method, url, headers={**identity, **(headers or {})},
                            **({'json': json_body} if json_body is not None else {})) as response:
-            data = bytearray()
-            deadline = time.monotonic() + 15
-            for chunk in response.iter_bytes():
-                data.extend(chunk)
-                if len(data) > 1_048_576 or time.monotonic() > deadline:
-                    raise ChannelUnavailable('Channel service response exceeded its size or time limit.')
             try:
-                body = json.loads(data)
-            except (ValueError, RecursionError):
-                raise ChannelUnavailable('Channel service returned invalid status.') from None
-            if not isinstance(body, dict):
-                raise ChannelUnavailable('Channel service returned invalid status.')
-            return response.status_code, body
+                data = bytearray()
+                deadline = time.monotonic() + 15
+                for chunk in response.iter_bytes():
+                    data.extend(chunk)
+                    if len(data) > 1_048_576 or time.monotonic() > deadline:
+                        raise ChannelUnavailable('Channel service response exceeded its size or time limit.')
+                try:
+                    body = json.loads(data)
+                except (ValueError, RecursionError):
+                    raise ChannelUnavailable('Channel service returned invalid status.') from None
+                if not isinstance(body, dict):
+                    raise ChannelUnavailable('Channel service returned invalid status.')
+                return response.status_code, body
+            except ChannelUnavailable as error:
+                # Preserve bounded observation only. Callers still receive the
+                # same failure, never a success/not-found fallback or raw body.
+                error.upstream_status = response.status_code
+                error.upstream_body_unreadable = True
+                raise
 
 
 def _identity():

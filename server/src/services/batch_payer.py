@@ -15,6 +15,7 @@ from x402.mechanisms.evm.batch_settlement.utils import compute_channel_id
 from src.custody.batch import validate
 from src.services import batch_payment_service, payment_operations, spend_service, wallet_manager
 from src.services.batch_channels import ChannelUnavailable, ClientChannelStorage, amount
+from src.shared.errors import X402PaymentUncertain
 
 
 def is_mangrove_resource(resource):
@@ -206,6 +207,18 @@ def restore_prepared_proof(operation_id):
     payment_operations.save_headers(operation_id, recovery)
 
 
+def _recovery_request(operation_id, method, path, **kwargs):
+    """Keep unreadable response evidence while preserving the original refusal."""
+    try:
+        return batch_payment_service.request(method, path, **kwargs)
+    except ChannelUnavailable as error:
+        if getattr(error, 'upstream_body_unreadable', False) is True:
+            payment_operations.record_uncertainty(X402PaymentUncertain(
+                operation_id=operation_id, upstream_status=getattr(error, 'upstream_status', None),
+                upstream_error_status='unreadable', upstream_reason_status='unreadable'))
+        raise
+
+
 def retire_missing_channel_operation(key, operation_id, identity):
     """Ask the server to fence an absent voucher, never release on a 404 alone.
 
@@ -236,7 +249,7 @@ def retire_missing_channel_operation(key, operation_id, identity):
     if (not isinstance(proof, dict) or proof.get('payload', {}).get('type') != 'voucher'
             or proof['payload'].get('voucher', {}).get('channelId', '').lower() != key):
         raise ChannelUnavailable('Original voucher proof is unavailable; its reservation was retained.')
-    return batch_payment_service.request('POST', 'operation-retire',
+    return _recovery_request(operation_id, 'POST', 'operation-retire',
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']},
         json_body={'operation_id': operation_id, 'payment': proof,
                    'base_cumulative_amount': int(row['base_cumulative'])})
@@ -254,11 +267,13 @@ def recover_channel_operation(key, operation_id=None):
         return
     oid = operation_id or row['pending_operation']
     identity = payment_operations.identity_headers(oid)
-    code, recovered = batch_payment_service.request('GET', 'operation-status', params={'operation_id': oid},
+    code, recovered = _recovery_request(oid, 'GET', 'operation-status', params={'operation_id': oid},
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
+    payment_operations.record_response_diagnostics(oid, code, recovered)
     if (code == 404 and recovered.get('state') == 'not_found' and operation_id is None
             and payment_operations.current_operation.get() != oid):
         code, recovered = retire_missing_channel_operation(key, oid, identity)
+        payment_operations.record_response_diagnostics(oid, code, recovered)
     if code != 200 or recovered.get('state') != 'complete':
         state = recovered.get('state')
         if code == 404 and state == 'not_found':
@@ -310,9 +325,10 @@ def funded_replay_ready(operation_id):
         return True
     funding = bool(payment_operations.unseal(row['prepared']).get('funding'))
     identity = payment_operations.identity_headers(operation_id)
-    code, result = batch_payment_service.request('GET', 'operation-status',
+    code, result = _recovery_request(operation_id, 'GET', 'operation-status',
         params={'operation_id': operation_id},
         headers={'X-Payment-Recovery-Token': identity['X-Payment-Recovery-Token']})
+    payment_operations.record_response_diagnostics(operation_id, code, result)
     return (funding and code == 200 and result.get('state') in {'funding_prepared', 'funded'}
             or code == 404 and result.get('state') == 'not_found')
 

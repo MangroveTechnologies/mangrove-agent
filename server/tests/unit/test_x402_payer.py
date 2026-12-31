@@ -1476,3 +1476,65 @@ async def test_mcp_identity_denial_before_signing_preserves_auth_error(wallet, s
         await x402_payer.pay_mcp(session, wallet_address=wallet, resource='http://localhost:9080/mcp/')
     assert caught.value.upstream_status == 401
     assert spend_service.list_payments() == before
+
+
+@pytest.mark.parametrize('body,expected', [
+    ({}, ('missing', None, 'missing', None)),
+    ({'error': 'batch_admission_paused'}, ('recognized', 'batch_admission_paused', 'missing', None)),
+    ({'error': 'payment_verification_failed', 'reason': 'insufficient_funds'},
+     ('recognized', 'payment_verification_failed', 'recognized', 'insufficient_funds')),
+    ({'error': 'new_provider_code', 'reason': 'unknown'}, ('redacted', None, 'recognized', 'unknown')),
+    ({'error': 'SYNTHETIC_SECRET', 'reason': {'secret': 'SYNTHETIC_SECRET'}},
+     ('redacted', None, 'redacted', None)),
+])
+def test_uncertain_diagnostic_presence_is_truthful_and_safe(body, expected):
+    from src.services.x402_payer import unconfirmed_response_error
+    error = unconfirmed_response_error(httpx.Response(503, json=body), ['reservation'])
+    result = error.to_dict()
+    assert (result['upstream_error_status'], result['upstream_error'],
+            result['upstream_reason_status'], result['upstream_reason']) == expected
+    assert 'SYNTHETIC_SECRET' not in str(result)
+    assert result['upstream_status'] == 503
+    assert result['retry_payment'] is False
+
+
+@pytest.mark.parametrize('content', [b'not-json', b'[]', b'x' * 16385], ids=['invalid-json', 'non-object', 'oversized'])
+def test_uncertain_diagnostic_unreadable_body_is_not_missing(content):
+    from src.services.x402_payer import unconfirmed_response_error
+    result = unconfirmed_response_error(httpx.Response(503, content=content), []).to_dict()
+    assert result['upstream_error_status'] == 'unreadable'
+    assert result['upstream_reason_status'] == 'unreadable'
+
+
+async def test_async_unknown_503_keeps_safe_diagnostics_and_original_reservation(wallet, sepolia_network, mock_http):
+    from src.services import payment_operations, spend_service, x402_payer
+    from src.shared.db import sqlite
+    mock_http.install(
+        httpx.Response(402, headers={"payment-required": _payment_required_header(amount='5000')}),
+        httpx.Response(503, json={'error': 'batch_admission_paused', 'reason': 'unknown'}),
+    )
+    with pytest.raises(X402PaymentUncertain) as caught:
+        await x402_payer.pay('http://localhost/resource', wallet_address=wallet)
+    error = caught.value.to_dict()
+    assert error['upstream_status'] == 503
+    assert error['upstream_reason'] == 'unknown'
+    sqlite.reset_connection()
+    row = payment_operations.pending_status()[0]
+    assert row['id'] == error['operation_id']
+    assert row['diagnostics']['upstream_error'] == 'batch_admission_paused'
+    assert spend_service.get_status()['uncertain_reserved_usd'] == .005
+    assert len(mock_http.requests) == 2
+
+
+async def test_mcp_secondary_reason_is_durable(wallet, sepolia_network):
+    from src.services import payment_operations, x402_payer
+    session = _McpPaymentSession(is_error=True, structured={
+        'upstream_status': 503, 'error': 'payment_verification_failed', 'reason': 'insufficient_funds',
+    })
+    with pytest.raises(X402PaymentUncertain) as caught:
+        await x402_payer.pay_mcp(session, wallet_address=wallet, resource='http://localhost:9080/mcp/')
+    assert caught.value.to_dict()['upstream_reason'] == 'insufficient_funds'
+    row = payment_operations.pending_status()[0]
+    assert row['diagnostics']['upstream_reason'] == 'insufficient_funds'
+    assert row['id'] == caught.value.operation_id
+    assert len(session.calls) == 2

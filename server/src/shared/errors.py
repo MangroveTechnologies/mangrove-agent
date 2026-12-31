@@ -324,6 +324,54 @@ class X402PaymentError(AgentError):
         return {**super().to_dict(), "retry_payment": False}
 
 
+# Static public codes from MangroveAI payment diagnostics and batch admission.
+# Unknown strings are withheld, even when they look like harmless code names.
+_PAYMENT_ERRORS = frozenset({
+    "payment_settlement_unconfirmed", "payment_verification_failed",
+    "payment_temporarily_unavailable", "payment_identity_unavailable",
+    "batch_admission_paused", "payment_operation_pending",
+    "payment_result_persistence_pending", "payment_receipt_persistence_pending",
+    "legacy_recovery_proof_missing",
+})
+_PAYMENT_REASONS = frozenset({
+    "transaction_failed", "transaction_reverted", "unexpected_settle_error",
+    "balance_check_failed", "unsupported_payload_type", "invalid_network",
+    "settlement_error", "simulation_failed", "insufficient_funds_for_gas",
+    "unknown", "expired", "signature_expired", "nonce_reuse", "invalid_signature",
+    "invalid_payload", "insufficient_funds", "insufficient_balance",
+    "insufficient_allowance", "settlement_failed", "settlement_pending", "verification_failed",
+    "facilitator_error", "invalid_exact_evm_transaction_failed",
+    "invalid_exact_evm_payload_signature", "invalid_exact_evm_payload_recipient_mismatch",
+    "invalid_exact_evm_payload_authorization_value", "invalid_exact_evm_payload_authorization_valid_before",
+    "invalid_exact_evm_payload_authorization_valid_after", "invalid_exact_evm_payload_authorization_used",
+    "invalid_exact_evm_payload_authorization_nonce", "malformed or missing payment header",
+    "invalid route price", "No payment provided", "Payment required", "Payment missing payer address",
+    "malformed authorization -- no nonce", "authorization nonce already used",
+})
+
+
+def payment_diagnostics(*, upstream_status=None, upstream_error=None, upstream_reason=None,
+                        upstream_error_status=None, upstream_reason_status=None, correlation_id=None):
+    """Bounded public metadata, safe at capture, storage and presentation boundaries."""
+    def code(value, allowed, status):
+        if value is None or value == "":
+            return None, status if status in {"redacted", "unreadable"} else "missing"
+        if isinstance(value, str) and value in allowed:
+            return value, "recognized"
+        return None, "redacted"
+
+    error, error_status = code(upstream_error, _PAYMENT_ERRORS, upstream_error_status)
+    reason, reason_status = code(upstream_reason, _PAYMENT_REASONS, upstream_reason_status)
+    try:
+        correlation = str(uuid.UUID(correlation_id)) if isinstance(correlation_id, str) else None
+    except ValueError:
+        correlation = None
+    return {"upstream_status": upstream_status if type(upstream_status) is int and 100 <= upstream_status <= 599 else None,
+            "upstream_error": error, "upstream_error_status": error_status,
+            "upstream_reason": reason, "upstream_reason_status": reason_status,
+            "correlation_id": correlation}
+
+
 class X402PaymentUncertain(X402PaymentError):
     """Uncertain payment: retain its amount and forbid automatic retries."""
 
@@ -331,7 +379,8 @@ class X402PaymentUncertain(X402PaymentError):
     http_status = 409
 
     def __init__(self, *, reservation_ids=(), upstream_status=None, correlation_id=None, upstream_error=None,
-                 operation_id=None, pause_until=None):
+                 operation_id=None, pause_until=None, upstream_reason=None,
+                 upstream_error_status=None, upstream_reason_status=None):
         super().__init__(
             "This operation's payment outcome is unresolved; its amount remains reserved.",
             suggestion="Do not automatically retry this request or create a fresh payment. Recover only the original operation using its operation ID and unchanged arguments. Its authorization remains held; the same channel may block further payments until recovery. Independent user-requested work is subject to the remaining allowance and channel availability.",
@@ -340,6 +389,9 @@ class X402PaymentUncertain(X402PaymentError):
         self.reservation_ids = list(reservation_ids)
         self.upstream_status = upstream_status
         self.upstream_error = upstream_error
+        self.upstream_reason = upstream_reason
+        self.upstream_error_status = upstream_error_status
+        self.upstream_reason_status = upstream_reason_status
         self.operation_id = operation_id
         self.payment_state = "unresolved"
         self.pause_until = None
@@ -367,7 +419,9 @@ class X402PaymentUncertain(X402PaymentError):
         return {**super().to_dict(), "retry_payment": False,
                 "payment_state": self.payment_state, "reservation_ids": self.reservation_ids,
                 "operation_id": self.operation_id, "pause_until": None,
-                "upstream_status": self.upstream_status, "upstream_error": self.upstream_error}
+                **payment_diagnostics(upstream_status=self.upstream_status, upstream_error=self.upstream_error,
+                    upstream_reason=self.upstream_reason, upstream_error_status=self.upstream_error_status,
+                    upstream_reason_status=self.upstream_reason_status, correlation_id=self.correlation_id)}
 
 
 class X402SpendCapExceeded(AgentError):

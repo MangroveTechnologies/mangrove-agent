@@ -254,7 +254,7 @@ def tracked_payment(function):
     from dataclasses import asdict
 
     @functools.wraps(function)
-    async def wrapped(*args, **kwargs):
+    async def execute(*args, **kwargs):
         import httpx
 
         from src.services import x402_payer
@@ -348,6 +348,7 @@ def tracked_payment(function):
                         record_replacement_permission(oid, (raw.meta or {}).get('mangrove/payment', {}).get('replacement_allowed') is True)
                         result = x402_payer.mcp_payment_result(raw, payer=payer, reservations=reservation_ids(oid), resource=resource)
                         if result.payment_state == 'pending':
+                            record_response_diagnostics(oid, result.status_code, (result.mcp_result or {}).get('structuredContent', result.body))
                             return result
                         encoded = json.loads(json.dumps(asdict(result), default=lambda value: value.model_dump(by_alias=True)))
                         if len(json.dumps(encoded).encode()) <= MAX_RESULT_BYTES:
@@ -376,13 +377,17 @@ def tracked_payment(function):
                         if settlement is None and response.headers.get('X-Payment-Operation-State') == 'pending':
                             from src.services.batch_payer import pending_authorization
                             if pending_authorization(operation_id=oid):
+                                record_response_diagnostics(oid, response.status_code, x402_payer._decode_body(response))
                                 return x402_payer.PaymentResult(status_code=response.status_code, body=x402_payer._decode_body(response),
                                     paid=False, network=network, payer=payer, payment_scheme='batch-settlement', payment_state='pending')
                         if settlement is None:
-                            raise X402PaymentUncertain(operation_id=oid, reservation_ids=ids)
+                            error = x402_payer.unconfirmed_response_error(response, ids)
+                            error.operation_id = oid
+                            raise error
                         spend_service.reconcile(ids, status_code=response.status_code, settlement=settlement)
                         if response.headers.get('X-Payment-Operation-State') == 'pending':
-                            error = X402PaymentUncertain(operation_id=oid, reservation_ids=ids)
+                            error = x402_payer.unconfirmed_response_error(response, ids)
+                            error.operation_id = oid
                             error.payment_state = 'settled'
                             raise error
                         result = x402_payer.PaymentResult(status_code=response.status_code, body=x402_payer._decode_body(response), paid=True,
@@ -403,11 +408,14 @@ def tracked_payment(function):
         try:
             result = await function(*parameters.args, **parameters.kwargs)
             if result.payment_state == 'pending':
+                record_response_diagnostics(oid, result.status_code, (result.mcp_result or {}).get('structuredContent', result.body))
                 return result
             if isinstance(result.body, dict) and result.body.get('error') in {
                 'payment_operation_pending', 'payment_result_persistence_pending', 'payment_receipt_persistence_pending',
             }:
-                error = X402PaymentUncertain(operation_id=oid, reservation_ids=reservation_ids(oid))
+                diagnostics = x402_payer._safe_uncertain_metadata(result.body)
+                diagnostics['upstream_status'] = result.status_code
+                error = X402PaymentUncertain(operation_id=oid, reservation_ids=reservation_ids(oid), **diagnostics)
                 error.payment_state = 'settled' if result.paid else 'unresolved'
                 raise error
             try:
@@ -429,15 +437,103 @@ def tracked_payment(function):
                 abandon_unsigned(oid)
             except Exception as error:
                 _log.warning('x402.operation.cleanup_pending', operation_id=oid, error_type=type(error).__name__)
+    @functools.wraps(function)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await execute(*args, **kwargs)
+        except X402PaymentUncertain as error:
+            record_uncertainty(error)
+            raise
     return wrapped
+
+
+def _read_diagnostics(value) -> dict:
+    from src.shared.errors import payment_diagnostics
+    try:
+        if not isinstance(value, str) or len(value) > 4096:
+            raise ValueError
+        metadata = json.loads(value)
+        if not isinstance(metadata, dict):
+            raise ValueError
+        allowed = payment_diagnostics().keys()
+        return payment_diagnostics(**{key: metadata[key] for key in allowed if key in metadata})
+    except (ValueError, TypeError, RecursionError):
+        return payment_diagnostics(upstream_error_status='unreadable', upstream_reason_status='unreadable')
+
+
+def record_response_diagnostics(operation_id, status, body) -> None:
+    """Record failed status reads/accepted pending responses without changing recovery."""
+    if type(status) is not int or not 400 <= status <= 599:
+        return
+    from src.shared.errors import payment_diagnostics
+    readable = isinstance(body, dict)
+    body = body if readable else {}
+    diagnostics = payment_diagnostics(upstream_status=status, upstream_error=body.get('error'),
+        upstream_reason=body.get('reason'), correlation_id=body.get('correlation_id'),
+        upstream_error_status=None if readable else 'unreadable',
+        upstream_reason_status=None if readable else 'unreadable')
+    record_uncertainty(X402PaymentUncertain(operation_id=operation_id, **diagnostics))
+
+
+def record_uncertainty(error: X402PaymentUncertain) -> None:
+    """Retain safe evidence without changing payment, channel or recovery state.
+
+    Local duplicate/recovery errors reuse the last observed upstream diagnostic;
+    they must not erase it with an empty record. A late failure cannot reopen a
+    completed operation. Diagnostic I/O failure never masks payment uncertainty.
+    """
+    if not error.operation_id:
+        return
+    from src.shared.errors import payment_diagnostics
+    fields = payment_diagnostics().keys()
+    public = error.to_dict()
+    metadata = {key: public[key] for key in fields}
+    observed = (metadata['upstream_status'] is not None or
+                any(metadata[key] != 'missing' for key in ('upstream_error_status', 'upstream_reason_status')))
+    try:
+        with spend_service._budget_transaction() as conn:
+            row = conn.execute('SELECT metadata FROM x402_operation_diagnostics WHERE operation_id=?',
+                               (error.operation_id,)).fetchone()
+            if observed:
+                conn.execute("INSERT INTO x402_operation_diagnostics(operation_id,metadata,observed_at) "
+                             "SELECT id,?,? FROM x402_operations WHERE id=? AND state='pending' "
+                             "ON CONFLICT(operation_id) DO UPDATE SET metadata=excluded.metadata, observed_at=excluded.observed_at",
+                             (json.dumps(metadata), spend_service._now(), error.operation_id))
+            elif row:
+                for key, value in _read_diagnostics(row['metadata']).items():
+                    if key != 'correlation_id' or value is not None:
+                        setattr(error, key, value)
+    except Exception as failure:
+        _log.warning('x402.operation.diagnostics_unavailable', error_type=type(failure).__name__)
 
 
 def pending_status() -> list[dict]:
     """Identifiers and payment state only; recovery secrets never leave storage."""
     with spend_service._budget_transaction() as conn:
-        rows = conn.execute("SELECT o.id, o.created_at, COUNT(p.id) AS payment_count, "
+        rows = conn.execute("SELECT o.id, o.created_at, d.metadata AS diagnostic_metadata, d.observed_at AS diagnostic_observed_at, "
+                            "a.channel_id, a.state AS batch_state, a.charged_amount, a.requested_amount, "
+                            "c.pending_operation AS channel_pending_operation, COUNT(p.id) AS payment_count, "
                             "COALESCE(SUM(CASE WHEN p.state = 'authorized' THEN p.amount_micro_usd ELSE 0 END), 0) AS pending_micro_usd, "
                             "COALESCE(SUM(CASE WHEN p.state = 'settled' THEN p.amount_micro_usd ELSE 0 END), 0) AS settled_micro_usd "
                             "FROM x402_operations o LEFT JOIN x402_payments p ON p.operation_id = o.id "
+                            "LEFT JOIN x402_operation_diagnostics d ON d.operation_id=o.id "
+                            "LEFT JOIN x402_batch_authorizations a ON a.operation_id=o.id "
+                            "LEFT JOIN x402_batch_channels c ON c.channel_id=a.channel_id "
                             "WHERE o.state = 'pending' GROUP BY o.id ORDER BY o.created_at LIMIT 100").fetchall()
-    return [{**dict(row), 'retry_payment': False} for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        metadata = item.pop('diagnostic_metadata')
+        item['diagnostics'] = _read_diagnostics(metadata) if metadata is not None else None
+        item['payment_scheme'] = 'batch-settlement' if item['channel_id'] else 'exact'
+        item['channel_blocked'] = item.pop('channel_pending_operation') == item['id']
+        charged = item.pop('charged_amount')
+        item['charged_micro_usd'] = int(charged or 0) if item['channel_id'] else item['settled_micro_usd']
+        requested = item.pop('requested_amount')
+        item['uncertain_reserved_micro_usd'] = item['pending_micro_usd']
+        if item['channel_id']:
+            item['uncertain_reserved_micro_usd'] = int(requested) if item['batch_state'] in {'pending', 'review'} else 0
+        item['recovery_action'] = 'recover_original_operation'
+        item['retry_payment'] = False
+        result.append(item)
+    return result

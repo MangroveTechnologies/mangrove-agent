@@ -368,3 +368,77 @@ def test_operation_index_upgrade_preserves_existing_reservation(database):
     assert created and second['id'] != first['id']
     row = conn.execute('SELECT state,operation_id FROM x402_payments WHERE id=?', (rid,)).fetchone()
     assert row['state'] == 'authorized' and row['operation_id'] == first['id']
+
+
+def test_uncertain_diagnostics_survive_restart_without_authorizing_again(database):
+    import httpx
+    from src.services.x402_payer import unconfirmed_response_error
+
+    operation, _ = operations.begin('unknown-503')
+    rid = spend_service.reserve(value=5000, wallet_address='synthetic-payer', payee='synthetic-payee',
+                                network=NETWORK, operation_id=operation['id'])
+    error = unconfirmed_response_error(httpx.Response(503, json={'error': 'new-code', 'reason': 'SYNTHETIC_SECRET'}), [rid])
+    error.operation_id = operation['id']
+    operations.record_uncertainty(error)
+    sqlite.reset_connection()
+    recovered, created = operations.begin('unknown-503', operation['id'])
+    assert not created and recovered['id'] == operation['id']
+    duplicate = X402PaymentUncertain(operation_id=operation['id'], reservation_ids=[rid])
+    operations.record_uncertainty(duplicate)
+    assert duplicate.to_dict()['upstream_status'] == 503
+    assert duplicate.to_dict()['upstream_error_status'] == 'redacted'
+    row = operations.pending_status()[0]
+    assert row['diagnostics']['upstream_reason_status'] == 'redacted'
+    assert row['uncertain_reserved_micro_usd'] == 5000
+    assert row['charged_micro_usd'] == 0
+    assert row['payment_scheme'] == 'exact'
+    assert row['channel_id'] is None
+    assert row['recovery_action'] == 'recover_original_operation'
+    status = spend_service.get_status()
+    assert status['uncertain_reserved_usd'] == .005
+    assert status['settled_usd'] == 0
+    assert status['payment_count'] == 1
+    assert spend_service.list_payments()[0]['operation_id'] == operation['id']
+    assert 'SYNTHETIC_SECRET' not in str(row)
+    assert 'SYNTHETIC_SECRET' not in sqlite.get_connection().execute(
+        'SELECT metadata FROM x402_operation_diagnostics').fetchone()[0]
+
+
+@pytest.mark.parametrize('metadata', ['not-json', '[]', '{"upstream_error":"SYNTHETIC_SECRET","upstream_reason_status":[]}',
+                                     '{"upstream_error":"SYNTHETIC_SECRET","correlation_id":"SYNTHETIC_SECRET"}'])
+def test_persisted_diagnostics_are_revalidated(database, metadata):
+    operation, _ = operations.begin('malformed-diagnostics')
+    with spend_service._budget_transaction() as conn:
+        conn.execute('INSERT INTO x402_operation_diagnostics VALUES(?,?,?)', (operation['id'], metadata, 'now'))
+    result = operations.pending_status()[0]
+    assert 'SYNTHETIC_SECRET' not in str(result)
+    assert result['diagnostics']['upstream_error'] is None
+    assert result['diagnostics']['correlation_id'] is None
+
+
+def test_concurrent_diagnostics_cannot_reopen_completed_operation(database):
+    operation, _ = operations.begin('concurrent-diagnostics')
+    def record(_):
+        operations.record_uncertainty(X402PaymentUncertain(operation_id=operation['id'], upstream_status=503,
+                                                          upstream_error='batch_admission_paused'))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(record, range(8)))
+    operations.complete(operation['id'], {'saved': True})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(record, range(8)))
+    with spend_service._budget_transaction() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM x402_operation_diagnostics').fetchone()[0] == 1
+        assert conn.execute('SELECT state FROM x402_operations WHERE id=?', (operation['id'],)).fetchone()[0] == 'complete'
+    assert operations.pending_status() == []
+    assert operations.unseal(operations.begin('concurrent-diagnostics', operation['id'])[0]['response']) == {'saved': True}
+
+
+def test_diagnostics_migration_is_restart_safe_and_keeps_existing_operations(database):
+    from pathlib import Path
+    operation, _ = operations.begin('migration-preserved')
+    operations.record_uncertainty(X402PaymentUncertain(operation_id=operation['id'], upstream_status=503))
+    migration = Path(sqlite.MIGRATIONS_DIR) / '030_payment_operation_diagnostics.sql'
+    sqlite.get_connection().executescript(migration.read_text())
+    sqlite.reset_connection()
+    assert operations.pending_status()[0]['id'] == operation['id']
+    assert operations.pending_status()[0]['diagnostics']['upstream_status'] == 503

@@ -318,6 +318,30 @@ The state includes `exhausted`, `cap_usd`, `cap_source` (`authorized`, `config` 
 `unreconciled_count`, `refunds`, `pending_operations`, `unresolved_payments`, `period_id` and
 `period_started_at`. The payments route returns `{payments, count}`.
 
+Payment rows also include `operation_id`. Additive `uncertain_reserved_usd`
+separates unresolved exact authorizations and pending batch request amounts from
+legacy `reserved_usd`, which includes retained signed batch exposure after a
+verified result. `batch.charged_usd` is verified charges; `batch.signed_exposure_usd`
+is retained exposure. These overlapping amounts must not be summed.
+
+Each `pending_operations` entry retains its existing `id`, `created_at`,
+`payment_count`, `pending_micro_usd` and `settled_micro_usd`, and adds:
+
+- `payment_scheme`, `channel_id`, `batch_state`, `channel_blocked`.
+- `charged_micro_usd`, `uncertain_reserved_micro_usd` (integer micro-USDC).
+- `recovery_action: "recover_original_operation"` and `retry_payment: false`.
+- `diagnostics` and `diagnostic_observed_at` (null when no record exists).
+
+Diagnostics contain `upstream_status`, `upstream_error`, `upstream_reason`,
+`upstream_error_status`, `upstream_reason_status` and `correlation_id`.
+The two classification fields are `recognized`, `missing`, `redacted` or
+`unreadable`. Only allowlisted codes/reasons and valid UUIDs are exposed; arbitrary
+upstream text is never stored here. `X402_PAYMENT_UNCERTAIN` errors expose the
+same diagnostic fields directly alongside their existing operation/payment
+metadata. See [payment uncertainty](x402-payment-uncertainty.md#safe-diagnostics-and-amounts)
+for interpretation and recovery boundaries.
+
+
 `POST /x402/spend/reset` takes an optional body `{"cap_usd": <number >= 0>}`. `cap_usd`
 becomes the budget a human authorized for the new period and overrides `X402_SPEND_CAP_USD`.
 Omit it to restart at the current size. See

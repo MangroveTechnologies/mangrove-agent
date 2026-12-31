@@ -942,3 +942,39 @@ def test_sdk_new_call_is_independent_of_identical_uncertain_call(wallet):
         sdk.signals.list()
     assert len(paid) == 2 and paid[0] != paid[1]
     assert sorted(row['state'] for row in spend_service.list_payments()) == ['authorized', 'settled']
+
+
+def test_unknown_503_diagnostics_and_five_milliusd_hold_survive_sdk_restart(wallet):
+    from src.services import payment_operations
+
+    signed_requests = []
+    def handle(request):
+        if 'PAYMENT-SIGNATURE' not in request.headers:
+            return challenge('5000')
+        signed_requests.append(request)
+        return httpx.Response(503, json={'error': 'new_server_error', 'reason': 'SYNTHETIC_SECRET'})
+
+    with client(handle, wallet) as http:
+        with pytest.raises(X402PaymentUncertain) as caught:
+            http.get(URL)
+    first = caught.value.to_dict()
+    assert first['upstream_status'] == 503
+    assert first['upstream_error_status'] == 'redacted'
+    assert first['upstream_reason_status'] == 'redacted'
+    sqlite.reset_connection()
+    with client(handle, wallet) as http:
+        for _ in range(2):
+            with pytest.raises(X402PaymentUncertain) as caught:
+                http.get(URL, headers={'X-Payment-Operation-Id': first['operation_id']})
+            assert caught.value.to_dict()['operation_id'] == first['operation_id']
+            assert caught.value.to_dict()['upstream_status'] == 503
+    assert len(signed_requests) == 1
+    pending = payment_operations.pending_status()[0]
+    assert pending['diagnostics']['upstream_error_status'] == 'redacted'
+    assert pending['uncertain_reserved_micro_usd'] == 5000
+    assert pending['charged_micro_usd'] == 0
+    assert 'SYNTHETIC_SECRET' not in str(pending)
+    status = spend_service.get_status()
+    assert status['uncertain_reserved_usd'] == status['reserved_usd'] == .005
+    assert status['settled_usd'] == status['batch']['charged_usd'] == 0
+    assert status['payment_count'] == 1

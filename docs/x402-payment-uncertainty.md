@@ -68,6 +68,48 @@ pending amounts in the current budget period. An explicitly authorized budget
 reset retains its existing semantics of granting a new period; it never deletes
 historical reservations or clears a pending operation's identity.
 
+## Safe diagnostics and amounts
+
+An HTTP 503 describes the failed request, not its payment outcome. For example,
+an unknown 503 after a $0.005 authorization leaves one original operation and
+$0.005 unresolved; it does not establish a $0.005 charge, a refund, or permission
+to pay again. State the failed action and observed status. If no specific safe
+reason is available, say so without guessing why the service failed.
+
+Uncertain errors retain `upstream_status`, a safe `upstream_error` code and a
+separate `upstream_reason`. Each code has a corresponding `_status` field:
+`recognized` means an allowlisted value; `missing` means absent or empty;
+`redacted` means a supplied value was withheld; `unreadable` means the response
+could not be decoded as a bounded object. Redacted covers both new unknown codes
+and potentially sensitive text; it does not claim the text contained a secret.
+The literal allowlisted reason `unknown` still provides no specific explanation.
+A correlation UUID is safe context, never proof of settlement.
+
+Only these sanitized fields and their observation time are stored with the
+operation. Pending-operation status retains them across restarts, together with
+`payment_scheme`, `channel_id`, `channel_blocked`, and
+`recovery_action: recover_original_operation`. Payment ledger rows include
+`operation_id`. A later failed status read may update the diagnostic; a local
+repeat with no new upstream evidence preserves it. Diagnostics are observations,
+not recovery permissions. Older operations may have no diagnostic record.
+
+`uncertain_reserved_usd` reports unresolved exact authorizations plus pending
+batch request amounts. `batch.charged_usd` reports verified batch charges;
+`batch.signed_exposure_usd` reports retained signing exposure. Legacy
+`reserved_usd` includes retained batch exposure even after a verified zero-charge
+result, so it is not a bill or a count of unresolved requests. A new batch request
+can reserve channel capacity against existing signed exposure without adding
+more signing exposure. These amounts overlap and must not be added together.
+The protected wallet's custody accounting remains authoritative for its own
+available credit, escrow, deposits and approvals.
+
+A verified paid failure and an unknown payment require different descriptions:
+report a charge only when supported by its matching receipt. An authoritative
+zero-charge batch result resolves that request but does not erase the retained
+voucher. Recover paid, zero-charge and still-pending outcomes through the same
+original identity; never apply exact EIP-3009 expiry rules to a batch voucher,
+make a replacement deposit, or authorize a fresh paid execution as recovery.
+
 ## Background reconciliation
 
 Configure `X402_RECONCILIATION_RPC_URLS` in the agent's environment JSON as a mapping
