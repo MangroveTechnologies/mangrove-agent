@@ -920,6 +920,8 @@ def test_installation_check_requires_enrolled_roles_sockets_and_running_service(
 def test_interrupted_setup_has_normal_message_and_interrupt_status(guide, monkeypatch, capsys, failure):
     error = KeyboardInterrupt() if failure == 'keyboard' else guide.subprocess.CalledProcessError(
         -2 if failure == 'child_signal' else 130, 'synthetic-child')
+    monkeypatch.setattr(guide.sys, 'platform', 'darwin')
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: 501)
     monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'human'])
     monkeypatch.setattr(guide, 'human', Mock(side_effect=error))
     guide.ROOT.mkdir()
@@ -927,6 +929,7 @@ def test_interrupted_setup_has_normal_message_and_interrupt_status(guide, monkey
     guide.run.side_effect = None
     guide.run.return_value = SimpleNamespace(stdout='drwx------ user staff agent-data\n')
     assert guide.main() == 130
+    guide.human.assert_called_once_with()
     output = capsys.readouterr().err
     assert 'Setup flow interrupted' in output
     assert 'completion has not been confirmed' in output
@@ -1627,9 +1630,19 @@ def test_success_waits_briefly_for_protected_app_to_start(guide, monkeypatch):
     assert verify.call_count == 2
 
 
-def test_noninteractive_human_guard_refuses_before_creating_state(guide, monkeypatch):
-    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: False)
-    with pytest.raises(ValueError, match='independent human'):
-        with guide.human_setup_lock():
-            pytest.fail('noninteractive human setup started')
+@pytest.mark.parametrize('platform_name,euid,interactive', [
+    ('linux', 501, True),
+    ('darwin', 0, True),
+    ('darwin', 501, False),
+], ids=['unsupported-platform', 'root', 'noninteractive'])
+def test_human_guard_refuses_before_body_or_state(guide, monkeypatch, capsys, platform_name, euid, interactive):
+    monkeypatch.setattr(guide.sys, 'platform', platform_name)
+    monkeypatch.setattr(guide.os, 'geteuid', lambda: euid)
+    monkeypatch.setattr(guide.sys.stdin, 'isatty', lambda: interactive)
+    monkeypatch.setattr(guide.sys, 'argv', ['custody_bootstrap.py', 'human'])
+    monkeypatch.setattr(guide, 'human', Mock())
+    assert guide.main() == 1
+    assert 'independent human macOS Terminal, without sudo' in capsys.readouterr().err
+    guide.human.assert_not_called()
+    guide.run.assert_not_called()
     assert not guide.ROOT.exists()
