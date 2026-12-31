@@ -14,13 +14,14 @@ import importlib.metadata
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from functools import partial
 
 import anyio
 from fastapi import APIRouter, Depends
 
 from src import __version__
 from src.config import app_config
-from src.services import agent_identity
+from src.services import agent_identity, wallet_status_service
 from src.services.scheduler_service import active_job_count
 from src.shared.auth.dependency import require_api_key
 from src.shared.db.sqlite import get_connection
@@ -106,7 +107,6 @@ def reset_catalog_cache() -> None:
     _CATALOG_CACHE = None
     _CATALOG_CACHE_SET_AT = 0.0
 
-
 @router.get(
     "/status",
     summary="Agent status",
@@ -120,7 +120,6 @@ def reset_catalog_cache() -> None:
 )
 async def status() -> dict:
     conn = get_connection()
-    wallets_count = conn.execute("SELECT COUNT(*) AS c FROM wallets").fetchone()["c"]
     # Exclude the 'user-initiated' placeholder (plumbing for /dex/swap FK).
     strategy_rows = conn.execute(
         "SELECT status FROM strategies WHERE id != 'user-initiated'",
@@ -133,6 +132,8 @@ async def status() -> dict:
         from src.shared.clients.mangrove import _api_key
         access_mode = "api-key" if _api_key(app_config) else "x402"
 
+    snapshot = await anyio.to_thread.run_sync(partial(
+        wallet_status_service.get_snapshot, include_budget=access_mode == 'x402'))
     return {
         "access_mode": access_mode,
         "oauth_connection": await anyio.to_thread.run_sync(_oauth_connection_status) if access_mode == "oauth" else None,
@@ -144,7 +145,8 @@ async def status() -> dict:
             "mangrovemarkets": _pkg_version("mangrovemarkets"),
         },
         "catalog": _catalog_counts(),
-        "wallets_count": wallets_count,
+        "wallets_count": snapshot["wallets_count"],
+        "wallets_status": snapshot["wallets_status"],
         "strategy_counts_source": "local_execution_records",
         "strategies": {
             "draft": counts.get("draft", 0),
@@ -156,7 +158,7 @@ async def status() -> dict:
         "active_cron_jobs": active_job_count(),
         "custody": _custody_status(),
         "portfolio_risk": _portfolio_risk_status(),
-        "x402_spend": _x402_spend_status() if access_mode == "x402" else None,
+        "x402_spend": wallet_status_service.public_budget(snapshot["budget"]) if access_mode == "x402" else None,
         "db_path": str(app_config.DB_PATH),
         "uptime_seconds": int(time.monotonic() - _STARTUP_MONOTONIC),
     }
@@ -192,20 +194,6 @@ def _oauth_connection_status() -> dict:
     from src.services import mangrove_oauth
 
     return mangrove_oauth.readiness()
-
-
-def _x402_spend_status() -> dict:
-    """Outbound x402 budget for /status. Never fail /status over it.
-
-    Sits beside portfolio_risk because they answer the same question from
-    two directions: "why did the agent stop doing things?" One covers
-    trading capital, the other covers what the agent pays for data.
-    """
-    try:
-        from src.services import spend_service
-        return spend_service.get_status()
-    except Exception:  # noqa: BLE001
-        return {"exhausted": None, "error": "unavailable"}
 
 
 @router.get(

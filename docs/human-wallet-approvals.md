@@ -414,3 +414,34 @@ verification tools and the native desktop/install flow remain deferred. Their
 routes are not registered. This core includes exact escrow records and bounded
 read-only allocation evidence needed by its guards. It never automatically creates
 a replacement payment or funds escrow after approval.
+
+## Free status and initial allowance
+
+The free agent `status` and authenticated `x402_spend_status` refresh public wallet
+metadata and read acknowledged custody spending policy before returning. These
+unsigned reads do not sign SIWX, refresh remote accounting, make paid calls,
+request approval, or deposit funds. The first read can therefore show a wallet
+and approved allowance without an earlier paid call. Repeated reads preserve the
+budget period, reservations and payment history. Pending approval is not active
+policy. API-key and OAuth discovery do not read the x402 budget.
+
+`wallets_status` distinguishes `loaded`, confirmed `absent`, `uninitialized`
+(no custody source yet), and `unavailable` (refresh failed). During an outage,
+cached wallet metadata and the last local budget remain visible with an
+unavailable marker; an empty cache is not evidence of no wallet. Authenticated
+status identifies only the configured payer. Free discovery omits wallet,
+approval and payment identifiers.
+
+`custody_allowance.total_limit_micro_usd` is lifetime permission;
+`custody_allowance.remaining_micro_usd` is custody's current remaining permission.
+The top-level `cap_usd` and `remaining_usd` describe the local reporting period,
+with `cap_source` distinguishing configuration/defaults from synchronized
+permission. `policy_status` records this read's result and `policy_initialized`
+indicates whether the agent has ever mirrored an acknowledged approval.
+
+An approved 5 USDC is not proof of 5 USDC in escrow. For example, independently
+verified funding may show a 0.000001 USDC funding charge and 4.999999 USDC usable
+escrow; a 0.005 USDC reservation would leave 4.994999 USDC available there. The
+unsigned spending-policy response does not supply that escrow accounting, so
+these status surfaces report `escrow_balance_status: not_checked`. They never
+infer an escrow balance or funding fee from permission or the local cap.

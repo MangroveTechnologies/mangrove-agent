@@ -189,7 +189,9 @@ def test_retained_payer_reports_current_access_mode(client, payer_wallets, monke
 def test_mcp_spend_status_includes_the_same_authoritative_payer(client, payer_wallets):
     import asyncio
     import json
+
     from mcp.server.fastmcp import FastMCP
+
     from src.mcp.tools import _register_x402_spend
     server = FastMCP('payer-status-test')
     _register_x402_spend(server)
@@ -225,3 +227,43 @@ def test_spend_routes_expose_safe_original_operation_diagnostics(client):
     assert 'SYNTHETIC_SECRET' not in response.text
     ledger = client.get('/api/v1/agent/x402/spend/payments', headers=_AUTH).json()
     assert ledger['payments'][0]['operation_id'] == operation['id']
+
+
+def test_first_authenticated_status_synchronizes_before_any_payment(client, monkeypatch):
+    from src.config import app_config
+    from src.custody import client as custody_client
+    from src.custody import runtime
+    from src.services import spend_service
+    address = '0x' + 'b' * 40
+    monkeypatch.setattr(app_config, 'X402_PAYER_WALLET', address)
+    monkeypatch.setattr(app_config, 'X402_NETWORK', 'eip155:8453')
+    monkeypatch.setattr(app_config, 'X402_SPEND_CAP_USD', 25)
+    monkeypatch.setattr(runtime, '_active', False)
+    monkeypatch.setattr(custody_client, 'configured', lambda: True)
+    calls = []
+    def unsigned(operation, arguments):
+        calls.append(operation)
+        if operation == 'list_wallets':
+            return [{'address': address, 'chain': 'evm', 'network': 'mainnet', 'chain_id': 8453,
+                     'created_at': '2026-01-01T00:00:00+00:00'}]
+        assert operation == 'spending_limit_status'
+        # Custody's independently accounted usage is one micro-USDC. This is
+        # permission remaining, not an assertion about escrow funding/balance.
+        return {'active_approval_id': 'approved', 'revision': 'b' * 64,
+                'remaining_micro_usd': 4_999_999, 'total_limit_micro_usd': 5_000_000,
+                'usage_micro_usd': 1, 'policy_valid': True, 'accounting_version': 2}
+    monkeypatch.setattr(custody_client, 'call', unsigned)
+    before = client.get('/api/v1/agent/x402/spend', headers=_AUTH).json()
+    assert before['payer']['address'].lower() == address
+    assert before['payer']['selection_status'] == 'configured'
+    assert before['remaining_usd'] == 4.999999
+    assert before['custody_allowance']['total_limit_micro_usd'] == 5_000_000
+    assert before['payment_count'] == 0
+    spend_service.reserve(value=5000, wallet_address=address)
+    after = client.get('/api/v1/agent/x402/spend', headers=_AUTH).json()
+    assert after['remaining_usd'] == 4.994999
+    assert after['reserved_usd'] == .005
+    assert after['period_id'] == before['period_id']
+    assert after['cap_usd'] == before['cap_usd']
+    assert after['escrow_balance_status'] == 'not_checked'
+    assert set(calls) == {'list_wallets', 'spending_limit_status'}
